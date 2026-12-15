@@ -20,6 +20,12 @@ reminder texts.
   and flagged for manual NIIS entry (same-day appointments are not auto-scheduled).
   Tracks each calendar event once in `selfBookedSync`, with a 20-minute retry cooldown
   for failures.
+- **Human-in-the-loop guard** — the automation recognizes its own outbound
+  templates (cold text, proposals, confirmations, reminders). If a human sends a
+  different message in the Google Voice thread after the automation’s last text, the
+  thread is treated as human-handled: no auto-reply booking/proposal over it, no cold
+  text or voicemail piled on top, and no duplicate reminder — it is reported as a
+  manual hold instead.
 - **Alternate contact numbers** — if a customer provides a different number in the
   thread (e.g. “contact my property manager at 216-555-1234”), that number is saved on
   the order and all proposals, booking confirmations, reminders, and replies from that

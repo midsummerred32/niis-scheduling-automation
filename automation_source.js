@@ -1336,6 +1336,17 @@ async function sendAppointmentReminders() {
       (a.location ? " at " + a.location : "") + ". It takes 5-10 minutes. " +
       "I'll text when I'm on the way. Thanks, Matt Leavitt.";
     var th = await readThread(gvTab, d);
+    /* If a human already reminded/replied in this thread today, don't send a
+     * second, possibly conflicting, automation reminder. */
+    var humanRem = humanOutbound(th, etMs(ET.y, ET.m, ET.d, 0, 0) - 60000, 86400000);
+    if (humanRem) {
+      ST.reminders[a.eventId] = {
+        date: ET.today, ts: new Date(NOW).toISOString(), orderId: a.orderId,
+        phone: d, time: fmtTime(a.start), summary: a.summary, manual: true
+      };
+      STATS.humanHold.push(label + " (reminder)");
+      continue;
+    }
     var sres = (th && th.items && th.items.length)
       ? await sendExistingThread(gvTab, d, msg)
       : await sendNewThread(gvTab, d, msg);
@@ -1478,6 +1489,44 @@ function cleanInboundText(item) {
     }
   }
   return t.replace(/\s*more_vert\s*$/i, "").replace(/[\s,.;:]+$/, "").replace(/\s+/g, " ").trim();
+}
+
+/* Outbound messages the automation itself sends all start with one of these
+ * templates; anything else outbound in a customer thread was typed by a human
+ * (Matt/Trevor), so the automation must not answer over it. */
+function isAutomationOutboundText(t) {
+  return /^(This is Matt Leavitt with USAA\. I can stop by|You're confirmed for|Property:|Reminder: your)/.test(String(t || ""));
+}
+
+/* First human-typed outbound message in a thread that comes after the last
+ * automation-template outbound (thread order is authoritative where GV's
+ * minute-precision timestamps are not), within maxAgeMs of now. When the
+ * automation has never spoken in the thread, falls back to sinceMs (with a
+ * 60s buffer).
+ * Items without a parseable date are treated as recent, matching the cold
+ * job's existing "no date yet = today" assumption. Returns null if none. */
+function humanOutbound(th, sinceMs, maxAgeMs) {
+  if (!th || !th.items) return null;
+  var lastAutoIdx = -1;
+  var i, it, txt;
+  for (i = 0; i < th.items.length; i++) {
+    it = th.items[i];
+    if (!it.fromMe) continue;
+    txt = cleanInboundText(it);
+    if (txt && isAutomationOutboundText(txt)) lastAutoIdx = i;
+  }
+  for (i = 0; i < th.items.length; i++) {
+    it = th.items[i];
+    if (!it.fromMe) continue;
+    txt = cleanInboundText(it);
+    if (!txt || isAutomationOutboundText(txt)) continue;
+    if (i <= lastAutoIdx) continue; /* automation spoke after this; thread is ours again */
+    var tms = fullDateMs(it.full);
+    if (maxAgeMs && tms && tms < NOW - maxAgeMs) continue;
+    if (lastAutoIdx < 0 && sinceMs && tms && tms <= sinceMs + 60000) continue;
+    return { text: txt.slice(0, 120), at: tms ? isoEt(tms) : "" };
+  }
+  return null;
 }
 
 /* Best-effort read of what day/time the customer asked for. */
@@ -1649,6 +1698,17 @@ async function handleReply(o, th, stt) {
     return { action: "optout", raw: raw };
   }
 
+  /* A human already answered in this thread after our last automation action
+   * (e.g. offered different times by hand). Never reply over that: the new
+   * customer message may refer to the human's offer, not ours, so hand it
+   * back for manual follow-up instead of booking/proposing from our state. */
+  var recAt = rec.at ? Date.parse(rec.at) : 0;
+  var humanOut = humanOutbound(th, recAt || (NOW - 7 * 86400000), 14 * 86400000);
+  if (humanOut) {
+    remember("manual", { humanThread: true, humanText: humanOut.text });
+    return { action: "manual", raw: raw, human: true };
+  }
+
   /* Already on the calendar - a new message is a change request, so leave it to Matt. */
   if (rec.booked) {
     remember("booked-manual");
@@ -1782,6 +1842,7 @@ async function recordReply(o, th, stt) {
     STATS.replyProposed.push(o.id + " (" + r.slots.length + " times (dry))");
   } else if (r.action === "manual") {
     STATS.replyManual.push(o.id + suf);
+    if (r.human) STATS.humanHold.push(o.id + suf);
     var msig = o.id + "|" + (r.raw || "").slice(0, 120);
     if (!ST.notifiedManual[msig]) {
       notifyManualSigs.push(msig);
@@ -1938,6 +1999,7 @@ const STATS = {
   reminderErrors: [],
   replyProposed: [],
   replyManual: [],
+  humanHold: [],
   optedOut: [],
   replyErrors: [],
   replyLogged: [],
@@ -2182,6 +2244,12 @@ try {
       }
     }
 
+    /* If a human already messaged this customer by hand after our last
+     * automated text (within 3 days), don't pile a standard cold text or a
+     * voicemail on top of their message. */
+    var hOut = humanOutbound(th, prev && prev.ts ? Date.parse(prev.ts) : (NOW - 3 * 86400000), 3 * 86400000);
+    if (hOut) { STATS.awaitingReply.push(o.id + "(human)"); continue; }
+
     /* Orders at the last attempt before close-out get a Slybroadcast ringless
      * voicemail instead of a final SMS when Slybroadcast is configured. */
     var useVm = slyConfigured() && o.attempts >= SLY_MIN_ATTEMPTS;
@@ -2336,6 +2404,7 @@ try {
     if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
     if (STATS.replyProposed.length) P.push("Times proposed: " + STATS.replyProposed.slice(0, 10).join(", "));
     if (STATS.replyManual.length) P.push("Replies left for manual: " + STATS.replyManual.slice(0, 10).join(", "));
+    if (STATS.humanHold.length) P.push("Human-handled threads left alone: " + STATS.humanHold.slice(0, 10).join(", "));
     if (STATS.optedOut.length) P.push("Asked not to text: " + STATS.optedOut.slice(0, 10).join(", "));
     if (STATS.replyErrors.length) P.push("Reply errors: " + STATS.replyErrors.slice(0, 6).join(" | "));
   }
@@ -2375,7 +2444,7 @@ try {
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
   var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length;
-  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
   if (IS_REPLY) {
