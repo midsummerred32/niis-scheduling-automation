@@ -65,6 +65,12 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
   phone/alternate phone/property address and mirrored into NIIS via `setAppt.cfm`
   (`syncCalendarAppointmentsToNiis`, state `ST.selfBookedSync`, max 2/run, 20-min
   retry; same-day self-booked events are skipped and flagged for manual entry).
+- **Customer-requested deferrals:** a reply like "can't schedule until Jan 5" / "try me
+  after the holidays" / "don't text me until next month" (`parseDeferUntil`) logs a
+  NIIS note, stores `deferredUntil[orderId]`, and suppresses cold texts, close-outs,
+  voicemails, and Telegram `/text` until that date. A dated "don't text me until …" is
+  a deferral, **not** a permanent opt-out (permanent words still opt out). "Now works /
+  go ahead" clears the hold.
 - **Human-in-the-loop guard:** automation recognizes its own outbound templates
   (cold text, proposals, confirmations, reminders). A different outbound GV message
   after the automation's last template message = a human handled the thread → manual
@@ -84,6 +90,8 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 
 - Trevor `2165092893` (primary), Matt `4407240536` (backup copy). Telegram bot
   `@NIIS1738Bot`, chat `5376514131` via `NOTIFY_PHONE` / `TELEGRAM_*`.
+- Order-related alert texts include order id + property address + phone +
+  the customer's exact message (`orderAlertContext()` in `automation_source.js`).
 
 ## Developing & testing
 

@@ -133,6 +133,7 @@ if (!ST.notifiedManual) ST.notifiedManual = {};
 if (!ST.reminders) ST.reminders = {};
 if (!ST.voicemails) ST.voicemails = {};
 if (!ST.selfBookedSync) ST.selfBookedSync = {};
+if (!ST.deferredUntil) ST.deferredUntil = {};
 if (ST.tgOffset == null) ST.tgOffset = 0;
 if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;
@@ -142,7 +143,7 @@ if (ST.alertsOff == null) ST.alertsOff = false;
  * orders waiting on a reply) so the split never double-texts or re-texts an
  * opt-out. If the automation list is unavailable, the GV last-message check and
  * the calendar event scan still protect the customer. */
-var peer = { replies: {}, optOut: {}, paused: false, alertsOff: false };
+var peer = { replies: {}, optOut: {}, deferredUntil: {}, paused: false, alertsOff: false };
 var peerLoaded = false;
 var peerWarn = "";
 async function loadPeerState() {
@@ -158,6 +159,7 @@ async function loadPeerState() {
     var s = (m.state && typeof m.state === "object") ? m.state : {};
     peer.replies = s.replies || {};
     peer.optOut = s.optOut || {};
+    peer.deferredUntil = s.deferredUntil || {};
     peer.paused = !!s.paused;
     peer.alertsOff = !!s.alertsOff;
     peerLoaded = true;
@@ -168,12 +170,37 @@ async function loadPeerState() {
 function replyRec(id) {
   return (IS_COLD ? peer.replies[id] : ST.replies[id]) || null;
 }
+/* Customer-requested deferral ("can't schedule until Jan 5"): the reply job
+ * stores the resume date in ST.deferredUntil; the cold job reads its peer copy
+ * so no cold text, close-out or voicemail goes out before that date. Falls
+ * back to the reply record so older state files still work. */
+function deferredUntilMs(id) {
+  var map = (IS_COLD ? peer.deferredUntil : ST.deferredUntil) || {};
+  var v = map[id];
+  var ms = v ? Date.parse(v.until || v.date || v.deferUntil || "") : 0;
+  if (ms && !isNaN(ms)) return ms;
+  var rec = replyRec(id);
+  if (rec && (rec.action === "deferred" || rec.deferredUntil || rec.deferUntil)) {
+    ms = Date.parse(rec.deferredUntil || rec.deferUntil || "");
+    return isNaN(ms) ? 0 : ms;
+  }
+  return 0;
+}
+function isDeferredNow(id) {
+  var ms = deferredUntilMs(id);
+  return !!(ms && ms > NOW);
+}
 function replyHold(rec) {
   if (!rec) return false;
   if (rec.booked) return true;
   var at = rec.at ? Date.parse(rec.at) : 0;
   var age = at ? (NOW - at) : 1e12;
   if (rec.action === "optout") return true;
+  if (rec.action === "deferred") {
+    var du = Date.parse(rec.deferredUntil || rec.deferUntil || "");
+    if (du && du > NOW) return true;
+    if (!du && age < 30 * 86400000) return true;
+  }
   if (rec.action === "proposed" && age < 14 * 86400000) return true;
   if ((rec.action === "manual" || rec.action === "booked-manual") && age < 7 * 86400000) return true;
   return false;
@@ -896,6 +923,27 @@ function fmtTime(ms) {
   return h + ":" + pad2(c.mi) + " " + (c.hh < 12 ? "AM" : "PM");
 }
 function addrShort(o) { return String(o.address || "").trim() + (o.city ? ", " + String(o.city).trim() : ""); }
+function fmtPhone(p) {
+  var d = digitsOf(p);
+  return d ? "(" + d.slice(0, 3) + ") " + d.slice(3, 6) + "-" + d.slice(6) : String(p || "").trim();
+}
+/* Compact order context for the Trevor/Matt attention texts: order id,
+ * property address, and phone (reply/alternate number first, with the order
+ * phone appended when they differ). Callers append the customer's message. */
+function orderAlertContext(o, phone) {
+  var parts = ["Order " + o.id];
+  var addr = addrShort(o);
+  if (addr) parts.push(addr);
+  var contact = digitsOf(phone) || digitsOf(o.phone);
+  var main = digitsOf(o.phone);
+  if (contact) {
+    parts.push("Phone " + fmtPhone(contact) + ((main && contact !== main) ? " (order phone " + fmtPhone(main) + ")" : ""));
+  }
+  return parts.join(" | ");
+}
+function alertMessageText(raw) {
+  return String(raw || "").replace(/\s+/g, " ").trim().slice(0, 180);
+}
 
 /* A message's metadata date ("December 14 2026, 11:00 AM"). */
 function fullDateMs(full) {
@@ -1212,7 +1260,8 @@ async function syncCalendarAppointmentsToNiis(queue) {
         STATS.selfBookedManual.push(order.id + " at " + fmtTime(cev.start));
         if (!ST.notifiedManual["selfbooked|" + cev.eventId]) {
           ST.notifiedManual["selfbooked|" + cev.eventId] = new Date(NOW).toISOString();
-          notifyLines.push("Self-booked appointment today needs manual NIIS entry: order " + order.id + " at " + fmtTime(cev.start));
+          notifyLines.push("Self-booked appointment today needs manual NIIS entry: " + orderAlertContext(order, cev.phone || order.phone) +
+            " | Appointment: " + fmtDay(cev.start) + " at " + fmtTime(cev.start) + (cev.summary ? " | " + String(cev.summary).replace(/\s+/g, " ").trim().slice(0, 120) : ""));
         }
       }
       continue;
@@ -1628,6 +1677,130 @@ function parseWhen(raw, nowMs) {
   return out;
 }
 
+/* Detect "can't schedule until <date>" style replies. Returns null when the
+ * message is not a deferral, otherwise { intent, ms, explicit, assumed } with
+ * ms at ET midnight on the first day texts may resume (0 when an explicit date
+ * could not be used, e.g. it is today/past or implausibly far out). Positive
+ * availability ("Jan 5 works", "available after Jan 5") is NOT a deferral. */
+function parseDeferUntil(raw, nowMs) {
+  var now = etClock(nowMs);
+  var todayStart = etMs(now.y, now.m, now.d, 0, 0);
+  var t = " " + String(raw || "").toLowerCase()
+    .replace(/[\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/[^a-z0-9:/. ]+/g, " ")
+    .replace(/\s+/g, " ") + " ";
+  var parsed = parseWhen(raw, nowMs);
+  var maxMs = nowMs + 366 * 86400000;
+  function finish(ms, explicit) {
+    if (ms) {
+      if (!isNaN(ms) && ms > todayStart && ms <= maxMs) return { intent: true, ms: ms, explicit: !!explicit, assumed: false };
+      return { intent: true, ms: 0, explicit: true, assumed: false };
+    }
+    return { intent: true, ms: todayStart + 30 * 86400000, explicit: false, assumed: true };
+  }
+  function monthNextFirst(mi) {
+    var ty = now.y + (mi < now.m ? 1 : 0), tm = mi + 1;
+    if (tm > 12) { tm = 1; ty++; }
+    return etMs(ty, tm, 1, 0, 0);
+  }
+
+  var cantUntil = /\b(can t|cannot|cant|unable|not able|isn t|isnt|won t|wont)\b[^.!?]{0,70}\b(until|before|till)\b/.test(t) ||
+    /\bnot\s+(?:until|before)\b/.test(t) ||
+    /\bno\s+(?:earlier|sooner)\s+than\b/.test(t) ||
+    /\b(don t|do not|stop|never)\b[^.!?]{0,50}\b(until|before|till)\b/.test(t) ||
+    /\b(out of town|away|traveling|travelling|on vacation|on holiday|busy)\b[^.!?]{0,50}\b(until|before|till|through)\b/.test(t);
+  var contactLater = /\b(call|text|reach|contact|try|check back|get back|follow up)\b[^.!?]{0,70}\b(later|again|back|after|in|during|until|next)\b/.test(t) ||
+    /\b(later|again)\s+(in|after|during|next)\b/.test(t) ||
+    /\b(after the holidays|after christmas|after the new year)\b/.test(t);
+  if (!cantUntil && !contactLater) return null;
+
+  var ms = 0;
+  /* Relative: "in a couple/few weeks", "in 2 weeks", "in 3 days", "in a month". */
+  if (/\bin\s+a\s+few\s+(?:of\s+)?weeks?\b/.test(t)) ms = todayStart + 21 * 86400000;
+  else if (/\bin\s+a\s+couple\s+(?:of\s+)?weeks?\b/.test(t)) ms = todayStart + 14 * 86400000;
+  if (!ms) {
+    var rel = t.match(/\bin\s+(\d{1,3}|a|an|one|two|three|four|five|six)\s+(day|days|week|weeks|month|months)\b/);
+    if (rel) {
+      var words = { a: 1, an: 1, one: 1, two: 2, three: 3, four: 4, five: 5, six: 6 };
+      var n = /^\d+$/.test(rel[1]) ? parseInt(rel[1], 10) : (words[rel[1]] || 1);
+      if (rel[2].charAt(0) === "d") ms = todayStart + n * 86400000;
+      else if (rel[2].charAt(0) === "w") ms = todayStart + n * 7 * 86400000;
+      else {
+        var td = new Date(Date.UTC(now.y, now.m - 1 + n, now.d));
+        ms = etMs(td.getUTCFullYear(), td.getUTCMonth() + 1, td.getUTCDate(), 0, 0);
+      }
+    }
+  }
+  /* "next month" / "end of the month" -> first of next month. */
+  if (!ms && (/\bnext month\b/.test(t) || /\bend of (?:the )?month\b/.test(t))) {
+    ms = etMs(now.m === 12 ? now.y + 1 : now.y, now.m === 12 ? 1 : now.m + 1, 1, 0, 0);
+  }
+
+  var mon = "(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)";
+  function monthDayMs(mi, dd, plusDays) {
+    var yy = now.y + ((mi < now.m || (mi === now.m && dd < now.d)) ? 1 : 0);
+    return etMs(yy, mi, dd, 0, 0) + (plusDays || 0) * 86400000;
+  }
+  /* "after Jan 5" -> Jan 6; "until Jan 5" -> Jan 5. */
+  if (!ms) {
+    var amd = t.match(new RegExp("\\bafter\\s+" + mon + "\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b"));
+    if (amd) {
+      var ami = monthIndex(amd[1]), add2 = parseInt(amd[2], 10);
+      if (ami >= 1 && add2 >= 1 && add2 <= 31) ms = monthDayMs(ami, add2, 1);
+    }
+  }
+  if (!ms) {
+    var and2 = t.match(/\bafter\s+(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+    if (and2) {
+      var amo = parseInt(and2[1], 10), ad2 = parseInt(and2[2], 10);
+      var ay = and2[3] ? parseInt(and2[3], 10) : now.y;
+      if (ay < 100) ay += 2000;
+      if (!and2[3] && (amo < now.m || (amo === now.m && ad2 < now.d))) ay = now.y + 1;
+      if (amo >= 1 && amo <= 12 && ad2 >= 1 && ad2 <= 31) ms = etMs(ay, amo, ad2, 0, 0) + 86400000;
+    }
+  }
+  /* "after January" (no day) -> Feb 1. */
+  if (!ms) {
+    var amm = t.match(new RegExp("\\bafter\\s+" + mon + "\\b"));
+    if (amm) {
+      var ammi = monthIndex(amm[1]);
+      if (ammi >= 1) ms = monthNextFirst(ammi);
+    }
+  }
+  /* Explicit month/day or numeric date from parseWhen. */
+  if (!ms && parsed.date && /\b(?:january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)\b|\d{1,2}\/\d{1,2}/.test(t)) {
+    ms = etMs(parsed.date.y, parsed.date.m, parsed.date.d, 0, 0);
+  }
+  /* Bare day-of-month: "until the 15th". */
+  if (!ms && !parsed.date) {
+    var dm = t.match(/\b(?:the\s+)?(\d{1,2})(?:st|nd|rd|th)\b/);
+    if (dm) {
+      var dd3 = parseInt(dm[1], 10);
+      if (dd3 >= 1 && dd3 <= 31) {
+        var ty2 = now.y, tm2 = now.m;
+        if (dd3 <= now.d) { tm2++; if (tm2 > 12) { tm2 = 1; ty2++; } }
+        ms = etMs(ty2, tm2, dd3, 0, 0);
+      }
+    }
+  }
+  /* Holidays / new year -> Jan 1 (parseWhen's earliest). */
+  if (!ms && parsed.earliest && /\b(first of the year|new year|new years|next year|after the holidays|after christmas|beginning of the year)\b/.test(t)) {
+    ms = parsed.earliest;
+  }
+  /* "after Friday" -> the day after that Friday. */
+  if (!ms && parsed.date && /\bafter\s+(?:sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/.test(t)) {
+    ms = etMs(parsed.date.y, parsed.date.m, parsed.date.d, 0, 0) + 86400000;
+  }
+  if (!ms && parsed.date) ms = etMs(parsed.date.y, parsed.date.m, parsed.date.d, 0, 0);
+  if (!ms && parsed.earliest) ms = parsed.earliest;
+  return finish(ms, !!ms);
+}
+
+/* A customer who was deferred but now says to go ahead clears the hold. */
+function clearsDeferral(norm) {
+  return /\b(changed my mind|never ?mind|go ahead|schedule (?:me )?(?:now|today)|book (?:me )?(?:now|today)|available (?:now|today)|ready (?:now|today)|now works|today works|this week works|can (?:schedule|do) (?:it )?(?:now|today))\b/.test(norm);
+}
+
 /* If we already offered times, prefer a choice from that list. */
 function pickProposed(rec, norm, parsed) {
   var slots = (rec && rec.slots) ? rec.slots.map(function (s) { return Date.parse(s); }) : [];
@@ -1694,14 +1867,56 @@ async function handleReply(o, th, stt) {
     ST.replies[o.id] = rec;
   }
 
-  if (/\b(unsubscribe|remove me|do not text|don t text|no more texts|no more messages|stop texting|stop text|stop messaging|stop sending (me )?(texts|messages))\b/.test(norm) ||
-      /(^|\s)(please\s+)?stop(\s+please)?\s*[.!]*\s*$/.test(norm)) {
+  /* A dated "don't text me until January" is a deferral, not a permanent
+   * opt-out; permanent words (unsubscribe / remove me / no more / forever)
+   * still win. */
+  var deferInfo = parseDeferUntil(raw, NOW);
+  var existingDeferMs = deferredUntilMs(o.id);
+  if (existingDeferMs && existingDeferMs <= NOW) {
+    delete ST.deferredUntil[o.id];
+    existingDeferMs = 0;
+  }
+  var permanentOptOut = /\b(unsubscribe|remove me|no more texts|no more messages|forever|permanently|never text)\b/.test(norm);
+  var optOutMatch = /\b(unsubscribe|remove me|do not text|don t text|no more texts|no more messages|stop texting|stop text|stop messaging|stop sending (me )?(texts|messages))\b/.test(norm) ||
+      /(^|\s)(please\s+)?stop(\s+please)?\s*[.!]*\s*$/.test(norm);
+  if (optOutMatch && !(deferInfo && deferInfo.ms && !permanentOptOut)) {
     ST.optOut[ownDigits || o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
     if (digitsOf(rec.contactPhone) && digitsOf(rec.contactPhone) !== ownDigits) {
       ST.optOut[digitsOf(rec.contactPhone)] = { date: ET.today, ts: new Date(NOW).toISOString() };
     }
     remember("optout");
     return { action: "optout", raw: raw };
+  }
+
+  /* Customer-requested deferral ("can't schedule until Jan 5"): record the
+   * resume date, log a NIIS note (recordReply), and stay silent until then.
+   * Runs before the human/booked guards so the hold is honored even if a human
+   * later messages the thread; an explicit "now works / go ahead" clears it
+   * and normal handling (including the human guard) resumes. */
+  if (existingDeferMs && existingDeferMs > NOW) {
+    if (clearsDeferral(norm)) {
+      delete ST.deferredUntil[o.id];
+      delete rec.deferredUntil; delete rec.deferUntil; delete rec.deferText; delete rec.deferAssumed;
+      existingDeferMs = 0;
+    } else if (deferInfo && deferInfo.ms && deferInfo.ms !== existingDeferMs) {
+      ST.deferredUntil[o.id] = { until: isoEt(deferInfo.ms), date: ET.today, ts: new Date(NOW).toISOString(), text: raw.slice(0, 200), assumed: !!deferInfo.assumed };
+      remember("deferred", { deferredUntil: isoEt(deferInfo.ms), deferText: raw.slice(0, 200), deferAssumed: !!deferInfo.assumed, slots: undefined });
+      return { action: "deferred", raw: raw, deferUntil: deferInfo.ms, assumed: !!deferInfo.assumed, updated: true };
+    } else {
+      remember("deferred", { deferredUntil: isoEt(existingDeferMs), deferText: rec.deferText || raw.slice(0, 200), slots: undefined });
+      return { action: "deferred", raw: raw, deferUntil: existingDeferMs, alreadyDeferred: true };
+    }
+  }
+  if (deferInfo && deferInfo.ms) {
+    ST.deferredUntil[o.id] = { until: isoEt(deferInfo.ms), date: ET.today, ts: new Date(NOW).toISOString(), text: raw.slice(0, 200), assumed: !!deferInfo.assumed };
+    remember("deferred", { deferredUntil: isoEt(deferInfo.ms), deferText: raw.slice(0, 200), deferAssumed: !!deferInfo.assumed, slots: undefined });
+    return { action: "deferred", raw: raw, deferUntil: deferInfo.ms, assumed: !!deferInfo.assumed };
+  }
+  if (deferInfo && deferInfo.intent && deferInfo.explicit && !deferInfo.ms) {
+    /* Said "can't until <date>" but the date is today/past or implausible:
+     * do not guess a proposal time — hand it to a human. */
+    remember("manual", { deferAmbiguous: true });
+    return { action: "manual", raw: raw };
   }
 
   /* A human already answered in this thread after our last automation action
@@ -1852,7 +2067,19 @@ async function recordReply(o, th, stt) {
     var msig = o.id + "|" + (r.raw || "").slice(0, 120);
     if (!ST.notifiedManual[msig]) {
       notifyManualSigs.push(msig);
-      notifyLines.push("Manual reply needs you: order " + o.id + (alt ? " (alt " + alt + ")" : ""));
+      notifyLines.push("Manual reply needs you: " + orderAlertContext(o, alt || o.phone) +
+        (alertMessageText(r.raw) ? ' | Customer said: "' + alertMessageText(r.raw) + '"' : ""));
+    }
+  } else if (r.action === "deferred") {
+    if (!r.alreadyDeferred) {
+      STATS.replyDeferred.push(o.id + " until " + fmtDay(r.deferUntil) + (r.assumed ? " (assumed)" : "") + (r.updated ? " (updated)" : "") + suf);
+      var dsig = "deferred|" + o.id + "|" + (r.raw || "").slice(0, 120) + "|" + (r.deferUntil || "");
+      if (!ST.notifiedManual[dsig]) {
+        notifyManualSigs.push(dsig);
+        notifyLines.push("Customer asked to wait: " + orderAlertContext(o, alt || o.phone) +
+          (alertMessageText(r.raw) ? ' | Customer said: "' + alertMessageText(r.raw) + '"' : "") +
+          " | Do not text until " + fmtDay(r.deferUntil) + (r.assumed ? " (assumed date)" : ""));
+      }
     }
   } else if (r.action === "optout") {
     STATS.optedOut.push(o.id + (r.raw ? ' "' + r.raw.slice(0, 50) + '"' : ""));
@@ -1868,6 +2095,19 @@ async function recordReply(o, th, stt) {
       replyLogIds.push(o.id);
     } else {
       ST.pendingLog[o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    }
+  }
+  /* Deferral note in NIIS: record the customer's requested wait date so a
+   * human sees it in the order notes (and a failed log retries via pendingLog). */
+  if (r.action === "deferred" && !r.alreadyDeferred && !DRY) {
+    var dnote = "Customer asked to wait until " + fmtDay(r.deferUntil) + " before scheduling. Do not text until then. (Automated deferral)";
+    if (canStart(9000)) {
+      var dlr = await logAttempt(niisTab, o.id, dnote);
+      niisTab = dlr.tab || niisTab;
+      STATS.replyLogged.push(o.id);
+      replyLogIds.push(o.id);
+    } else {
+      ST.pendingLog[o.id] = { date: ET.today, ts: new Date(NOW).toISOString(), note: dnote };
     }
   }
   return r;
@@ -1894,6 +2134,7 @@ async function tgForceText(byId, id) {
   if (isOptOut(o, d)) return "That number asked not to be texted - not sending.";
   var rec = replyRec(id);
   if (rec && rec.booked) return "Order " + id + " is already booked.";
+  if (isDeferredNow(id)) return "Order " + id + " is deferred until " + fmtDay(deferredUntilMs(id)) + " per customer request - not sending.";
   if (replyHold(rec)) return "Order " + id + " is held by the reply flow right now.";
   var th = await readThreadCached(gvTab, d);
   var stt = latestInbound(th);
@@ -2005,6 +2246,8 @@ const STATS = {
   reminderErrors: [],
   replyProposed: [],
   replyManual: [],
+  replyDeferred: [],
+  deferredHold: [],
   humanHold: [],
   optedOut: [],
   replyErrors: [],
@@ -2143,6 +2386,13 @@ try {
   if (doCloses) for (var ci = 0; ci < queue.length; ci++) {
     var q = queue[ci];
     if (q.attempts < 3) continue;
+    var qDefer = deferredUntilMs(q.id);
+    if (qDefer && qDefer > NOW) {
+      var qdLabel = q.id + "(until " + fmtDay(qDefer) + ")";
+      if (STATS.deferredHold.indexOf(qdLabel) < 0) STATS.deferredHold.push(qdLabel);
+      STATS.closeDeferred.push(q.id + "(customer deferred)");
+      continue;
+    }
     if (q.dnt) continue;
     if (closeCount >= MAX_CLOSES) { STATS.closeDeferred.push(q.id + "(cap)"); continue; }
     var qt = ST.texted[q.id];
@@ -2218,6 +2468,12 @@ try {
     if (isOptOut(o, d)) { STATS.dnt.push(o.id + "(opt-out)"); continue; }
     var rb = replyRec(o.id);
     if (rb && rb.booked) continue; /* already on the calendar */
+    var oDefer = deferredUntilMs(o.id);
+    if (oDefer && oDefer > NOW) {
+      var odLabel = o.id + "(until " + fmtDay(oDefer) + ")";
+      if (STATS.deferredHold.indexOf(odLabel) < 0) STATS.deferredHold.push(odLabel);
+      continue;
+    }
     var vprev = ST.voicemails[o.id];
     if (vprev && vprev.date === ET.today) { STATS.already.push(o.id); continue; }
     if (slyConfigured() && vprev) { STATS.already.push(o.id + "(voicemail sent)"); continue; }
@@ -2382,6 +2638,13 @@ try {
     var when = v && v.at ? Date.parse(v.at) : 0;
     if (!when || when < syncCutoff) delete ST.selfBookedSync[k];
   });
+  /* Keep a deferral until 30 days after its resume date passes; invalid
+   * entries are dropped. (In the cold role this map is read-only peer state.) */
+  Object.keys(ST.deferredUntil).forEach(function (k) {
+    var v = ST.deferredUntil[k];
+    var until = v ? Date.parse(v.until || v.date || "") : 0;
+    if (!until || isNaN(until) || until < NOW - 30 * 86400000) delete ST.deferredUntil[k];
+  });
 
   var awaiting = [];
   for (var ari = 0; ari < STATS.awaitingReply.length; ari++) {
@@ -2409,6 +2672,7 @@ try {
     if (STATS.reminderErrors.length) P.push("Reminder issues: " + STATS.reminderErrors.slice(0, 5).join(" | "));
     if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
     if (STATS.replyProposed.length) P.push("Times proposed: " + STATS.replyProposed.slice(0, 10).join(", "));
+    if (STATS.replyDeferred.length) P.push("Customer-requested deferrals: " + STATS.replyDeferred.slice(0, 10).join(", "));
     if (STATS.replyManual.length) P.push("Replies left for manual: " + STATS.replyManual.slice(0, 10).join(", "));
     if (STATS.humanHold.length) P.push("Human-handled threads left alone: " + STATS.humanHold.slice(0, 10).join(", "));
     if (STATS.optedOut.length) P.push("Asked not to text: " + STATS.optedOut.slice(0, 10).join(", "));
@@ -2420,6 +2684,7 @@ try {
     if (STATS.noPhone.length) P.push("No phone: " + STATS.noPhone.join(", "));
     if (STATS.dnt.length) P.push("DO NOT TEXT: " + STATS.dnt.join(", "));
     if (STATS.deferred.length) P.push("Text deferred to next run: " + STATS.deferred.length);
+    if (STATS.deferredHold.length) P.push("Waiting until customer-requested date (" + STATS.deferredHold.length + "): " + STATS.deferredHold.slice(0, 20).join(", "));
     if (STATS.closeSkipped.length) P.push("Not closed (attempts/63 rule): " + STATS.closeSkipped.slice(0, 20).join(", "));
     if (STATS.closeDeferred.length) P.push("Close-outs deferred: " + STATS.closeDeferred.length);
     if (STATS.peerWarn) P.push("Shared state: " + STATS.peerWarn);
@@ -2450,7 +2715,7 @@ try {
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
   var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length;
-  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
   if (IS_REPLY) {

@@ -27,6 +27,13 @@ reminder texts.
   thread is treated as human-handled: no auto-reply booking/proposal over it, no cold
   text or voicemail piled on top, and no duplicate reminder — it is reported as a
   manual hold instead.
+- **Customer-requested deferrals** — if a reply says they can't schedule until a date
+  (“can't until Jan 5”, “try me after the holidays”, “don't text me until next month”),
+  the automation logs a NIIS note (“Customer asked to wait until <date>…”), stores the
+  resume date in `deferredUntil`, and sends **no** cold text, close-out, voicemail, or
+  Telegram `/text` for that order until that date. A clear “now works / go ahead” lifts
+  the hold. A dated “don't text me until <date>” is treated as a deferral, not a
+  permanent opt-out (permanent words like “unsubscribe” still opt out).
 - **Alternate contact numbers** — if a customer provides a different number in the
   thread (e.g. “contact my property manager at 216-555-1234”), that number is saved on
   the order and all proposals, booking confirmations, reminders, and replies from that
@@ -43,6 +50,9 @@ reminder texts.
 - **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
   Telegram only); `/status`, `/text <id>`, `/pause`, `/resume`, `/alerts on|off` are
   handled by the reply job. Telegram polling and commands only run inside this app.
+  Order-related alerts include the order id, property address, phone number, and the
+  customer's exact message (e.g. `Manual reply needs you: Order 7480446 | 49 MONROE ST,
+  MONROEVILLE | Phone (216) … | Customer said: "…"`).
 - **Web dashboard** — port **8787**, HTTP Basic auth. Shows queue/last run reports,
   today's texts, replies, offered/booked times, upcoming calendar appointments with
   addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/
