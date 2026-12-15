@@ -1393,9 +1393,10 @@ async function replyScan(byPhone, maxReads) {
     await recordReply(o, th, stt);
     var rr = ST.replies[o.id];
     if (rr && rr.action !== "error" && rr.action !== "propose-failed") {
-      rr.listSig = sig;
       if (!rr.sigs || typeof rr.sigs !== "object") rr.sigs = {};
+      if (rr.listSig && rr.listSig !== sig) rr.sigs[rr.listSig] = true;
       rr.sigs[sig] = true;
+      rr.listSig = sig;
       var sigKeys = Object.keys(rr.sigs);
       if (sigKeys.length > 10) sigKeys.slice(0, sigKeys.length - 10).forEach(function (sk) { delete rr.sigs[sk]; });
     }
