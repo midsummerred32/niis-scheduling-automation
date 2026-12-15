@@ -1157,13 +1157,16 @@ function matchOrderForEvent(ev, queue) {
       if (rec && digitsOf(rec.contactPhone) === ep) return o;
     }
   }
+  /* Fall back to street address: the calendar form's "Property address" often
+   * includes a different mailing city than NIIS uses, so compare the queue's
+   * street-only address against the start of the calendar address. */
   var ea = normAddr(ev.address || ev.location);
   if (ea) {
     for (var b = 0; b < queue.length; b++) {
       var q = queue[b];
-      var oa = normAddr((q.address || "") + " " + (q.city || ""));
-      if (!oa) continue;
-      if (ea === oa || ea.indexOf(oa) >= 0 || oa.indexOf(ea) >= 0) return q;
+      var oa = normAddr(q.address);
+      if (!oa || oa.length < 5) continue;
+      if (ea === oa || ea.indexOf(oa + " ") === 0 || oa.indexOf(ea + " ") === 0) return q;
     }
   }
   return null;
