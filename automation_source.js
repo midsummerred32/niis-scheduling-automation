@@ -1313,9 +1313,15 @@ async function gcalTodayAppointments() {
   }
 }
 
-/* Text a day-of reminder once per appointment (state keyed by calendar event id). */
+/* Text a day-of reminder once per appointment (state keyed by calendar event id).
+ * Reminders keep the 7 AM–6 PM ET window even though the reply job now runs
+ * all day: outside that window the reminder is simply picked up by the next
+ * in-window reply run (appointments are still future today per the start
+ * check below). */
 async function sendAppointmentReminders() {
   if (DRY || ST.paused) return;
+  var remClock = etClock(NOW);
+  if (remClock.hh < 7 || remClock.hh > 18) return;
   var appts = await gcalTodayAppointments();
   if (!appts || !appts.length) return;
   for (var i = 0; i < appts.length; i++) {
