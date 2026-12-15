@@ -53,6 +53,9 @@ const GCAL = {
  * inspections with a 30 minute travel gap between them. */
 const VISIT_MIN = 30;
 const TRAVEL_MIN = 30;
+const TRAVEL_SAFETY_MIN = 10;   /* cushion added to estimated drive time */
+const TRAVEL_FALLBACK_MIN = 45; /* when an address cannot be geocoded/routed */
+const TRAVEL_CACHE_DAYS = 45;
 const LEAD_MIN = 120;
 const SLOT_HORIZON_DAYS = 30;
 const SUMMIT = new Set(("AKRON|BARBERTON|BATH|BOSTON HEIGHTS|CLINTON|COPLEY|COVENTRY|COVENTRY TOWNSHIP|CUYAHOGA FALLS|FAIRLAWN|GREEN|HUDSON|LAKEMORE|MACEDONIA|MOGADORE|MONROE FALLS|MUNROE FALLS|NEW FRANKLIN|NORTHFIELD|NORTON|PENINSULA|REMINDERVILLE|RICHFIELD|SAGAMORE HILLS|SILVER LAKE|SPRINGFIELD|STOW|TALLMADGE|TWINSBURG|BOSTON|NORTHAMPTON").split("|"));
@@ -139,6 +142,9 @@ if (!ST.voicemails) ST.voicemails = {};
 if (!ST.selfBookedSync) ST.selfBookedSync = {};
 if (!ST.deferredUntil) ST.deferredUntil = {};
 if (!ST.agendaSent) ST.agendaSent = {};
+if (!ST.travelCache) ST.travelCache = {};
+if (!ST.travelGeo) ST.travelGeo = {};
+if (!ST.conflictResolutions) ST.conflictResolutions = {};
 if (ST.tgOffset == null) ST.tgOffset = 0;
 if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;
@@ -819,9 +825,14 @@ async function executeReschedule(o, rec, newStartMs, contactDigits) {
   var ownStart = cur.startMs || oldStartMs;
   var ownEnd = cur.endMs || (ownStart + VISIT_MIN * 60000);
   var durMs = (ownEnd > ownStart) ? (ownEnd - ownStart) : VISIT_MIN * 60000;
-  var busy = await gcalBusy(newStartMs - 3600000, newStartMs + durMs + 3600000);
+  var xc = etClock(newStartMs);
+  var winFrom = etMs(xc.y, xc.m, xc.d, 0, 0);
+  var busy = await gcalBusy(winFrom, winFrom + 30 * 3600000);
   if (busy == null) return { ok: false, err: "calendar-unavailable", oldStart: ownStart, eventId: eventId };
-  if (busyConflict(busyWithoutOwn(busy, ownStart, ownEnd), newStartMs, newStartMs + durMs)) {
+  var candAddr = addrShort(o) + (o.zip ? " " + o.zip : "");
+  var otherBusy = busyWithoutOwn(busy, ownStart, ownEnd, eventId);
+  await prefetchTravel(candAddr, otherBusy);
+  if (slotTravelConflicts(otherBusy, candAddr, newStartMs, newStartMs + durMs).length) {
     return { ok: false, err: "conflict", oldStart: ownStart, eventId: eventId };
   }
   var gr = await gcalReschedule(eventId, newStartMs, durMs);
@@ -1096,27 +1107,50 @@ async function gcalToken() {
   return null;
 }
 
-/* Busy intervals, cached for the run. */
+/* Busy intervals for [fromMs, toMs], cached for the run. Uses the events list
+ * (instead of freeBusy) so each busy interval carries its location — needed
+ * for travel-time conflict checks between appointments. Skips cancelled and
+ * transparent events. All-day events are converted to ET midnights. */
 async function gcalBusy(fromMs, toMs) {
   if (busyCache && busyCache.from <= fromMs && busyCache.to >= toMs) return busyCache.busy;
   var tok = await gcalToken();
   if (!tok) return null;
   try {
-    var r = await fetch("https://www.googleapis.com/calendar/v3/freeBusy", {
-      method: "POST",
-      headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
-      body: JSON.stringify({
-        timeMin: isoEt(fromMs),
-        timeMax: isoEt(toMs),
-        timeZone: "America/New_York",
-        items: [{ id: GCAL.calendar }]
-      }),
-      signal: reqSignal()
-    });
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events?singleEvents=true&orderBy=startTime&maxResults=250&fields=" +
+      encodeURIComponent("items(id,summary,location,description,start,end,status,transparency)") +
+      "&timeMin=" + encodeURIComponent(isoEt(fromMs)) +
+      "&timeMax=" + encodeURIComponent(isoEt(toMs)), {
+        headers: { Authorization: "Bearer " + tok },
+        signal: reqSignal()
+      });
     var j = await r.json();
     if (!r.ok) { STATS.errors.push("calendar-busy:" + ((j.error && j.error.status) || r.status)); return null; }
-    var cal = j.calendars && j.calendars[GCAL.calendar];
-    var busy = (cal && cal.busy) ? cal.busy : [];
+    var busy = [];
+    var parsePt = function (pt, isEnd) {
+      if (!pt) return NaN;
+      if (pt.dateTime) return Date.parse(pt.dateTime);
+      if (pt.date) {
+        var m = String(pt.date).match(/^(\d{4})-(\d{2})-(\d{2})/);
+        if (!m) return NaN;
+        var ms = etMs(parseInt(m[1], 10), parseInt(m[2], 10), parseInt(m[3], 10), 0, 0);
+        return isEnd ? ms : ms;
+      }
+      return NaN;
+    };
+    (j.items || []).forEach(function (it) {
+      if (!it || it.status === "cancelled" || it.transparency === "transparent") return;
+      var s = parsePt(it.start, false), e = parsePt(it.end, true);
+      if (isNaN(s) || isNaN(e) || e <= s) return;
+      var allDay = !!(it.start && it.start.date && !it.start.dateTime);
+      busy.push({
+        start: it.start.dateTime || it.start.date,
+        end: it.end.dateTime || it.end.date,
+        startMs: s, endMs: e, allDay: allDay,
+        eventId: it.id || "", summary: it.summary || "",
+        location: String(it.location || "").trim()
+      });
+    });
     busyCache = { from: fromMs, to: toMs, busy: busy };
     return busy;
   } catch (e) {
@@ -1484,6 +1518,192 @@ async function syncCalendarAppointmentsToNiis(queue) {
   }
 }
 
+/* ---------- travel-conflict scanner / auto-resolver ---------- */
+/* All upcoming inspection appointments (automation-booked USAA events and
+ * self-booked Property Inspections link events), including ones without a
+ * phone, for the travel-conflict scan. */
+function parseConflictEvent(it) {
+  if (!it || it.status === "cancelled") return null;
+  var sm = String(it.summary || "");
+  if (!(/\bUSAA\b|Property Inspections?\b/i.test(sm))) return null;
+  if (it.start && it.start.date && !it.start.dateTime) return null; /* skip all-day */
+  var s = it.start && it.start.dateTime ? Date.parse(it.start.dateTime) : NaN;
+  var e = it.end && it.end.dateTime ? Date.parse(it.end.dateTime) : NaN;
+  if (isNaN(s)) return null;
+  if (isNaN(e) || e <= s) e = s + VISIT_MIN * 60000;
+  var pe = parseInspectionEvent(it);
+  var descRaw = String(it.description || "");
+  var descPlain = descRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ");
+  var orderId = (pe && pe.orderId) || ((descPlain.match(/\bOrder\s+(\d{5,})/i) || [])[1] || "");
+  var loc = String(it.location || "").trim();
+  if (!loc && pe && pe.address) loc = pe.address;
+  if (!loc) {
+    var pa = descPlain.match(/Property address\b\s*:?\s*([^\n]+)/i);
+    if (pa) loc = pa[1].trim();
+  }
+  return {
+    eventId: it.id || "", summary: sm, location: loc,
+    start: s, end: e, orderId: orderId, phone: pe ? pe.phone : ""
+  };
+}
+
+async function gcalInspectionEvents() {
+  var tok = await gcalToken();
+  if (!tok) return null;
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events?singleEvents=true&orderBy=startTime&maxResults=250&fields=" +
+      encodeURIComponent("items(id,summary,location,description,start,end,status)") +
+      "&timeMin=" + encodeURIComponent(isoEt(NOW - 3600000)) +
+      "&timeMax=" + encodeURIComponent(isoEt(NOW + 45 * 86400000)), {
+        headers: { Authorization: "Bearer " + tok },
+        signal: reqSignal()
+      });
+    var j = await r.json();
+    if (!r.ok) { STATS.errors.push("conflict:list:" + ((j.error && j.error.status) || r.status)); return null; }
+    var out = [];
+    (j.items || []).forEach(function (it) {
+      var ce = parseConflictEvent(it);
+      if (ce && ce.end > NOW) out.push(ce);
+    });
+    out.sort(function (a, b) { return a.start - b.start; });
+    return out;
+  } catch (e) {
+    STATS.errors.push("conflict:list:" + String(e && e.message ? e.message : e).slice(0, 40));
+    return null;
+  }
+}
+
+/* The reply record when an inspection event is one the automation booked for
+ * an order (so it can be moved + communicated automatically). */
+function autoBookedRec(ev) {
+  if (!ev || !ev.orderId) return null;
+  var rec = ST.replies[ev.orderId];
+  if (rec && rec.booked && rec.booked.id === ev.eventId) return rec;
+  return null;
+}
+
+function conflictEventLabel(ev) {
+  var loc = String(ev.location || ev.summary || ev.eventId || "?").replace(/\s+/g, " ").trim();
+  return fmtTime(ev.start) + " " + loc.slice(0, 70);
+}
+
+/* Scan upcoming inspection appointments for pairs that cannot be driven
+ * between in the time gap (drive time + cushion, min 30 min). When a
+ * conflicting event was booked by the automation, move it to the nearest
+ * feasible slot (calendar + NIIS + customer text) and alert the owner.
+ * Conflicts between self-booked events are flagged for manual reschedule.
+ * Throttled to once per 15 minutes; one auto-reschedule per run (the next run
+ * rescans the fresh calendar to catch remaining conflicts). */
+async function resolveScheduleConflicts() {
+  if (ST.paused) return;
+  if (!DRY && ST.conflictScanAt && (NOW - ST.conflictScanAt) < 15 * 60000) return;
+  if (!canStart(25000)) return;
+  var evs = await gcalInspectionEvents();
+  if (!evs || evs.length < 2) { if (!DRY) ST.conflictScanAt = NOW; return; }
+  if (!DRY) ST.conflictScanAt = NOW;
+  var busyAll = evs.map(function (ev) {
+    return {
+      eventId: ev.eventId, summary: ev.summary, location: ev.location,
+      start: isoEt(ev.start), end: isoEt(ev.end), startMs: ev.start, endMs: ev.end
+    };
+  });
+  var pairs = [];
+  for (var i = 0; i + 1 < evs.length; i++) {
+    var a = evs[i], b = evs[i + 1];
+    var ca = etClock(a.start), cb = etClock(b.start);
+    if (ca.y !== cb.y || ca.m !== cb.m || ca.d !== cb.d) continue;
+    var need = await driveNeedMin(a.location, b.location);
+    var gapMin = (b.start - a.end) / 60000;
+    if (gapMin < need) pairs.push({ a: a, b: b, gapMin: Math.round(gapMin), needMin: need });
+  }
+  if (!pairs.length) { busyCache = null; return; }
+  busyCache = null;
+  for (var pi = 0; pi < pairs.length; pi++) {
+    var pr = pairs[pi];
+    var detail = fmtDay(pr.a.start) + ": " + conflictEventLabel(pr.a) + " -> " + conflictEventLabel(pr.b) +
+      " (gap " + pr.gapMin + " min, drive needs " + pr.needMin + " min)";
+    if (DRY) {
+      var dryCands = [];
+      if (autoBookedRec(pr.b)) dryCands.push(pr.b);
+      if (autoBookedRec(pr.a)) dryCands.push(pr.a);
+      var dryMove = " [manual]";
+      if (dryCands.length) {
+        var dc = dryCands[0];
+        var dObj = { id: dc.orderId, phone: dc.phone || "", address: dc.location || dc.summary, city: "", zip: "", attempts: 0, dnt: false };
+        var dOther = busyWithoutOwn(busyAll, dc.start, dc.end, dc.eventId);
+        var dSlots = await openSlots(dOther, NOW + LEAD_MIN * 60000, NOW + 21 * 86400000, 6, 1, dObj.address);
+        dryMove = dSlots.length
+          ? " [would move order " + dc.orderId + " to " + fmtDay(dSlots[0]) + " " + fmtTime(dSlots[0]) + "]"
+          : " [no feasible slot found for order " + dc.orderId + "]";
+      }
+      STATS.conflictDry.push(detail + dryMove);
+      continue;
+    }
+    /* Prefer moving the later event (the one that can't be reached in time),
+     * then the earlier one. Only automation-booked events are safe to move. */
+    var candidates = [];
+    if (autoBookedRec(pr.b)) candidates.push(pr.b);
+    if (autoBookedRec(pr.a)) candidates.push(pr.a);
+    var resolved = false, lastErr = "";
+    for (var ci = 0; ci < candidates.length && !resolved; ci++) {
+      var cand = candidates[ci];
+      if (!canStart(22000)) break;
+      var rec = autoBookedRec(cand);
+      if (!rec) continue;
+      var orderObj = {
+        id: cand.orderId, phone: cand.phone || digitsOf(rec.contactPhone),
+        address: cand.location || cand.summary, city: "", zip: "", attempts: 0, dnt: false
+      };
+      var otherBusy = busyWithoutOwn(busyAll, cand.start, cand.end, cand.eventId);
+      var cc = etClock(cand.start);
+      var dayStart = etMs(cc.y, cc.m, cc.d, 0, 0);
+      var dayEnd = dayStart + 86400000 - 60000;
+      var fromDay = Math.max(NOW + LEAD_MIN * 60000, dayStart);
+      var slots = [];
+      try {
+        if (fromDay <= dayEnd) slots = await openSlots(otherBusy, fromDay, dayEnd, 3, 1, orderObj.address);
+        if (!slots.length) slots = await openSlots(otherBusy, NOW + LEAD_MIN * 60000, NOW + 21 * 86400000, 6, 1, orderObj.address);
+      } catch (e) { STATS.errors.push("conflict:slots:" + String(e && e.message ? e.message : e).slice(0, 40)); }
+      var dest = digitsOf(rec.contactPhone) || digitsOf(cand.phone);
+      for (var si = 0; si < slots.length && si < 6 && !resolved; si++) {
+        if (!canStart(16000)) break;
+        var xr = await executeReschedule(orderObj, rec, slots[si], dest);
+        if (xr.ok) {
+          rec.action = "rescheduled";
+          rec.at = new Date(NOW).toISOString();
+          rec.textOk = xr.textOk; rec.niisOk = xr.niisOk; rec.niisErr = xr.niisErr || "";
+          ST.replies[cand.orderId] = rec;
+          resolved = true;
+          var rkey = cand.eventId + "|" + isoEt(cand.start) + "|" + isoEt(xr.start);
+          ST.conflictResolutions[rkey] = {
+            at: new Date(NOW).toISOString(), orderId: cand.orderId, eventId: cand.eventId,
+            from: isoEt(xr.oldStart), to: isoEt(xr.start), textOk: xr.textOk, niisOk: xr.niisOk
+          };
+          STATS.conflictRescheduled.push(cand.orderId + " moved " + fmtDay(xr.oldStart) + " " + fmtTime(xr.oldStart) +
+            " -> " + fmtDay(xr.start) + " " + fmtTime(xr.start) + " (" + detail + ")" +
+            (xr.textOk ? "" : " [confirm text failed]") + (xr.niisOk ? "" : " [NIIS update failed: " + (xr.niisErr || "?") + "]"));
+          notifyLines.push("Auto-rescheduled to avoid a travel conflict: " + orderAlertContext(orderObj, dest) +
+            " | " + detail + " | Moved to " + fmtDay(xr.start) + " at " + fmtTime(xr.start) +
+            (xr.textOk ? " (customer texted)" : " | WARNING: confirmation text failed - please text the customer") +
+            (xr.niisOk ? " (NIIS updated)" : " | WARNING: NIIS update failed - please correct NIIS manually"));
+        } else {
+          lastErr = xr.err || "failed";
+          if (xr.err !== "conflict" && xr.err !== "invalid-slot") break;
+        }
+      }
+    }
+    if (resolved) { ST.conflictScanAt = 0; break; } /* rescan fresh calendar on the next run for remaining pairs */
+    var msig = "conflict|" + pr.a.eventId + "|" + pr.b.eventId + "|" + isoEt(pr.a.start) + "|" + isoEt(pr.b.start);
+    STATS.conflictsManual.push(detail + (candidates.length ? " [auto-reschedule failed: " + (lastErr || "?") + "]" : ""));
+    if (!ST.notifiedManual[msig]) {
+      notifyManualSigs.push(msig);
+      notifyLines.push("Travel conflict between appointments: " + detail + ". " +
+        (candidates.length ? "Auto-reschedule failed (" + (lastErr || "?") + ") - please reschedule one manually." : "Please reschedule one manually."));
+    }
+  }
+}
+
 /* Appointments on the calendar for today (ET). */
 async function gcalTodayAppointments() {
   var tok = await gcalToken();
@@ -1645,15 +1865,163 @@ async function maybeSendMorningAgenda() {
   }
 }
 
-function busyConflict(busy, s, e) {
-  var pad = TRAVEL_MIN * 60000;
-  for (var i = 0; i < (busy || []).length; i++) {
-    var bs = Date.parse(busy[i].start) - pad;
-    var be = Date.parse(busy[i].end) + pad;
-    if (isNaN(bs) || isNaN(be)) continue;
-    if (s < be && e > bs) return true;
+/* ---------- travel-time conflict avoidance ---------- */
+/* Appointment feasibility is not just "30 minutes apart": two visits in
+ * different towns may be farther apart than the gap between them. Drive time
+ * between addresses comes from cached geocoding (US Census, fallback
+ * Nominatim) + OSRM routing (fallback haversine estimate). Required gap =
+ * max(30 min, estimated drive + 10 min cushion); unknown addresses use a
+ * conservative 45-minute fallback. */
+var geoMemo = {};
+var travelMemo = {};
+
+async function geocodeCensus(q) {
+  try {
+    var u = "https://geocoding.geo.census.gov/geocoder/locations/onelineaddress?address=" +
+      encodeURIComponent(q) + "&benchmark=Public_AR_Current&format=json";
+    var r = await fetch(u, { signal: reqSignal(6000) });
+    var j = await r.json();
+    var m = j && j.result && j.result.addressMatches && j.result.addressMatches[0];
+    if (!m || !m.coordinates) return null;
+    var st = String((m.addressComponents && m.addressComponents.state) || "").toUpperCase();
+    if (st && st !== "OH") return null; /* this business operates in Ohio only */
+    return { lat: m.coordinates.y, lon: m.coordinates.x, src: "census" };
+  } catch (e) { return null; }
+}
+async function geocodeNominatim(q) {
+  try {
+    var u2 = "https://nominatim.openstreetmap.org/search?format=json&limit=1&q=" + encodeURIComponent(q);
+    var r2 = await fetch(u2, { headers: { "User-Agent": "niis-scheduling-automation/1.0" }, signal: reqSignal(5000) });
+    var j2 = await r2.json();
+    if (!j2 || !j2[0] || !j2[0].lat) return null;
+    var dn = String(j2[0].display_name || "");
+    if (!/\bOhio\b|,\s*OH\b/i.test(dn)) return null;
+    return { lat: parseFloat(j2[0].lat), lon: parseFloat(j2[0].lon), src: "nominatim" };
+  } catch (e) { return null; }
+}
+
+async function geocodeAddress(addr) {
+  var q = String(addr || "").trim();
+  var key = normAddr(q);
+  if (!key) return null;
+  if (Object.prototype.hasOwnProperty.call(geoMemo, key)) return geoMemo[key];
+  var c = ST.travelGeo[key];
+  if (c && c.lat != null && (NOW - (c.at || 0)) < 180 * 86400000) { geoMemo[key] = c; return c; }
+  var queries = [q];
+  if (!/\b(ohio|oh)\b/i.test(q)) queries.push(q + ", OH");
+  for (var qi = 0; qi < queries.length; qi++) {
+    var g = await geocodeCensus(queries[qi]);
+    if (!g) g = await geocodeNominatim(queries[qi]);
+    if (g) {
+      g.at = NOW; g.query = queries[qi];
+      ST.travelGeo[key] = g; geoMemo[key] = g; return g;
+    }
   }
-  return false;
+  geoMemo[key] = null;
+  return null;
+}
+
+function travelPairKey(a, b) {
+  var ka = normAddr(a), kb = normAddr(b);
+  if (!ka || !kb) return "";
+  return ka < kb ? ka + "||" + kb : kb + "||" + ka;
+}
+
+function travelNeedSync(addrA, addrB) {
+  var na = normAddr(addrA), nb = normAddr(addrB);
+  if (na && na === nb) return 0; /* same property: no travel needed */
+  var pair = travelPairKey(addrA, addrB);
+  if (!pair) return TRAVEL_FALLBACK_MIN;
+  if (travelMemo[pair] !== undefined) return travelMemo[pair];
+  var c = ST.travelCache[pair];
+  if (c && typeof c.need === "number" && (NOW - (c.at || 0)) < TRAVEL_CACHE_DAYS * 86400000) {
+    travelMemo[pair] = c.need; return c.need;
+  }
+  return TRAVEL_FALLBACK_MIN;
+}
+
+/* Required gap in minutes between a visit at addrA and one at addrB. */
+async function driveNeedMin(addrA, addrB) {
+  var na0 = normAddr(addrA), nb0 = normAddr(addrB);
+  if (na0 && na0 === nb0) return 0; /* same property: no travel needed */
+  var pair = travelPairKey(addrA, addrB);
+  if (!pair) return TRAVEL_FALLBACK_MIN;
+  if (travelMemo[pair] !== undefined) return travelMemo[pair];
+  var c = ST.travelCache[pair];
+  if (c && typeof c.need === "number" && (NOW - (c.at || 0)) < TRAVEL_CACHE_DAYS * 86400000) {
+    travelMemo[pair] = c.need; return c.need;
+  }
+  var ga = await geocodeAddress(addrA), gb = await geocodeAddress(addrB);
+  if (!ga || !gb) { travelMemo[pair] = TRAVEL_FALLBACK_MIN; return TRAVEL_FALLBACK_MIN; }
+  var drive = null;
+  try {
+    var url = "https://router.project-osrm.org/route/v1/driving/" + ga.lon + "," + ga.lat + ";" + gb.lon + "," + gb.lat + "?overview=false";
+    var r = await fetch(url, { signal: reqSignal(7000) });
+    var j = await r.json();
+    if (r.ok && j && j.routes && j.routes[0] && isFinite(j.routes[0].duration)) drive = j.routes[0].duration / 60;
+  } catch (e) {}
+  if (drive == null) {
+    var toRad = function (d) { return d * Math.PI / 180; };
+    var dLat = toRad(gb.lat - ga.lat), dLon = toRad(gb.lon - ga.lon);
+    var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+      Math.cos(toRad(ga.lat)) * Math.cos(toRad(gb.lat)) * Math.sin(dLon / 2) * Math.sin(dLon / 2);
+    var km = 6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    var miles = km * 0.621371;
+    drive = (miles * 1.25 / 35) * 60 + 4; /* conservative road factor + local overhead */
+  }
+  var need = Math.max(TRAVEL_MIN, Math.ceil(drive) + TRAVEL_SAFETY_MIN);
+  ST.travelCache[pair] = { need: need, drive: Math.round(drive), at: NOW };
+  travelMemo[pair] = need;
+  return need;
+}
+
+/* Resolve travel needs between addr and every unique location in busy, so the
+ * synchronous slot check below does no network I/O inside its loops. */
+async function prefetchTravel(addr, busy) {
+  var seen = {};
+  var jobs = [];
+  for (var i = 0; i < (busy || []).length; i++) {
+    var loc = String((busy[i] && busy[i].location) || "").trim();
+    if (!loc) continue;
+    var pk = travelPairKey(addr, loc);
+    if (!pk || seen[pk]) continue;
+    seen[pk] = true;
+    jobs.push(driveNeedMin(addr, loc));
+  }
+  if (jobs.length) await Promise.all(jobs);
+}
+
+function busyTimes(b) {
+  var bs = (b && b.startMs != null) ? b.startMs : Date.parse(b && b.start);
+  var be = (b && b.endMs != null) ? b.endMs : Date.parse(b && b.end);
+  return [bs, be];
+}
+
+/* Conflicts for a candidate visit [s,e) at addr against busy intervals:
+ * overlap, or too little gap before/after for the drive between the two
+ * addresses. Returns [] when clear. */
+function slotTravelConflicts(busy, addr, s, e) {
+  var out = [];
+  for (var i = 0; i < (busy || []).length; i++) {
+    var b = busy[i];
+    var t = busyTimes(b);
+    var bs = t[0], be = t[1];
+    if (isNaN(bs) || isNaN(be) || be <= bs) continue;
+    if (s < be && e > bs) {
+      out.push({ reason: "overlap", eventId: b.eventId || "", summary: b.summary || "", location: b.location || "",
+        otherStart: bs, otherEnd: be, gapMin: 0, needMin: 0 });
+      continue;
+    }
+    if (b.allDay) continue; /* non-overlapping all-day event doesn't constrain travel */
+    var bAddr = String(b.location || "").trim();
+    var needMin = bAddr ? travelNeedSync(addr, bAddr) : TRAVEL_FALLBACK_MIN;
+    var gapMin = (bs >= e) ? ((bs - e) / 60000) : ((s - be) / 60000);
+    if (gapMin < needMin) {
+      out.push({ reason: "travel", eventId: b.eventId || "", summary: b.summary || "", location: bAddr,
+        otherStart: bs, otherEnd: be, gapMin: Math.round(gapMin), needMin: needMin });
+    }
+  }
+  return out;
 }
 
 function validSlot(ms) {
@@ -1677,7 +2045,8 @@ function slotGapInfo(busy, s) {
   var minGap = Infinity;
   var count = 0;
   for (var i = 0; i < (busy || []).length; i++) {
-    var bs = Date.parse(busy[i].start), be = Date.parse(busy[i].end);
+    var t = busyTimes(busy[i]);
+    var bs = t[0], be = t[1];
     if (isNaN(bs) || isNaN(be)) continue;
     if (be <= dayStart || bs >= dayEnd) continue;
     count++;
@@ -1690,8 +2059,9 @@ function slotGapInfo(busy, s) {
 /* Up to `limit` open Tue/Thu slots inside [fromMs, toMs]. Prefer slots on days
  * that already have appointments and, within those days, the open slots closest
  * to an existing event (while still honoring the travel buffer). */
-function openSlots(busy, fromMs, toMs, limit, perDay) {
+async function openSlots(busy, fromMs, toMs, limit, perDay, addr) {
   var maxPerDay = perDay || 1;
+  await prefetchTravel(addr, busy || []);
   var candidates = [];
   var start = etClock(fromMs);
   var base = Date.UTC(start.y, start.m - 1, start.d);
@@ -1706,7 +2076,7 @@ function openSlots(busy, fromMs, toMs, limit, perDay) {
       if (s < fromMs) continue;
       if (s > toMs) break;
       if (!validSlot(s)) continue;
-      if (busyConflict(busy || [], s, s + VISIT_MIN * 60000)) continue;
+      if (slotTravelConflicts(busy || [], addr, s, s + VISIT_MIN * 60000).length) continue;
       candidates.push({ s: s, info: slotGapInfo(busy || [], s) });
     }
   }
@@ -1776,10 +2146,12 @@ function isRescheduleIntent(norm) {
 
 /* Drop the busy interval that is the customer's own current booking, so a
  * reschedule close to the old time is not blocked by itself. */
-function busyWithoutOwn(busy, ownStartMs, ownEndMs) {
+function busyWithoutOwn(busy, ownStartMs, ownEndMs, ownEventId) {
   if (!ownStartMs || !ownEndMs) return busy || [];
   return (busy || []).filter(function (b) {
-    return !(Date.parse(b.start) === ownStartMs && Date.parse(b.end) === ownEndMs);
+    if (ownEventId && b.eventId && b.eventId === ownEventId) return false;
+    var t = busyTimes(b);
+    return !(t[0] === ownStartMs && t[1] === ownEndMs);
   });
 }
 
@@ -2117,6 +2489,7 @@ async function handleReply(o, th, stt) {
     if (histAlt) rec.contactPhone = histAlt;
   }
   var contactDigits = digitsOf(rec.contactPhone) || ownDigits;
+  var orderAddr = addrShort(o) + (o.zip ? " " + o.zip : "");
 
   var norm = " " + raw.toLowerCase().replace(/[^a-z0-9:. ]+/g, " ").replace(/\s+/g, " ") + " ";
 
@@ -2269,10 +2642,10 @@ async function handleReply(o, th, stt) {
     if (parsedR0.date && !parsedR0.time && toR < fromR + 86400000) toR = fromR + 86400000;
     var busyR = await gcalBusy(fromR, toR + 86400000);
     if (busyR == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
-    busyR = busyWithoutOwn(busyR, bookedStartMs, bookedStartMs + VISIT_MIN * 60000);
+    busyR = busyWithoutOwn(busyR, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id);
     var wantR = /\bmorning\b/.test(norm) ? "am" : (/\bafternoon\b/.test(norm) ? "pm" : "");
     var perDayR = (parsedR0.date && !parsedR0.time) ? 2 : 1;
-    var rawSlotsR = openSlots(busyR, fromR, toR, wantR ? 8 : 3, perDayR);
+    var rawSlotsR = await openSlots(busyR, fromR, toR, wantR ? 8 : 3, perDayR, orderAddr);
     var slotsR = rawSlotsR;
     if (wantR) {
       slotsR = rawSlotsR.filter(function (ms) {
@@ -2285,7 +2658,7 @@ async function handleReply(o, th, stt) {
       var fR = Math.max(toR, NOW + LEAD_MIN * 60000);
       var tR = fR + 21 * 86400000;
       var busyR3 = await gcalBusy(fR, tR + 86400000);
-      if (busyR3 != null) slotsR = openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000), fR, tR, 3, 1);
+      if (busyR3 != null) slotsR = await openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id), fR, tR, 3, 1, orderAddr);
     }
     if (!slotsR.length) { remember("error", { err: "no-open-slots" }); return { action: "error", note: "no-open-slots", raw: raw }; }
     if (DRY) { remember("dry-reschedule-propose", { rescheduleSlots: slotsR.map(isoEt) }); return { action: "dry-reschedule-propose", slots: slotsR, oldStart: bookedStartMs, raw: raw }; }
@@ -2315,12 +2688,16 @@ async function handleReply(o, th, stt) {
   }
 
   if (startMs != null && validSlot(startMs)) {
-    var busy = await gcalBusy(startMs - 3600000, startMs + 3600000);
+    var sc0 = etClock(startMs);
+    var sDay0 = etMs(sc0.y, sc0.m, sc0.d, 0, 0);
+    var busy = await gcalBusy(sDay0 - 6 * 3600000, sDay0 + 30 * 3600000);
     if (busy == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
-    if (!busyConflict(busy, startMs, startMs + VISIT_MIN * 60000)) {
+    await prefetchTravel(orderAddr, busy);
+    if (!slotTravelConflicts(busy, orderAddr, startMs, startMs + VISIT_MIN * 60000).length) {
       if (DRY) { remember("dry-book", { slots: [isoEt(startMs)] }); return { action: "dry-book", start: startMs, raw: raw }; }
       var bk = await gcalBook(o, startMs, contactDigits);
       if (!bk.ok) { remember("error", { err: "book:" + bk.err }); return { action: "error", note: "book:" + bk.err, raw: raw }; }
+      busyCache = null;
       var sr = await sendToContact(gvTab, contactDigits, confirmText(o, startMs), contactDigits === ownDigits);
       remember("booked", { booked: { id: bk.id, start: isoEt(startMs) }, slots: [isoEt(startMs)], textOk: !!(sr && sr.ok) });
       return { action: "booked", start: startMs, textOk: !!(sr && sr.ok), eventId: bk.id, raw: raw };
@@ -2336,7 +2713,7 @@ async function handleReply(o, th, stt) {
   var busy2 = await gcalBusy(fromMs, toMs + 86400000);
   if (busy2 == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
   var want = /\bmorning\b/.test(norm) ? "am" : (/\bafternoon\b/.test(norm) ? "pm" : "");
-  var rawSlots = openSlots(busy2, fromMs, toMs, want ? 8 : 3, perDay);
+  var rawSlots = await openSlots(busy2, fromMs, toMs, want ? 8 : 3, perDay, orderAddr);
   var slots = rawSlots;
   if (want) {
     slots = rawSlots.filter(function (ms) {
@@ -2350,7 +2727,7 @@ async function handleReply(o, th, stt) {
     var f2 = Math.max(toMs, NOW + LEAD_MIN * 60000);
     var t2 = f2 + 21 * 86400000;
     var busy3 = await gcalBusy(f2, t2 + 86400000);
-    if (busy3 != null) slots = openSlots(busy3, f2, t2, 3, 1);
+    if (busy3 != null) slots = await openSlots(busy3, f2, t2, 3, 1, orderAddr);
   }
   if (!slots.length) { remember("error", { err: "no-open-slots" }); return { action: "error", note: "no-open-slots", raw: raw }; }
 
@@ -2597,7 +2974,7 @@ async function tgReschedule(arg) {
   var dest = digitsOf(rec.contactPhone) || digitsOf(ord.phone);
   var xr = await executeReschedule(ord, rec, targetMs, dest);
   if (!xr.ok) {
-    if (xr.err === "conflict") return "That slot (" + fmtDay(targetMs) + " " + fmtTime(targetMs) + ") conflicts with another appointment (incl. 30-min travel buffer). Nothing changed.";
+    if (xr.err === "conflict") return "That slot (" + fmtDay(targetMs) + " " + fmtTime(targetMs) + ") conflicts with another appointment, including drive time between addresses. Nothing changed.";
     if (xr.err === "already-that-time") return "Order " + id + " is already at " + fmtDay(targetMs) + " " + fmtTime(targetMs) + ".";
     return "Reschedule failed for order " + id + ": " + xr.err + ". Nothing changed (or calendar already moved - check NIIS).";
   }
@@ -2700,6 +3077,9 @@ const STATS = {
   replyBooked: [],
   replyRescheduled: [],
   replyRescheduleProposed: [],
+  conflictRescheduled: [],
+  conflictsManual: [],
+  conflictDry: [],
   reminders: [],
   reminderErrors: [],
   agendaSent: [],
@@ -2797,6 +3177,15 @@ try {
   if (IS_REPLY && !ST.paused && !DRY) {
     try { await syncCalendarAppointmentsToNiis(queue); } catch (e) {
       STATS.errors.push("calendar-sync:" + String(e && e.message ? e.message : e).slice(0, 50));
+    }
+  }
+
+  /* Travel-conflict scan: detect upcoming appointments too far apart to drive
+   * between in the gap; auto-reschedule automation-booked ones, alert on
+   * self-booked ones. Runs in reply job (and in dry runs for a report). */
+  if (IS_REPLY && !ST.paused) {
+    try { await resolveScheduleConflicts(); } catch (e) {
+      STATS.errors.push("conflict-scan:" + String(e && e.message ? e.message : e).slice(0, 50));
     }
   }
 
@@ -3206,6 +3595,19 @@ try {
     var until = v ? Date.parse(v.until || v.date || "") : 0;
     if (!until || isNaN(until) || until < NOW - 30 * 86400000) delete ST.deferredUntil[k];
   });
+  Object.keys(ST.travelCache).forEach(function (k) {
+    var v = ST.travelCache[k];
+    if (!v || !v.at || v.at < NOW - 90 * 86400000) delete ST.travelCache[k];
+  });
+  Object.keys(ST.travelGeo).forEach(function (k) {
+    var v = ST.travelGeo[k];
+    if (!v || !v.at || v.at < NOW - 180 * 86400000) delete ST.travelGeo[k];
+  });
+  Object.keys(ST.conflictResolutions).forEach(function (k) {
+    var v = ST.conflictResolutions[k];
+    var when = v && v.at ? Date.parse(v.at) : 0;
+    if (!when || when < NOW - 30 * 86400000) delete ST.conflictResolutions[k];
+  });
 
   var awaiting = [];
   for (var ari = 0; ari < STATS.awaitingReply.length; ari++) {
@@ -3236,6 +3638,9 @@ try {
     if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
     if (STATS.replyRescheduled.length) P.push("Appointments rescheduled: " + STATS.replyRescheduled.slice(0, 10).join(", "));
     if (STATS.replyRescheduleProposed.length) P.push("Reschedule times offered: " + STATS.replyRescheduleProposed.slice(0, 10).join(", "));
+    if (STATS.conflictRescheduled.length) P.push("Auto-rescheduled for travel conflicts: " + STATS.conflictRescheduled.slice(0, 8).join(" | "));
+    if (STATS.conflictsManual.length) P.push("Travel conflicts needing manual attention: " + STATS.conflictsManual.slice(0, 8).join(" | "));
+    if (STATS.conflictDry.length) P.push("Travel conflicts detected: " + STATS.conflictDry.slice(0, 8).join(" | "));
     if (STATS.replyProposed.length) P.push("Times proposed: " + STATS.replyProposed.slice(0, 10).join(", "));
     if (STATS.replyDeferred.length) P.push("Customer-requested deferrals: " + STATS.replyDeferred.slice(0, 10).join(", "));
     if (STATS.replyManual.length) P.push("Replies left for manual: " + STATS.replyManual.slice(0, 10).join(", "));
@@ -3279,8 +3684,8 @@ try {
   try { await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
-  var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length;
-  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length;
+  var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.conflictRescheduled.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length || STATS.conflictRescheduled.length || STATS.conflictsManual.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
   if (IS_REPLY) {
