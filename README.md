@@ -72,7 +72,9 @@ reminder texts.
   Order-related alerts include the order id, property address, phone number, and the
   customer's exact message (e.g. `Manual reply needs you: Order 7480446 | 49 MONROE ST,
   MONROEVILLE | Phone (216) … | Customer said: "…"`).
-- **Web dashboard** — port **8787**, HTTP Basic auth. Shows queue/last run reports,
+- **Web dashboard** — port **8787**, HTTP Basic auth and/or **Sign in with Google**
+  (restricted to `GOOGLE_ALLOWED_DOMAIN`, default `@leavittunited.com`; see Setup).
+  Shows queue/last run reports,
   today's texts, replies, offered/booked times, upcoming calendar appointments with
   addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/
   resume the automation and toggle alerts. Includes a live **NIIS order search** (by order
@@ -133,7 +135,14 @@ bookings still apply.
    - `NOTIFY_PHONE` (comma-separated; first is primary, rest backup copies)
    - `AGENDA_PHONE` (comma-separated morning-agenda recipients; e.g. Matt only)
    - `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` (optional)
-   - `WEB_USER`, `WEB_PASSWORD` (required for the dashboard; use a strong password)
+   - `WEB_USER`, `WEB_PASSWORD` (Basic Auth; required unless Google-only mode below)
+   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (optional **Web** OAuth client for
+     dashboard sign-in; falls back to `GCAL_CLIENT_*` when blank), `GOOGLE_ALLOWED_DOMAIN`
+     (default `leavittunited.com`), `SESSION_SECRET` (long random hex), and
+     `WEB_AUTH_MODE=basic|google|both` (default `both` when Google is configured,
+     else `basic`). Authorized redirect URIs for the OAuth client:
+     `https://calls.leavittunited.com/auth/google/callback` and
+     `http://192.168.7.213:8787/auth/google/callback` (LAN).
    - `SLYBROADCAST_UID`, `SLYBROADCAST_PASSWORD`, `SLYBROADCAST_CALLER_ID`, and
      `SLYBROADCAST_AUDIO` (account audio file name) **or** `SLYBROADCAST_AUDIO_URL`
      + `SLYBROADCAST_AUDIO_TYPE` (optional; leave blank to disable)
@@ -165,8 +174,11 @@ bookings still apply.
    Voice (and NIIS if prompted), then stop `niis-login`, clear `Singleton*`, and
    `docker compose up -d`.
 
-5. Open the dashboard at `http://192.168.7.213:8787` (production VM) and sign in with `WEB_USER` /
-   `WEB_PASSWORD`.
+5. Open the dashboard at `http://192.168.7.213:8787` (production VM) or
+   `https://calls.leavittunited.com/` and sign in with `WEB_USER` / `WEB_PASSWORD`
+   (Basic Auth), or **Sign in with Google** using an `@leavittunited.com` account
+   when Google sign-in is configured (`/auth/google/login`; sign out via
+   `/auth/logout`). Google sessions last 7 days in an HMAC-signed HttpOnly cookie.
 
 ## Operations
 

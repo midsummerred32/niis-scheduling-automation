@@ -141,7 +141,9 @@ docker compose run --rm -e MODE=once -e ROLE=cold -e DRY_RUN=1 -e STATE_DIR=/tmp
   (`data/browser/`). If two instances collide, remove stale
   `data/browser/SingletonLock`, `SingletonCookie`, `SingletonSocket` between runs,
   and never run a `once` while the scheduler container is live.
-- **Dashboard:** port **8787** (never 8080). Basic Auth from `WEB_USER`/`WEB_PASSWORD`.
+- **Dashboard:** port **8787** (never 8080). Basic Auth from `WEB_USER`/`WEB_PASSWORD`
+  and/or Google sign-in (`/auth/google/login`, restricted to `GOOGLE_ALLOWED_DOMAIN`
+  default `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`); see README Setup.
   NIIS order search (`/api/orders`) logs into NIIS over HTTP and parses
   `inspector.cfm` rows; `total` = rendered row count (NIIS can report `Total: 0`
   with rows present). Parser is tested against raw samples — re-verify against a

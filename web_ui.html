@@ -30,6 +30,12 @@
   .btn.warn { border-color: rgba(240,178,74,.5); color: var(--warn); }
   .btn.ok { border-color: rgba(55,201,138,.5); color: var(--good); }
   .btn.ghost { color: var(--muted); }
+  .btn.google { background: #fff; color: #1f1f1f; border-color: #dadce0; }
+  .btn.google:hover { border-color: #4285f4; }
+  .userchip { display: none; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; max-width: 260px; }
+  .userchip.show { display: flex; }
+  .userchip .avatar { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, #2d7ff0, #6b5cff); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; flex: none; }
+  .userchip .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; display: flex; flex-direction: column; gap: 18px; }
   .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
   .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
@@ -88,6 +94,8 @@
     </div>
   </div>
   <div class="actions">
+    <span class="userchip" id="userChip"><span class="avatar" id="userAvatar">?</span><span class="who" id="userWho"></span></span>
+    <button class="btn ghost" id="btnLogout" style="display:none" title="Sign out">Sign out</button>
     <span class="pills" id="pills"></span>
     <button class="btn warn" id="btnPause">Pause</button>
     <button class="btn ok" id="btnResume">Resume</button>
@@ -211,6 +219,20 @@
     $('pills').innerHTML =
       '<span class="pill ' + (s.paused ? 'warn' : 'good') + '">' + (s.paused ? 'Paused' : 'Running') + '</span>' +
       '<span class="pill ' + (s.alertsOff ? 'muted' : 'good') + '">Alerts ' + (s.alertsOff ? 'off' : 'on') + '</span>';
+
+    var chip = $('userChip');
+    if (s.user) {
+      var who = s.user.type === 'google' ? (s.user.name || s.user.email || '') : (s.user.username || '');
+      var label = s.user.type === 'google' ? who + (s.user.email && who !== s.user.email ? ' · ' + s.user.email : '') : who;
+      $('userWho').textContent = label;
+      $('userWho').title = label;
+      $('userAvatar').textContent = (who || '?').trim().charAt(0).toUpperCase();
+      chip.classList.add('show');
+      $('btnLogout').style.display = s.user.type === 'google' ? '' : 'none';
+    } else {
+      chip.classList.remove('show');
+      $('btnLogout').style.display = 'none';
+    }
 
     $('btnPause').disabled = s.paused;
     $('btnResume').disabled = !s.paused;
@@ -400,8 +422,14 @@
     loading = true;
     try {
       var r = await fetch('/api/summary', { cache: 'no-store' });
+      if (r.status === 401) {
+        /* Session expired (Google sign-in): bounce to the login flow once. */
+        try { if (!sessionStorage.getItem('niis_login_redirect')) { sessionStorage.setItem('niis_login_redirect', '1'); window.location.href = '/auth/google/login'; return; } } catch (e) {}
+        throw new Error('HTTP 401');
+      }
       if (!r.ok) throw new Error('HTTP ' + r.status);
       summary = await r.json();
+      try { sessionStorage.removeItem('niis_login_redirect'); } catch (e) {}
       $('banner').classList.add('hidden');
       render();
     } catch (e) {
@@ -435,6 +463,7 @@
   $('btnAlertsOn').addEventListener('click', function () { control('alerts-on'); });
   $('btnAlertsOff').addEventListener('click', function () { control('alerts-off'); });
   $('btnRefresh').addEventListener('click', load);
+  $('btnLogout').addEventListener('click', function () { window.location.href = '/auth/logout'; });
   $('orderSearchForm').addEventListener('submit', function (ev) { ev.preventDefault(); runOrderSearch(true); });
   $('btnOrderClear').addEventListener('click', function () {
     $('orderSearchQ').value = '';

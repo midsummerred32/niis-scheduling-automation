@@ -29,9 +29,34 @@ const GCAL = {
   calendar: process.env.GCAL_CALENDAR || 'matt@leavittunited.com'
 };
 
-if (!WEB_PASSWORD) {
-  console.error('[web] WEB_PASSWORD is required (set it in .env on the Docker host)');
+/* ---------- Google sign-in (optional; restricted to allowed domains) ---------- */
+/* Uses a Web-application OAuth client. Falls back to the Calendar client
+ * (GCAL_CLIENT_ID/SECRET) when GOOGLE_CLIENT_ID/SECRET are not set — in that
+ * case the Calendar client must have the dashboard redirect URI authorized
+ * in Google Cloud Console. */
+const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || GCAL.clientId || '';
+const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || GCAL.secret || '';
+const GOOGLE_ALLOWED_DOMAINS = String(process.env.GOOGLE_ALLOWED_DOMAIN || 'leavittunited.com')
+  .split(/[\s,;]+/).map(function (s) { return s.trim().toLowerCase().replace(/^@/, '').replace(/^\*\./, ''); }).filter(Boolean);
+const GOOGLE_REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || '';
+const GOOGLE_CONFIGURED = !!(GOOGLE_CLIENT_ID && GOOGLE_CLIENT_SECRET && GOOGLE_ALLOWED_DOMAINS.length);
+/* basic | google | both (default: both when Google is configured, else basic) */
+const WEB_AUTH_MODE = String(process.env.WEB_AUTH_MODE || (GOOGLE_CONFIGURED ? 'both' : 'basic')).toLowerCase();
+const BASIC_ALLOWED = WEB_AUTH_MODE !== 'google' && !!WEB_PASSWORD;
+const GOOGLE_ALLOWED = WEB_AUTH_MODE !== 'basic' && GOOGLE_CONFIGURED;
+/* Session signing secret. Set SESSION_SECRET on the VM (long random hex);
+ * the fallback derives a stable secret from WEB_PASSWORD so restarts keep
+ * existing sessions when no explicit secret is configured. */
+const SESSION_SECRET = String(process.env.SESSION_SECRET || '').trim() ||
+  crypto.createHash('sha256').update('niis-session:' + (WEB_PASSWORD || GOOGLE_CLIENT_SECRET || 'niis-dashboard')).digest('hex');
+const SESSION_MAX_AGE_SEC = 7 * 24 * 60 * 60;
+
+if (!WEB_PASSWORD && !GOOGLE_CONFIGURED) {
+  console.error('[web] WEB_PASSWORD is required, or configure Google sign-in (GOOGLE_CLIENT_ID/SECRET)');
   process.exit(1);
+}
+if (!WEB_PASSWORD && GOOGLE_CONFIGURED) {
+  console.warn('[web] WEB_PASSWORD not set; dashboard is Google-sign-in only (WEB_AUTH_MODE=' + WEB_AUTH_MODE + ')');
 }
 
 function readJson(file) {
@@ -474,7 +499,7 @@ function parseReports(report) {
   return res;
 }
 
-async function buildSummary() {
+async function buildSummary(user) {
   const now = Date.now();
   const et = etParts(now);
   const cold = readJson(path.join(STATE_DIR, 'cold.json'));
@@ -581,6 +606,8 @@ async function buildSummary() {
     now: new Date(now).toISOString(),
     today: et.today,
     hhmm: et.hhmm,
+    user: user || null,
+    auth: { googleConfigured: GOOGLE_CONFIGURED, mode: WEB_AUTH_MODE },
     paused: !!reply.paused,
     alertsOff: !!reply.alertsOff,
     counts: {
@@ -626,17 +653,217 @@ function setControl(action) {
 
 /* ---------- HTTP server ---------- */
 function sha(s) { return crypto.createHash('sha256').update(String(s)).digest(); }
-function checkAuth(req) {
+function checkBasic(req) {
+  if (!BASIC_ALLOWED) return null;
   const h = req.headers.authorization || '';
   const m = h.match(/^Basic\s+(.+)$/i);
-  if (!m) return false;
+  if (!m) return null;
   let dec = '';
-  try { dec = Buffer.from(m[1], 'base64').toString('utf8'); } catch (e) { return false; }
+  try { dec = Buffer.from(m[1], 'base64').toString('utf8'); } catch (e) { return null; }
   const i = dec.indexOf(':');
-  if (i < 0) return false;
+  if (i < 0) return null;
   const u = dec.slice(0, i);
   const p = dec.slice(i + 1);
-  return crypto.timingSafeEqual(sha(u), sha(WEB_USER)) && crypto.timingSafeEqual(sha(p), sha(WEB_PASSWORD));
+  if (crypto.timingSafeEqual(sha(u), sha(WEB_USER)) && crypto.timingSafeEqual(sha(p), sha(WEB_PASSWORD))) {
+    return { type: 'basic', username: u };
+  }
+  return null;
+}
+function parseCookies(req) {
+  const out = {};
+  String(req.headers.cookie || '').split(';').forEach(function (part) {
+    const i = part.indexOf('=');
+    if (i < 0) return;
+    const k = part.slice(0, i).trim();
+    if (!k) return;
+    let v = part.slice(i + 1).trim();
+    try { v = decodeURIComponent(v); } catch (e) {}
+    out[k] = v;
+  });
+  return out;
+}
+function b64urlEncode(buf) {
+  return Buffer.from(buf).toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+function b64urlDecode(str) {
+  let s = String(str).replace(/-/g, '+').replace(/_/g, '/');
+  while (s.length % 4) s += '=';
+  return Buffer.from(s, 'base64');
+}
+function signSession(payload) {
+  const body = b64urlEncode(Buffer.from(JSON.stringify(payload), 'utf8'));
+  const sig = b64urlEncode(crypto.createHmac('sha256', SESSION_SECRET).update(body).digest());
+  return body + '.' + sig;
+}
+function verifySession(token) {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const expected = b64urlEncode(crypto.createHmac('sha256', SESSION_SECRET).update(parts[0]).digest());
+  const a = Buffer.from(expected);
+  const b = Buffer.from(parts[1]);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+  let payload = null;
+  try { payload = JSON.parse(b64urlDecode(parts[0]).toString('utf8')); } catch (e) { return null; }
+  if (!payload || !payload.email || !payload.exp || Number(payload.exp) < Date.now()) return null;
+  return { type: 'google', email: String(payload.email), name: String(payload.name || payload.email) };
+}
+function getSessionUser(req) {
+  if (!GOOGLE_ALLOWED) return null;
+  const cookies = parseCookies(req);
+  return verifySession(cookies.niis_session || '');
+}
+function getAuthUser(req) {
+  return getSessionUser(req) || checkBasic(req);
+}
+function reqProto(req) {
+  const xf = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
+  if (xf === 'https' || xf === 'http') return xf;
+  return req.socket && req.socket.encrypted ? 'https' : 'http';
+}
+function reqHost(req) {
+  const xf = String(req.headers['x-forwarded-host'] || '').split(',')[0].trim();
+  return xf || String(req.headers.host || '').trim() || ('localhost:' + PORT);
+}
+function googleRedirectUri(req) {
+  if (GOOGLE_REDIRECT_URI) return GOOGLE_REDIRECT_URI;
+  return reqProto(req) + '://' + reqHost(req) + '/auth/google/callback';
+}
+function sessionCookie(req, value, maxAgeSec) {
+  const parts = [
+    'niis_session=' + encodeURIComponent(value),
+    'Path=/',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=' + Math.max(0, Math.floor(maxAgeSec))
+  ];
+  if (reqProto(req) === 'https') parts.push('Secure');
+  return parts.join('; ');
+}
+function stateCookie(req, value, maxAgeSec) {
+  const parts = [
+    'niis_oauth_state=' + encodeURIComponent(value),
+    'Path=/auth/google',
+    'HttpOnly',
+    'SameSite=Lax',
+    'Max-Age=' + Math.max(0, Math.floor(maxAgeSec))
+  ];
+  if (reqProto(req) === 'https') parts.push('Secure');
+  return parts.join('; ');
+}
+function emailDomainAllowed(email, hd) {
+  const em = String(email || '').trim().toLowerCase();
+  const at = em.lastIndexOf('@');
+  if (at < 0) return false;
+  const domain = em.slice(at + 1);
+  if (GOOGLE_ALLOWED_DOMAINS.indexOf(domain) < 0) return false;
+  const hdNorm = String(hd || '').trim().toLowerCase();
+  if (hdNorm && GOOGLE_ALLOWED_DOMAINS.indexOf(hdNorm) < 0) return false;
+  return true;
+}
+function redirect(res, location) {
+  res.writeHead(302, {
+    Location: location,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'X-Frame-Options': 'DENY',
+    'Referrer-Policy': 'no-referrer'
+  });
+  res.end();
+}
+function handleGoogleLogin(req, res) {
+  if (!GOOGLE_CONFIGURED) {
+    return send(res, 503, 'text/plain', 'Google sign-in is not configured. Set GOOGLE_CLIENT_ID/GOOGLE_CLIENT_SECRET (see .env.example) or use Basic Auth.');
+  }
+  if (!GOOGLE_ALLOWED) {
+    return send(res, 503, 'text/plain', 'Google sign-in is disabled (WEB_AUTH_MODE=' + WEB_AUTH_MODE + ').');
+  }
+  const state = crypto.randomBytes(24).toString('hex');
+  const params = new URLSearchParams({
+    client_id: GOOGLE_CLIENT_ID,
+    redirect_uri: googleRedirectUri(req),
+    response_type: 'code',
+    scope: 'openid email profile',
+    state: state,
+    hd: GOOGLE_ALLOWED_DOMAINS[0],
+    prompt: 'select_account'
+  });
+  res.setHeader('Set-Cookie', stateCookie(req, state, 600));
+  return redirect(res, 'https://accounts.google.com/o/oauth2/v2/auth?' + params.toString());
+}
+async function handleGoogleCallback(req, res, url) {
+  function fail(code, msg) {
+    const body = '<!doctype html><meta charset="utf-8"><title>Sign-in failed</title>' +
+      '<body style="font-family:sans-serif;background:#0f1419;color:#e7edf4;padding:32px">' +
+      '<h1>Sign-in failed</h1><p>' + msg + '</p>' +
+      '<p><a style="color:#4da3ff" href="/auth/google/login">Try again with Google</a></p></body>';
+    return send(res, code, 'text/html; charset=utf-8', body);
+  }
+  if (!GOOGLE_CONFIGURED || !GOOGLE_ALLOWED) return fail(503, 'Google sign-in is not configured.');
+  const code = String(url.searchParams.get('code') || '');
+  const state = String(url.searchParams.get('state') || '');
+  const expectedState = parseCookies(req).niis_oauth_state || '';
+  if (!code) return fail(400, 'Missing authorization code.');
+  if (!state || !expectedState) return fail(400, 'Missing OAuth state. Please start sign-in again.');
+  const sa = sha(state);
+  const sb = sha(expectedState);
+  if (!crypto.timingSafeEqual(sa, sb)) return fail(400, 'Invalid OAuth state. Please start sign-in again.');
+  let tokenJson = null;
+  try {
+    const r = await fetch('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({
+        code: code,
+        client_id: GOOGLE_CLIENT_ID,
+        client_secret: GOOGLE_CLIENT_SECRET,
+        redirect_uri: googleRedirectUri(req),
+        grant_type: 'authorization_code'
+      }).toString(),
+      signal: AbortSignal.timeout(10000)
+    });
+    tokenJson = await r.json().catch(function () { return null; });
+    if (!r.ok || !tokenJson || !tokenJson.access_token) {
+      return fail(502, 'Google token exchange failed (' + (tokenJson && tokenJson.error ? tokenJson.error : 'http ' + r.status) + ').');
+    }
+  } catch (e) {
+    return fail(502, 'Google token exchange failed: ' + String(e && e.message ? e.message : e).slice(0, 160));
+  }
+  let info = null;
+  try {
+    const r = await fetch('https://openidconnect.googleapis.com/v1/userinfo', {
+      headers: { Authorization: 'Bearer ' + tokenJson.access_token },
+      signal: AbortSignal.timeout(10000)
+    });
+    info = await r.json().catch(function () { return null; });
+    if (!r.ok || !info) return fail(502, 'Could not read your Google profile (http ' + r.status + ').');
+  } catch (e) {
+    return fail(502, 'Could not read your Google profile: ' + String(e && e.message ? e.message : e).slice(0, 160));
+  }
+  const email = String(info.email || '').trim().toLowerCase();
+  if (info.email_verified !== true) return fail(403, 'Your Google email is not verified.');
+  if (!emailDomainAllowed(email, info.hd)) {
+    return fail(403, 'Only @' + GOOGLE_ALLOWED_DOMAINS.join(', @') + ' accounts can sign in to this dashboard' +
+      (email ? ' (you signed in as ' + email.replace(/&/g, '&amp;').replace(/</g, '&lt;') + ')' : '') + '.');
+  }
+  const payload = {
+    email: email,
+    name: String(info.name || email),
+    exp: Date.now() + SESSION_MAX_AGE_SEC * 1000
+  };
+  appendLog('WEB UI: Google sign-in ' + email);
+  res.setHeader('Set-Cookie', [
+    sessionCookie(req, signSession(payload), SESSION_MAX_AGE_SEC),
+    stateCookie(req, '', 0)
+  ]);
+  return redirect(res, '/');
+}
+function handleLogout(req, res) {
+  res.setHeader('Set-Cookie', [
+    sessionCookie(req, '', 0),
+    stateCookie(req, '', 0)
+  ]);
+  if (GOOGLE_CONFIGURED && GOOGLE_ALLOWED) return redirect(res, '/auth/google/login');
+  return redirect(res, '/');
 }
 function readBody(req) {
   return new Promise(function (resolve) {
@@ -668,16 +895,38 @@ const server = http.createServer(async function (req, res) {
     if (url.pathname === '/healthz') {
       return send(res, 200, 'application/json', JSON.stringify({ ok: true }));
     }
-    if (!checkAuth(req)) {
-      res.setHeader('WWW-Authenticate', 'Basic realm="NIIS Automation", charset="UTF-8"');
-      return send(res, 401, 'text/plain', 'Authentication required');
+    if (url.pathname === '/auth/google/login') {
+      return handleGoogleLogin(req, res);
+    }
+    if (req.method === 'GET' && url.pathname === '/auth/google/callback') {
+      return handleGoogleCallback(req, res, url);
+    }
+    if (url.pathname === '/auth/logout') {
+      return handleLogout(req, res);
+    }
+    const user = getAuthUser(req);
+    if (!user) {
+      const wantsHtml = String(req.headers.accept || '').indexOf('text/html') >= 0;
+      if (GOOGLE_ALLOWED && req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html') && wantsHtml) {
+        return redirect(res, '/auth/google/login');
+      }
+      if (GOOGLE_ALLOWED && url.pathname.indexOf('/api/') === 0) {
+        return send(res, 401, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'unauthenticated', loginUrl: '/auth/google/login' }));
+      }
+      if (BASIC_ALLOWED) {
+        res.setHeader('WWW-Authenticate', 'Basic realm="NIIS Automation", charset="UTF-8"');
+        return send(res, 401, 'text/plain', 'Authentication required');
+      }
+      // Google-only mode with a non-browser/non-API request: still offer Google.
+      if (GOOGLE_ALLOWED && wantsHtml) return redirect(res, '/auth/google/login');
+      return send(res, 401, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'unauthenticated', loginUrl: '/auth/google/login' }));
     }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
       const html = fs.readFileSync(UI_FILE, 'utf8');
       return send(res, 200, 'text/html; charset=utf-8', html);
     }
     if (req.method === 'GET' && url.pathname === '/api/summary') {
-      const summary = await buildSummary();
+      const summary = await buildSummary(user);
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify(summary));
     }
     if (req.method === 'POST' && url.pathname === '/api/control') {
@@ -716,5 +965,7 @@ const server = http.createServer(async function (req, res) {
 });
 
 server.listen(PORT, HOST, function () {
-  console.log('[web] dashboard listening on http://' + HOST + ':' + PORT);
+  console.log('[web] dashboard listening on http://' + HOST + ':' + PORT +
+    ' (auth mode=' + WEB_AUTH_MODE + ', basic=' + (BASIC_ALLOWED ? 'on' : 'off') +
+    ', google=' + (GOOGLE_ALLOWED ? 'on (@' + GOOGLE_ALLOWED_DOMAINS.join(', @') + ')' : 'off') + ')');
 });
