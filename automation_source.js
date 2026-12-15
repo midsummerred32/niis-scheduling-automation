@@ -69,6 +69,12 @@ const MAX_TEXTS = (ARGS.maxTexts == null) ? 40 : Number(ARGS.maxTexts);
 const MAX_CLOSES = (ARGS.maxCloses == null) ? 1 : Number(ARGS.maxCloses);
 /* Debug helper: args.only="7480270,7479540" limits the run to those orders. */
 const ONLY = String(ARGS.only || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+/* Orders/event ids the travel-conflict scanner must leave alone (e.g. an
+ * appointment intentionally kept even though travel is tight). Set via the
+ * host-only CONFLICT_EXEMPT_ORDERS env var. Prevention checks for new bookings
+ * still apply; only the auto-reschedule/alerts for existing conflicts skip it. */
+const CONFLICT_EXEMPT = String(ARGS.conflictExemptOrders || "").split(/[\s,;]+/)
+  .map(function (s) { return s.trim(); }).filter(Boolean);
 /* Two production jobs share this source:
  *   role "cold"  - close-outs + cold texts (no reply handling)
  *   role "reply" - customer replies + calendar booking only
@@ -1583,6 +1589,13 @@ function autoBookedRec(ev) {
   return null;
 }
 
+function isConflictExempt(ev) {
+  if (!ev || !CONFLICT_EXEMPT.length) return false;
+  if (ev.orderId && CONFLICT_EXEMPT.indexOf(ev.orderId) >= 0) return true;
+  if (ev.eventId && CONFLICT_EXEMPT.indexOf(ev.eventId) >= 0) return true;
+  return false;
+}
+
 function conflictEventLabel(ev) {
   var loc = String(ev.location || ev.summary || ev.eventId || "?").replace(/\s+/g, " ").trim();
   return fmtTime(ev.start) + " " + loc.slice(0, 70);
@@ -1611,6 +1624,7 @@ async function resolveScheduleConflicts() {
   var pairs = [];
   for (var i = 0; i + 1 < evs.length; i++) {
     var a = evs[i], b = evs[i + 1];
+    if (isConflictExempt(a) || isConflictExempt(b)) continue;
     var ca = etClock(a.start), cb = etClock(b.start);
     if (ca.y !== cb.y || ca.m !== cb.m || ca.d !== cb.d) continue;
     var need = await driveNeedMin(a.location, b.location);

@@ -143,7 +143,8 @@ async function runRole(role, options) {
       slyCallerId: process.env.SLYBROADCAST_CALLER_ID || '',
       slyMinAttempts: process.env.SLYBROADCAST_MIN_ATTEMPTS || '',
       slyApiUrl: process.env.SLYBROADCAST_API_URL || '',
-      manualReschedule: process.env.MANUAL_RESCHEDULE || ''
+      manualReschedule: process.env.MANUAL_RESCHEDULE || '',
+      conflictExemptOrders: process.env.CONFLICT_EXEMPT_ORDERS || ''
     };
     if (options.dry) args.dryRun = true;
     if (process.env.ONLY) args.only = process.env.ONLY;
