@@ -136,8 +136,9 @@ bookings still apply.
    - `AGENDA_PHONE` (comma-separated morning-agenda recipients; e.g. Matt only)
    - `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` (optional)
    - `WEB_USER`, `WEB_PASSWORD` (Basic Auth; required unless Google-only mode below)
-   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (optional **Web** OAuth client for
-     dashboard sign-in; falls back to `GCAL_CLIENT_*` when blank), `GOOGLE_ALLOWED_DOMAIN`
+   - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (optional dedicated **Web** OAuth
+     client for dashboard sign-in; sign-in activates only when both are set —
+     no fallback to the Calendar client), `GOOGLE_ALLOWED_DOMAIN`
      (default `leavittunited.com`), `SESSION_SECRET` (long random hex), and
      `WEB_AUTH_MODE=basic|google|both` (default `both` when Google is configured,
      else `basic`). Authorized redirect URIs for the OAuth client:

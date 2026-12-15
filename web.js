@@ -30,12 +30,14 @@ const GCAL = {
 };
 
 /* ---------- Google sign-in (optional; restricted to allowed domains) ---------- */
-/* Uses a Web-application OAuth client. Falls back to the Calendar client
- * (GCAL_CLIENT_ID/SECRET) when GOOGLE_CLIENT_ID/SECRET are not set — in that
- * case the Calendar client must have the dashboard redirect URI authorized
- * in Google Cloud Console. */
-const GOOGLE_CLIENT_ID = process.env.GOOGLE_CLIENT_ID || GCAL.clientId || '';
-const GOOGLE_CLIENT_SECRET = process.env.GOOGLE_CLIENT_SECRET || GCAL.secret || '';
+/* Uses a dedicated Web-application OAuth client (GOOGLE_CLIENT_ID/SECRET).
+ * Deliberately no fallback to the Calendar client (GCAL_CLIENT_*): Calendar
+ * clients are commonly Desktop-type and lack the dashboard redirect URI, so
+ * auto-enabling sign-in with one would strand browser users on a Google
+ * redirect_uri_mismatch error. Google sign-in activates only when both
+ * GOOGLE_CLIENT_ID and GOOGLE_CLIENT_SECRET are set on the host. */
+const GOOGLE_CLIENT_ID = String(process.env.GOOGLE_CLIENT_ID || '').trim();
+const GOOGLE_CLIENT_SECRET = String(process.env.GOOGLE_CLIENT_SECRET || '').trim();
 const GOOGLE_ALLOWED_DOMAINS = String(process.env.GOOGLE_ALLOWED_DOMAIN || 'leavittunited.com')
   .split(/[\s,;]+/).map(function (s) { return s.trim().toLowerCase().replace(/^@/, '').replace(/^\*\./, ''); }).filter(Boolean);
 const GOOGLE_REDIRECT_URI = process.env.GOOGLE_REDIRECT_URI || '';
