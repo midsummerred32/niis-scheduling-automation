@@ -60,8 +60,19 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 
 ## Appointment & scheduling rules
 
-- **Tue/Thu 9–5**, 30-min visit, **30-minute travel buffer**, **2-hour lead**,
+- **Tue/Thu 9–5**, 30-min visit, **30-minute minimum travel gap**, **2-hour lead**,
   **no same-day appointments** (enforced in `validSlot()` + `openSlots()` skipping today ET).
+- **Travel-time conflict avoidance:** `gcalBusy()` returns busy intervals with event
+  locations; `driveNeedMin()` geocodes addresses (US Census → Nominatim, Ohio-only) and
+  routes (OSRM → haversine fallback), cached in `ST.travelGeo` / `ST.travelCache`.
+  Required gap = `max(TRAVEL_MIN, ceil(driveMin)+10)`, fallback 45 min for unknown
+  addresses, 0 for the exact same address. `slotTravelConflicts()` blocks overlap or
+  insufficient drive gap; it is used by `openSlots()`, direct reply booking,
+  `executeReschedule()`, and `resolveScheduleConflicts()`. The reply job scans upcoming
+  inspection events and auto-reschedules automation-booked conflicting events
+  (`STATS.conflictRescheduled`, owner alert), flagging self-booked conflicts for manual
+  reschedule (`STATS.conflictsManual`). `busyWithoutOwn(..., eventId)` excludes the event
+  being moved from its own conflict check. Never weaken this by trusting time gaps alone.
 - When offering times, **cluster** near existing calendar appointments (closest gap
   respecting travel buffer, then busier day, then earliest).
 - Self-booked Google Calendar link appointments are matched to the NIIS queue by

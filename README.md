@@ -83,11 +83,23 @@ reminder texts.
 
 ## Appointment rules
 
-Tuesday/Thursday only, 9:00 AM–5:00 PM ET, 30-minute visit, 30-minute travel gap,
+Tuesday/Thursday only, 9:00 AM–5:00 PM ET, 30-minute visit, 30-minute minimum gap,
 2-hour lead time, and **no same-day appointments**. Open slots prefer days that already
 have calendar appointments and, within those days, the slots closest to an existing event
 while still respecting the travel buffer. The booking calendar event includes the order
 address as its location, order id and phone in the description.
+
+**Travel-time conflict avoidance:** the gap between two appointments must be long enough
+to actually drive between their addresses. The automation geocodes property addresses
+(US Census, fallback Nominatim) and estimates drive time (OSRM, fallback haversine);
+required gap = max(30 min, drive time + 10 min cushion), with a conservative 45-minute
+fallback when an address cannot be resolved (cached in state `travelCache`/`travelGeo`).
+Offered times, customer bookings, reschedules, and Telegram `/reschedule` all reject
+slots that would violate this. A reply-job scan (throttled to 15 minutes) also checks
+upcoming inspection appointments: if an automation-booked appointment conflicts with the
+next one, it is automatically moved to the nearest feasible slot (calendar + NIIS +
+customer text + owner alert); conflicts between self-booked/immovable appointments are
+flagged to Trevor/Matt for manual rescheduling.
 
 ## Files
 
