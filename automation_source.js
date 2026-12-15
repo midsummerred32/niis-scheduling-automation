@@ -844,7 +844,15 @@ async function executeReschedule(o, rec, newStartMs, contactDigits) {
   }
   var ownDigits = digitsOf(o.phone);
   var dest = digitsOf(contactDigits) || digitsOf(rec.contactPhone) || ownDigits;
-  var sr = dest ? await sendToContact(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart), dest === ownDigits) : { ok: false };
+  /* Open the customer's thread first: in the manual/Telegram paths the GV tab
+   * may still be on the conversation list, where no message box exists. */
+  var sr = { ok: false };
+  if (dest) {
+    var thR = await readThread(gvTab, dest);
+    sr = (thR && thR.items && thR.items.length)
+      ? await sendExistingThread(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart))
+      : await sendNewThread(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart));
+  }
   rec.booked = { id: eventId, start: isoEt(newStartMs) };
   rec.slots = [isoEt(newStartMs)];
   delete rec.rescheduleSlots;
@@ -2857,7 +2865,29 @@ try {
         } else {
           var manDest = digitsOf(manRec.contactPhone) || digitsOf(manOrder.phone);
           var manRes = await executeReschedule(manOrder, manRec, manMs, manDest);
-          if (!manRes.ok) {
+          if (!manRes.ok && manRes.err === "already-that-time" && manDest) {
+            /* Booking already at the requested time (e.g. a prior move whose
+             * confirmation text failed): just (re)send the confirmation. */
+            var manSync = ST.selfBookedSync[manRec.booked.id] || {};
+            var manOldMs = manSync.rescheduledFrom ? Date.parse(manSync.rescheduledFrom) : 0;
+            var manTh = await readThread(gvTab, manDest);
+            var manMsg = manOldMs && manOldMs !== manMs
+              ? rescheduleConfirmText(manOrder, manMs, manOldMs)
+              : confirmText(manOrder, manMs);
+            var manSr = (manTh && manTh.items && manTh.items.length)
+              ? await sendExistingThread(gvTab, manDest, manMsg)
+              : await sendNewThread(gvTab, manDest, manMsg);
+            manRec.textOk = !!(manSr && manSr.ok);
+            manRec.niisOk = true; manRec.niisErr = "";
+            manRec.at = new Date(NOW).toISOString();
+            ST.replies[manId] = manRec;
+            STATS.replyRescheduled.push(manId + " at " + fmtDay(manMs) + " " + fmtTime(manMs) +
+              (manRec.textOk ? " (confirmation text sent)" : " (confirmation text FAILED again)"));
+            if (!manRec.textOk) {
+              notifyLines.push("Reschedule confirmation text failed again: " + orderAlertContext(manOrder, manDest) +
+                " | Appointment: " + fmtDay(manMs) + " at " + fmtTime(manMs) + " | Please text the customer manually.");
+            }
+          } else if (!manRes.ok) {
             STATS.replyErrors.push("manual-reschedule:" + manId + ":" + manRes.err);
           } else {
             manRec.action = "rescheduled";
