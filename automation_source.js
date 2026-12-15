@@ -847,8 +847,11 @@ async function executeReschedule(o, rec, newStartMs, contactDigits) {
   busyCache = null;
   var niisNote = "Appointment rescheduled from " + fmtDay(ownStart) + " " + fmtTime(ownStart) +
     " to " + fmtDay(newStartMs) + " " + fmtTime(newStartMs) + ". (Automated reschedule)";
-  var niisRes = { ok: false, err: "skipped" };
-  if (canStart(14000)) {
+  /* Event-keyed synthetic orders (self-booked customers with no NIIS order id)
+   * have no NIIS appointment to update — skip setAppt/log entirely. */
+  var hasNiisOrder = /^\d{5,}$/.test(String(o.id || ""));
+  var niisRes = { ok: false, err: hasNiisOrder ? "skipped" : "no-order-id" };
+  if (hasNiisOrder && canStart(14000)) {
     niisRes = await submitApptToNiis(o.id, newStartMs, niisNote);
     if (!niisRes.ok) {
       /* Audit trail + human visibility when setAppt could not be updated. */
@@ -878,13 +881,97 @@ async function executeReschedule(o, rec, newStartMs, contactDigits) {
   var prevSync = ST.selfBookedSync[eventId] || {};
   ST.selfBookedSync[eventId] = {
     status: niisRes.ok ? "synced" : "rescheduled-niis-failed",
-    at: new Date(NOW).toISOString(), orderId: o.id, start: isoEt(newStartMs),
+    at: new Date(NOW).toISOString(), orderId: hasNiisOrder ? o.id : "", start: isoEt(newStartMs),
     mode: prevSync.mode || "reply", rescheduledFrom: ownStart ? isoEt(ownStart) : ""
   };
   delete ST.reminders[eventId];
   return {
     ok: true, oldStart: ownStart, eventId: eventId, start: newStartMs,
     textOk: !!(sr && sr.ok), niisOk: !!niisRes.ok, niisErr: niisRes.err || "", niisNote: niisNote
+  };
+}
+
+/* Move a calendar inspection event that has no automation reply record —
+ * typically a customer self-booking from the Google Calendar link ("Property
+ * Inspections" events, which may carry no order id). Same validation as
+ * executeReschedule (slot, busy + travel-drive conflicts excluding the event
+ * itself). When a NIIS queue order matches the event (by order id, phone, or
+ * address), NIIS is updated via setAppt and the reply record is created/fixed
+ * exactly like a reply booking; with no match the calendar event still moves
+ * and the customer is texted, but NIIS is left alone (caller reports that).
+ * Returns the same shape as executeReschedule plus noOrder/matchedOrderId. */
+async function executeCalendarEventReschedule(ev, matchedOrder, newStartMs, contactDigits) {
+  var eventId = ev.eventId || "";
+  var oldStartMs = ev.start || 0;
+  if (!eventId) return { ok: false, err: "no-event-id", oldStart: oldStartMs, eventId: "" };
+  if (!newStartMs || isNaN(newStartMs)) return { ok: false, err: "bad-time", oldStart: oldStartMs, eventId: eventId };
+  if (oldStartMs && newStartMs === oldStartMs) return { ok: false, err: "already-that-time", oldStart: oldStartMs, eventId: eventId };
+  if (!validSlot(newStartMs)) return { ok: false, err: "invalid-slot", oldStart: oldStartMs, eventId: eventId };
+  var cur = await gcalGetEvent(eventId);
+  if (!cur.ok) return { ok: false, err: "get-event:" + cur.err, oldStart: oldStartMs, eventId: eventId };
+  var ownStart = cur.startMs || oldStartMs;
+  var ownEnd = cur.endMs || (ownStart + VISIT_MIN * 60000);
+  var durMs = (ownEnd > ownStart) ? (ownEnd - ownStart) : VISIT_MIN * 60000;
+  var xc = etClock(newStartMs);
+  var winFrom = etMs(xc.y, xc.m, xc.d, 0, 0);
+  var busy = await gcalBusy(winFrom, winFrom + 30 * 3600000);
+  if (busy == null) return { ok: false, err: "calendar-unavailable", oldStart: ownStart, eventId: eventId };
+  var evAddr = String(ev.address || ev.location || "").trim();
+  var candAddr = evAddr || (matchedOrder ? (addrShort(matchedOrder) + (matchedOrder.zip ? " " + matchedOrder.zip : "")) : "");
+  var otherBusy = busyWithoutOwn(busy, ownStart, ownEnd, eventId);
+  await prefetchTravel(candAddr, otherBusy);
+  if (slotTravelConflicts(otherBusy, candAddr, newStartMs, newStartMs + durMs).length) {
+    return { ok: false, err: "conflict", oldStart: ownStart, eventId: eventId };
+  }
+  var gr = await gcalReschedule(eventId, newStartMs, durMs);
+  if (!gr.ok) return { ok: false, err: "calendar:" + gr.err, oldStart: ownStart, eventId: eventId };
+  busyCache = null;
+  var hasOrder = !!(matchedOrder && matchedOrder.id);
+  var niisNote = "Appointment rescheduled from " + fmtDay(ownStart) + " " + fmtTime(ownStart) +
+    " to " + fmtDay(newStartMs) + " " + fmtTime(newStartMs) + ". (Automated reschedule)";
+  var niisRes = { ok: false, err: hasOrder ? "skipped" : "no-order-id" };
+  if (hasOrder && canStart(14000)) {
+    niisRes = await submitApptToNiis(matchedOrder.id, newStartMs, niisNote);
+    if (!niisRes.ok && canStart(9000)) {
+      var lr = await logAttempt(niisTab, matchedOrder.id, niisNote + " [NIIS appointment form not updated - please correct manually]");
+      niisTab = lr.tab || niisTab;
+    }
+  }
+  var dest = digitsOf(contactDigits) || digitsOf(ev.phone) || (matchedOrder ? digitsOf(matchedOrder.phone) : "");
+  var textOrder = matchedOrder || { id: ev.orderId || "", phone: ev.phone || "", address: evAddr, city: "", zip: "" };
+  var sr = { ok: false };
+  if (dest) {
+    var thR = await readThread(gvTab, dest);
+    sr = (thR && thR.items && thR.items.length)
+      ? await sendExistingThread(gvTab, dest, rescheduleConfirmText(textOrder, newStartMs, ownStart))
+      : await sendNewThread(gvTab, dest, rescheduleConfirmText(textOrder, newStartMs, ownStart));
+  }
+  if (hasOrder) {
+    var rec = ST.replies[matchedOrder.id] || {};
+    rec.booked = { id: eventId, start: isoEt(newStartMs) };
+    rec.slots = [isoEt(newStartMs)];
+    delete rec.rescheduleSlots;
+    if (!digitsOf(rec.contactPhone) && digitsOf(ev.phone)) rec.contactPhone = digitsOf(ev.phone);
+    rec.action = "rescheduled";
+    rec.at = new Date(NOW).toISOString();
+    rec.textOk = !!(sr && sr.ok); rec.niisOk = !!niisRes.ok; rec.niisErr = niisRes.err || "";
+    ST.replies[matchedOrder.id] = rec;
+    ST.selfBookedSync[eventId] = {
+      status: niisRes.ok ? "synced" : "rescheduled-niis-failed",
+      at: new Date(NOW).toISOString(), orderId: matchedOrder.id, start: isoEt(newStartMs),
+      mode: ev.selfBooked ? "self-booked" : "reply", rescheduledFrom: ownStart ? isoEt(ownStart) : ""
+    };
+  } else {
+    ST.selfBookedSync[eventId] = {
+      status: "rescheduled-no-order", at: new Date(NOW).toISOString(), orderId: ev.orderId || "",
+      start: isoEt(newStartMs), mode: "web-event", rescheduledFrom: ownStart ? isoEt(ownStart) : ""
+    };
+  }
+  delete ST.reminders[eventId];
+  return {
+    ok: true, oldStart: ownStart, eventId: eventId, start: newStartMs,
+    textOk: !!(sr && sr.ok), niisOk: hasOrder && !!niisRes.ok, niisErr: niisRes.err || "",
+    niisNote: niisNote, noOrder: !hasOrder, matchedOrderId: hasOrder ? matchedOrder.id : ""
   };
 }
 
@@ -2154,6 +2241,20 @@ function rescheduleProposalText(o, slots) {
     "\nReply with the number or another time that works and I'll confirm.";
 }
 
+/* Operator-initiated reschedule (dashboard "ask"): the appointment must move,
+ * so we text the customer up to 3 open slots and they pick by reply. Nothing
+ * changes on the calendar until they answer. */
+function askRescheduleText(o, oldMs, slots) {
+  var lines = [];
+  for (var i = 0; i < slots.length; i++) {
+    lines.push((i + 1) + ") " + fmtDay(slots[i]) + " at " + fmtTime(slots[i]));
+  }
+  return "Hi, this is Matt Leavitt with USAA. I need to move your inspection at " + addrShort(o) +
+    " (currently " + fmtDay(oldMs) + " at " + fmtTime(oldMs) + "). I can come by on:\n" +
+    lines.join("\n") +
+    "\nReply with the number or another time that works and I'll confirm. Thanks, Matt Leavitt.";
+}
+
 /* Explicit "move my appointment" wording in a booked customer's reply. */
 function isRescheduleIntent(norm) {
   return /\b(reschedule|re schedule|move (?:it|my|the|this|that|to|my appointment)|change (?:it|my|the|this|that|to)|switch (?:it|my|the|to)?|different time|another (?:time|day)|other time|instead|push (?:it|back|to)|earlier|later time|can t make it|cant make it|can not make it|won t be (?:home|there|available)|not going to be (?:home|there|available)|doesn t work (?:for me )?(?:anymore)?|does not work|no longer works|time (?:changed|changed for me))\b/.test(norm);
@@ -2191,7 +2292,7 @@ function cleanInboundText(item) {
  * templates; anything else outbound in a customer thread was typed by a human
  * (Matt/Trevor), so the automation must not answer over it. */
 function isAutomationOutboundText(t) {
-  return /^(This is Matt Leavitt with USAA\. I can stop by|You're confirmed for|You're rescheduled for|No problem - I can move your visit|Property:|Reminder: your)/.test(String(t || ""));
+  return /^(This is Matt Leavitt with USAA\. I can stop by|You're confirmed for|You're rescheduled for|No problem - I can move your visit|Hi, this is Matt Leavitt with USAA\. I need to move your inspection|Property:|Reminder: your)/.test(String(t || ""));
 }
 
 /* First human-typed outbound message in a thread that comes after the last
@@ -3224,15 +3325,28 @@ try {
       var bevts = await gcalSyncableEvents();
       if (bevts) for (var bvi = 0; bvi < bevts.length; bvi++) {
         var bev = bevts[bvi];
-        if (!bev.orderId || bev.start <= NOW) continue;
-        var brec2 = ST.replies[bev.orderId];
+        if (bev.start <= NOW) continue;
+        /* Resolve the reply record this event belongs to: by order id, by the
+         * event-keyed record the dashboard ask flow creates for self-booked
+         * events with no order id, or by the queue order the event matched
+         * during calendar sync (whose record carries this event id). */
+        var brec2 = null, bid = "";
+        if (bev.orderId && ST.replies[bev.orderId] && ST.replies[bev.orderId].booked) { brec2 = ST.replies[bev.orderId]; bid = bev.orderId; }
+        if (!brec2) {
+          var bkEv = "event:" + bev.eventId;
+          if (ST.replies[bkEv] && ST.replies[bkEv].booked) { brec2 = ST.replies[bkEv]; bid = bkEv; }
+        }
+        if (!brec2) {
+          var bmo = matchOrderForEvent(bev, queue);
+          if (bmo && ST.replies[bmo.id] && ST.replies[bmo.id].booked && ST.replies[bmo.id].booked.id === bev.eventId) { brec2 = ST.replies[bmo.id]; bid = bmo.id; }
+        }
         if (!brec2 || !brec2.booked) continue;
         if (brec2.booked.id === bev.eventId && brec2.booked.start !== isoEt(bev.start)) {
           brec2.booked.start = isoEt(bev.start); /* calendar was moved by hand; trust it */
         }
         var bph = digitsOf(bev.phone);
         if (!bph || byPhone[bph] || ST.optOut[bph]) continue;
-        var bsynth = { id: bev.orderId, phone: bev.phone, address: bev.address || bev.location || "", city: "", zip: "", attempts: 0, dnt: false };
+        var bsynth = { id: bid, phone: bev.phone, address: bev.address || bev.location || "", city: "", zip: "", attempts: 0, dnt: false };
         byPhone[bph] = bsynth;
         var balt2 = digitsOf(brec2.contactPhone);
         if (balt2 && balt2 !== bph && !byPhone[balt2] && !ST.optOut[balt2]) byPhone[balt2] = bsynth;
@@ -3313,12 +3427,15 @@ try {
         }
       } catch (e) { STATS.replyErrors.push("manual-reschedule:" + String(e && e.message ? e.message : e).slice(0, 60)); }
     }
-    /* Web-dashboard reschedule requests (POST /api/reschedule in web.js queues
-     * into reply state): same executeReschedule path as MANUAL_RESCHEDULE and
-     * Telegram /reschedule. Processes oldest-first (web batch moves queue in
-     * chronological order), up to 8 per run while the time budget allows.
-     * Left pending while paused or in dry runs so a test run never consumes
-     * a real operator request. */
+    /* Web-dashboard reschedule requests (POST /api/reschedule[-batch] in
+     * web.js queues into reply state). Kind "ask" (the dashboard flow): text
+     * the customer up to 3 open slots to pick from - the appointment does not
+     * move until they reply with a number/time, which the booked-reply path
+     * then executes via executeReschedule(). Kind "move" (legacy/API exact
+     * time): moves straight to startMs. Processes oldest-first (web batch
+     * requests queue in chronological order), up to 8 per run while the time
+     * budget allows. Left pending while paused or in dry runs so a test run
+     * never consumes a real operator request. */
     if (!ST.paused && !DRY && Array.isArray(ST.webRescheduleRequests)) {
       var wrDone = 0;
       for (var wri = 0; wri < ST.webRescheduleRequests.length && wrDone < 8 && canStart(12000); wri++) {
@@ -3327,62 +3444,212 @@ try {
         wrDone++;
         try {
           var wrId = String(wr.orderId || "").trim();
+          var wrEventId = String(wr.eventId || "").trim();
+          var wrKind = wr.kind === "move" ? "move" : "ask";
           var wrMs = Number(wr.startMs) || Date.parse(String(wr.startIso || ""));
-          var wrRec = ST.replies[wrId];
           var wrOrder = null;
-          for (var wqi = 0; wqi < queue.length; wqi++) if (queue[wqi].id === wrId) wrOrder = queue[wqi];
-          if (!wrOrder) {
+          if (wrId) for (var wqi = 0; wqi < queue.length; wqi++) if (queue[wqi].id === wrId) wrOrder = queue[wqi];
+          var wrEv = null, wrMatched = null;
+          if (wrEventId) {
             var wrEvs = await gcalSyncableEvents();
             if (wrEvs) for (var wei = 0; wei < wrEvs.length; wei++) {
-              if (wrEvs[wei].orderId === wrId) {
-                wrOrder = { id: wrId, phone: wrEvs[wei].phone, address: wrEvs[wei].address || wrEvs[wei].location || "", city: "", zip: "", attempts: 0, dnt: false };
+              if (wrEvs[wei].eventId === wrEventId) { wrEv = wrEvs[wei]; break; }
+            }
+            if (wrEv) {
+              if (wrEv.orderId) {
+                for (var wmz = 0; wmz < queue.length; wmz++) if (queue[wmz].id === wrEv.orderId) { wrMatched = queue[wmz]; break; }
+                if (!wrMatched) wrMatched = { id: wrEv.orderId, phone: wrEv.phone, address: wrEv.address || wrEv.location || "", city: "", zip: "", attempts: 0, dnt: false };
+              } else {
+                wrMatched = matchOrderForEvent(wrEv, queue);
+              }
+              if (wrMatched) {
+                wrOrder = wrMatched;
+                if (!wrId) { wrId = wrMatched.id; wr.orderId = wrMatched.id; }
+              }
+            }
+          }
+          if (!wrEv && !wrOrder && wrId) {
+            var wrEvs0 = await gcalSyncableEvents();
+            if (wrEvs0) for (var we0 = 0; we0 < wrEvs0.length; we0++) {
+              if (wrEvs0[we0].orderId === wrId) {
+                wrOrder = { id: wrId, phone: wrEvs0[we0].phone, address: wrEvs0[we0].address || wrEvs0[we0].location || "", city: "", zip: "", attempts: 0, dnt: false };
                 break;
               }
             }
-            if (!wrOrder && wrRec && wrRec.booked) {
-              wrOrder = { id: wrId, phone: wrRec.contactPhone || "", address: "", city: "", zip: "", attempts: 0, dnt: false };
+            if (!wrOrder && ST.replies[wrId] && ST.replies[wrId].booked) {
+              wrOrder = { id: wrId, phone: ST.replies[wrId].contactPhone || "", address: "", city: "", zip: "", attempts: 0, dnt: false };
             }
           }
-          if (!wrId || isNaN(wrMs) || !wrOrder || !wrRec || !wrRec.booked) {
-            wr.status = "error";
-            wr.message = "Order not found or not booked (queue/state/calendar lookup failed). Nothing changed.";
-          } else if (!validSlot(wrMs)) {
-            wr.status = "error";
-            wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today): " +
-              fmtDay(wrMs) + " " + fmtTime(wrMs) + ". Nothing changed.";
-          } else {
-            var wrDest = digitsOf(wrRec.contactPhone) || digitsOf(wrOrder.phone);
-            var wrRes = await executeReschedule(wrOrder, wrRec, wrMs, wrDest);
-            if (wrRes.ok) {
-              wrRec.action = "rescheduled";
-              wrRec.at = new Date(NOW).toISOString();
-              wrRec.textOk = wrRes.textOk; wrRec.niisOk = wrRes.niisOk; wrRec.niisErr = wrRes.niisErr || "";
-              ST.replies[wrId] = wrRec;
-              wr.status = "done";
-              wr.message = "Moved " + fmtDay(wrRes.oldStart) + " " + fmtTime(wrRes.oldStart) + " -> " +
-                fmtDay(wrRes.start) + " " + fmtTime(wrRes.start) +
-                (wrRes.textOk ? "; customer texted the new time." : "; WARNING customer confirmation text failed - please text them.") +
-                (wrRes.niisOk ? " NIIS updated." : " WARNING NIIS update failed - please correct NIIS manually.");
-              STATS.replyRescheduled.push(wrId + " web reschedule " + fmtDay(wrRes.oldStart) + " " + fmtTime(wrRes.oldStart) + " -> " +
-                fmtDay(wrRes.start) + " " + fmtTime(wrRes.start) + " (dashboard)" +
-                (wrRes.textOk ? "" : " [confirm text failed]") + (wrRes.niisOk ? "" : " [NIIS update failed]"));
-              if (!wrRes.niisOk) {
-                notifyLines.push("Appointment rescheduled on calendar but NIIS update failed: " + orderAlertContext(wrOrder, wrDest) +
-                  " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please correct NIIS manually.");
-              }
-              if (!wrRes.textOk) {
-                notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(wrOrder, wrDest) +
-                  " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please text the customer manually.");
-              }
-            } else if (wrRes.err === "already-that-time") {
-              wr.status = "done";
-              wr.message = "Already booked at " + fmtDay(wrMs) + " " + fmtTime(wrMs) + " - no change needed.";
-            } else if (wrRes.err === "conflict") {
+
+          if (wrKind === "ask") {
+            var askOrder = wrMatched || wrOrder;
+            var askRecKey = (askOrder && askOrder.id) ? askOrder.id : (wrEventId ? "event:" + wrEventId : wrId);
+            var askRec = askRecKey ? (ST.replies[askRecKey] || {}) : {};
+            var bookedStartMs = wrEv ? wrEv.start : (askRec.booked && askRec.booked.start ? Date.parse(askRec.booked.start) : 0);
+            var bookedEventId = wrEventId || (askRec.booked && askRec.booked.id) || "";
+            if (bookedEventId && (!askRec.booked || askRec.booked.id !== bookedEventId)) {
+              askRec.booked = { id: bookedEventId, start: bookedStartMs ? isoEt(bookedStartMs) : ((askRec.booked || {}).start || "") };
+            }
+            if (!digitsOf(askRec.contactPhone) && wrEv && digitsOf(wrEv.phone)) askRec.contactPhone = digitsOf(wrEv.phone);
+            var askTextOrder = askOrder || (wrEv
+              ? { id: wrEv.orderId || "", phone: wrEv.phone || "", address: wrEv.address || wrEv.location || "", city: "", zip: "" }
+              : { id: askRecKey || "", phone: digitsOf(askRec.contactPhone) || "", address: "", city: "", zip: "" });
+            var askDest = digitsOf(askRec.contactPhone) || digitsOf(wrEv && wrEv.phone) || digitsOf(askOrder && askOrder.phone);
+            var askAddr = String((wrEv && (wrEv.address || wrEv.location)) || "").trim() ||
+              (addrShort(askTextOrder) + (askTextOrder.zip ? " " + askTextOrder.zip : ""));
+            if (!bookedStartMs || !bookedEventId) {
               wr.status = "error";
-              wr.message = "That slot (" + fmtDay(wrMs) + " " + fmtTime(wrMs) + ") conflicts with another appointment, including drive time between addresses. Nothing changed - pick another time.";
+              wr.message = "Appointment not found or not booked (calendar/state lookup failed). Nothing was texted.";
+            } else if (!askDest) {
+              wr.status = "error";
+              wr.message = "No phone number for this customer on the calendar event or order. Nothing was texted - please call them.";
+            } else if (ST.optOut[askDest]) {
+              wr.status = "error";
+              wr.message = "This customer has opted out of texts. Nothing was texted - please call them.";
             } else {
+              var thAsk = await readThread(gvTab, askDest);
+              var recAtAsk = askRec.at ? Date.parse(askRec.at) : 0;
+              var humanAsk = (thAsk && thAsk.items && thAsk.items.length)
+                ? humanOutbound(thAsk, recAtAsk || (NOW - 7 * 86400000), 14 * 86400000) : null;
+              var askedAtMs = askRec.rescheduleAskedAt ? Date.parse(askRec.rescheduleAskedAt) : 0;
+              var liveOffers = (askRec.rescheduleSlots || []).map(function (s) { return Date.parse(s); }).filter(function (x) { return x > NOW; });
+              if (humanAsk) {
+                wr.status = "error";
+                wr.message = "A human already messaged this customer in this thread, so nothing was texted automatically. Please handle it yourself.";
+              } else if (askedAtMs && NOW - askedAtMs < 2 * 86400000 && liveOffers.length && askRec.booked && askRec.booked.id === bookedEventId) {
+                wr.status = "done";
+                wr.message = "Already asked on " + fmtDay(askedAtMs) + " at " + fmtTime(askedAtMs) + " and waiting for their reply (offered " +
+                  liveOffers.map(function (s) { return fmtDay(s) + " " + fmtTime(s); }).join("; ") + "). Not texted again.";
+              } else {
+                var fromAsk = NOW + LEAD_MIN * 60000;
+                var toAsk = fromAsk + 21 * 86400000;
+                var busyAsk = await gcalBusy(fromAsk, toAsk + 86400000);
+                if (busyAsk == null) {
+                  wr.status = "error";
+                  wr.message = "Calendar unavailable right now. Nothing was texted.";
+                } else {
+                  var busyAsk2 = busyWithoutOwn(busyAsk, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, bookedEventId);
+                  var slotsAsk = await openSlots(busyAsk2, fromAsk, toAsk, 3, 1, askAddr);
+                  slotsAsk = slotsAsk.filter(function (s) { return s !== bookedStartMs; });
+                  if (!slotsAsk.length) {
+                    wr.status = "error";
+                    wr.message = "No open Tue/Thu slots to offer in the next 3 weeks. Nothing was texted.";
+                  } else {
+                    var srAsk = await sendToContact(gvTab, askDest, askRescheduleText(askTextOrder, bookedStartMs, slotsAsk), false);
+                    if (!srAsk || !srAsk.ok) {
+                      wr.status = "error";
+                      wr.message = "Customer text failed (" + ((srAsk && srAsk.err) || "unverified") + "). The appointment was not changed.";
+                    } else {
+                      askRec.rescheduleSlots = slotsAsk.map(isoEt);
+                      askRec.slots = [isoEt(bookedStartMs)];
+                      askRec.rescheduleAskedAt = new Date(NOW).toISOString();
+                      askRec.action = "reschedule-asked";
+                      askRec.at = new Date(NOW).toISOString();
+                      if (!askRec.key) askRec.key = "web-ask|" + bookedEventId;
+                      if (askRecKey) ST.replies[askRecKey] = askRec;
+                      wr.status = "done";
+                      wr.offeredSlots = askRec.rescheduleSlots.slice();
+                      wr.message = "Texted the customer asking them to pick a new time (offered " +
+                        slotsAsk.map(function (s) { return fmtDay(s) + " " + fmtTime(s); }).join("; ") +
+                        "). The appointment stays at " + fmtDay(bookedStartMs) + " " + fmtTime(bookedStartMs) + " until they reply.";
+                      STATS.replyRescheduleProposed.push((wrId || askRecKey) + " web ask: offered " +
+                        slotsAsk.map(function (s) { return fmtDay(s) + " " + fmtTime(s); }).join(", ") + " (dashboard)");
+                    }
+                  }
+                }
+              }
+            }
+          } else if (wrEv) {
+            /* kind === "move" with a calendar event: move the event itself;
+             * a matched NIIS order (if any) is updated too. */
+            var mvDest = digitsOf(wrId && ST.replies[wrId] && ST.replies[wrId].contactPhone) || digitsOf(wrEv.phone) || digitsOf(wrMatched && wrMatched.phone);
+            var mvOrder = wrMatched || { id: wrEv.orderId || "", phone: wrEv.phone || "", address: wrEv.address || wrEv.location || "", city: "", zip: "" };
+            var mvLabel = wrId || wrEv.eventId;
+            if (isNaN(wrMs)) {
               wr.status = "error";
-              wr.message = "Reschedule failed (" + wrRes.err + "). Nothing changed (or the calendar already moved - check NIIS).";
+              wr.message = "No destination time queued. Nothing changed.";
+            } else if (!validSlot(wrMs)) {
+              wr.status = "error";
+              wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today): " +
+                fmtDay(wrMs) + " " + fmtTime(wrMs) + ". Nothing changed.";
+            } else {
+              var mvRes = await executeCalendarEventReschedule(wrEv, wrMatched, wrMs, mvDest);
+              if (mvRes.ok) {
+                wr.status = "done";
+                wr.message = "Moved " + fmtDay(mvRes.oldStart) + " " + fmtTime(mvRes.oldStart) + " -> " +
+                  fmtDay(mvRes.start) + " " + fmtTime(mvRes.start) +
+                  (mvRes.textOk ? "; customer texted the new time." : "; WARNING customer confirmation text failed - please text them.") +
+                  (mvRes.noOrder ? " No NIIS order matched this calendar event, so NIIS was not updated - please enter it manually if needed."
+                    : (mvRes.niisOk ? " NIIS updated." : " WARNING NIIS update failed - please correct NIIS manually."));
+                STATS.replyRescheduled.push(mvLabel + " web reschedule " + fmtDay(mvRes.oldStart) + " " + fmtTime(mvRes.oldStart) + " -> " +
+                  fmtDay(mvRes.start) + " " + fmtTime(mvRes.start) + " (dashboard)" +
+                  (mvRes.textOk ? "" : " [confirm text failed]") + (mvRes.niisOk || mvRes.noOrder ? "" : " [NIIS update failed]"));
+                if (!mvRes.niisOk && !mvRes.noOrder) {
+                  notifyLines.push("Appointment rescheduled on calendar but NIIS update failed: " + orderAlertContext(mvOrder, mvDest) +
+                    " | New time: " + fmtDay(mvRes.start) + " at " + fmtTime(mvRes.start) + " | Please correct NIIS manually.");
+                }
+                if (mvRes.noOrder) {
+                  notifyLines.push("Calendar appointment rescheduled (no NIIS order matched): " + orderAlertContext(mvOrder, mvDest) +
+                    " | New time: " + fmtDay(mvRes.start) + " at " + fmtTime(mvRes.start) + " | Please enter it in NIIS manually if needed.");
+                }
+                if (!mvRes.textOk) {
+                  notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(mvOrder, mvDest) +
+                    " | New time: " + fmtDay(mvRes.start) + " at " + fmtTime(mvRes.start) + " | Please text the customer manually.");
+                }
+              } else if (mvRes.err === "already-that-time") {
+                wr.status = "done";
+                wr.message = "Already booked at " + fmtDay(wrMs) + " " + fmtTime(wrMs) + " - no change needed.";
+              } else if (mvRes.err === "conflict") {
+                wr.status = "error";
+                wr.message = "That slot (" + fmtDay(wrMs) + " " + fmtTime(wrMs) + ") conflicts with another appointment, including drive time between addresses. Nothing changed - pick another time.";
+              } else {
+                wr.status = "error";
+                wr.message = "Reschedule failed (" + mvRes.err + "). Nothing changed (or the calendar already moved - check NIIS).";
+              }
+            }
+          } else {
+            var wrRec = wrId ? ST.replies[wrId] : null;
+            if (!wrId || isNaN(wrMs) || !wrOrder || !wrRec || !wrRec.booked) {
+              wr.status = "error";
+              wr.message = "Order not found or not booked (queue/state/calendar lookup failed). Nothing changed.";
+            } else if (!validSlot(wrMs)) {
+              wr.status = "error";
+              wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today): " +
+                fmtDay(wrMs) + " " + fmtTime(wrMs) + ". Nothing changed.";
+            } else {
+              var wrDest = digitsOf(wrRec.contactPhone) || digitsOf(wrOrder.phone);
+              var wrRes = await executeReschedule(wrOrder, wrRec, wrMs, wrDest);
+              if (wrRes.ok) {
+                wrRec.action = "rescheduled";
+                wrRec.at = new Date(NOW).toISOString();
+                wrRec.textOk = wrRes.textOk; wrRec.niisOk = wrRes.niisOk; wrRec.niisErr = wrRes.niisErr || "";
+                ST.replies[wrId] = wrRec;
+                wr.status = "done";
+                wr.message = "Moved " + fmtDay(wrRes.oldStart) + " " + fmtTime(wrRes.oldStart) + " -> " +
+                  fmtDay(wrRes.start) + " " + fmtTime(wrRes.start) +
+                  (wrRes.textOk ? "; customer texted the new time." : "; WARNING customer confirmation text failed - please text them.") +
+                  (wrRes.niisOk ? " NIIS updated." : " WARNING NIIS update failed - please correct NIIS manually.");
+                STATS.replyRescheduled.push(wrId + " web reschedule " + fmtDay(wrRes.oldStart) + " " + fmtTime(wrRes.oldStart) + " -> " +
+                  fmtDay(wrRes.start) + " " + fmtTime(wrRes.start) + " (dashboard)" +
+                  (wrRes.textOk ? "" : " [confirm text failed]") + (wrRes.niisOk ? "" : " [NIIS update failed]"));
+                if (!wrRes.niisOk) {
+                  notifyLines.push("Appointment rescheduled on calendar but NIIS update failed: " + orderAlertContext(wrOrder, wrDest) +
+                    " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please correct NIIS manually.");
+                }
+                if (!wrRes.textOk) {
+                  notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(wrOrder, wrDest) +
+                    " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please text the customer manually.");
+                }
+              } else if (wrRes.err === "already-that-time") {
+                wr.status = "done";
+                wr.message = "Already booked at " + fmtDay(wrMs) + " " + fmtTime(wrMs) + " - no change needed.";
+              } else if (wrRes.err === "conflict") {
+                wr.status = "error";
+                wr.message = "That slot (" + fmtDay(wrMs) + " " + fmtTime(wrMs) + ") conflicts with another appointment, including drive time between addresses. Nothing changed - pick another time.";
+              } else {
+                wr.status = "error";
+                wr.message = "Reschedule failed (" + wrRes.err + "). Nothing changed (or the calendar already moved - check NIIS).";
+              }
             }
           }
           wr.finishedAt = new Date(NOW).toISOString();

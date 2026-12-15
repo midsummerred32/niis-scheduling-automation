@@ -638,7 +638,9 @@ async function buildSummary(user) {
     rescheduleRequests: (Array.isArray(reply.webRescheduleRequests) ? reply.webRescheduleRequests : [])
       .map(function (r) {
         return {
-          id: r.id || '', orderId: r.orderId || '', startIso: r.startIso || '',
+          id: r.id || '', orderId: r.orderId || '', eventId: r.eventId || '',
+          kind: r.kind || 'ask', phone: r.phone || '', location: r.location || '',
+          startIso: r.startIso || '', offeredSlots: Array.isArray(r.offeredSlots) ? r.offeredSlots : [],
           requestedAt: r.requestedAt || '', finishedAt: r.finishedAt || '',
           status: r.status || '', message: r.message || '',
           source: r.source || 'single', by: r.by || ''
@@ -728,29 +730,53 @@ function parseWallTime(s) {
   if (hh < 0 || hh > 23 || mi < 0 || mi > 59) return null;
   return { hh: hh, mi: mi, mins: hh * 60 + mi };
 }
-function queueReschedule(orderId, startMs, meta) {
+/* Queue one reschedule request. kind "ask" (dashboard default): the reply
+ * job texts the customer open slots to pick from. kind "move": move straight
+ * to startMs. Target is an order id and/or a calendar event id (self-booked
+ * link events may have no order id). A pending request for the same event /
+ * order is updated in place instead of duplicated. */
+function queueReschedule(target, startMs, meta) {
   const file = path.join(STATE_DIR, 'reply.json');
   const st = readJson(file);
   const list = Array.isArray(st.webRescheduleRequests) ? st.webRescheduleRequests : [];
+  const orderId = String((target && target.orderId) || '').trim();
+  const eventId = String((target && target.eventId) || '').trim();
+  const kind = meta && meta.kind === 'move' ? 'move' : 'ask';
+  const sameTarget = function (r) {
+    if (!r || r.status !== 'pending') return false;
+    if (eventId && r.eventId === eventId) return true;
+    return !!(orderId && r.orderId === orderId);
+  };
   const pending = list.filter(function (r) { return r && r.status === 'pending'; });
-  if (pending.length >= 24 && !pending.some(function (r) { return r.orderId === orderId; })) {
+  if (pending.length >= 24 && !pending.some(sameTarget)) {
     return { ok: false, error: 'Too many pending reschedule requests - wait for them to run (next reply check, within ~10 min).' };
   }
   const entry = {
     id: 'wr_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex'),
+    kind: kind,
     orderId: orderId,
-    startMs: startMs,
-    startIso: etIsoOf(startMs),
+    eventId: eventId,
+    phone: String((target && target.phone) || ''),
+    location: String((target && target.location) || ''),
+    summary: String((target && target.summary) || ''),
+    startMs: startMs || 0,
+    startIso: startMs ? etIsoOf(startMs) : '',
     requestedAt: new Date().toISOString(),
     status: 'pending',
     source: (meta && meta.source) || 'single',
     batchId: (meta && meta.batchId) || '',
     by: (meta && meta.by) || ''
   };
-  const existingIdx = list.findIndex(function (r) { return r && r.status === 'pending' && r.orderId === orderId; });
+  const existingIdx = list.findIndex(sameTarget);
   let stored = entry;
   if (existingIdx >= 0) {
     stored = list[existingIdx];
+    stored.kind = entry.kind;
+    stored.orderId = orderId || stored.orderId || '';
+    stored.eventId = eventId || stored.eventId || '';
+    stored.phone = entry.phone || stored.phone || '';
+    stored.location = entry.location || stored.location || '';
+    stored.summary = entry.summary || stored.summary || '';
     stored.startMs = entry.startMs;
     stored.startIso = entry.startIso;
     stored.requestedAt = entry.requestedAt;
@@ -762,19 +788,32 @@ function queueReschedule(orderId, startMs, meta) {
   }
   st.webRescheduleRequests = list.slice(-40);
   writeJsonAtomic(file, st);
-  appendLog('WEB UI: reschedule queued order ' + orderId + ' -> ' + entry.startIso + ' (' + entry.source + ')');
+  appendLog('WEB UI: reschedule queued (' + kind + ') order ' + (orderId || '-') + ' event ' + (eventId || '-') +
+    (startMs ? ' -> ' + entry.startIso : '') + ' (' + entry.source + ')');
   return { ok: true, request: stored };
 }
 function handleReschedule(body, user) {
   const orderId = String(body.orderId || '').trim();
-  if (!/^\d{5,}$/.test(orderId)) return { ok: false, error: 'Invalid order id.' };
-  const wall = String(body.start || '').match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})/);
-  if (!wall) return { ok: false, error: 'Pick a date and time.' };
-  const ms = etWallToMs(Number(wall[1]), Number(wall[2]), Number(wall[3]), Number(wall[4]), Number(wall[5]));
-  const err = validateSlotEt(ms);
-  if (err) return { ok: false, error: err };
+  const eventId = String(body.eventId || '').trim();
+  if (orderId && !/^\d{5,}$/.test(orderId)) return { ok: false, error: 'Invalid order id.' };
+  if (eventId && !/^[A-Za-z0-9_-]{5,}$/.test(eventId)) return { ok: false, error: 'Invalid calendar event id.' };
+  if (!orderId && !eventId) return { ok: false, error: 'Pick an appointment to reschedule.' };
   const by = user && user.type === 'google' ? user.email : (user && user.username) || 'web';
-  return queueReschedule(orderId, ms, { source: 'single', by: by });
+  /* With an explicit start this is an exact "move"; without one (the
+   * dashboard flow) it asks the customer to pick a new time. */
+  const wall = String(body.start || '').match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})/);
+  if (body.start && !wall) return { ok: false, error: 'Pick a date and time.' };
+  if (wall) {
+    const ms = etWallToMs(Number(wall[1]), Number(wall[2]), Number(wall[3]), Number(wall[4]), Number(wall[5]));
+    const err = validateSlotEt(ms);
+    if (err) return { ok: false, error: err };
+    return queueReschedule({ orderId: orderId, eventId: eventId }, ms, { kind: 'move', source: 'single', by: by });
+  }
+  return queueReschedule(
+    { orderId: orderId, eventId: eventId, phone: String(body.phone || ''), location: String(body.location || '') },
+    0,
+    { kind: 'ask', source: 'single', by: by }
+  );
 }
 async function handleRescheduleBatch(body, user) {
   const date = parseWallDate(body.date);
@@ -782,56 +821,87 @@ async function handleRescheduleBatch(body, user) {
   const toT = parseWallTime(body.to);
   const newDate = parseWallDate(body.newDate);
   const newTime = parseWallTime(body.newTime);
-  if (!date || !fromT || !toT || !newDate || !newTime) {
-    return { ok: false, error: 'Pick a source date, from/to times, and a destination date/time.' };
+  /* With a destination date/time this is an exact batch "move" (every match
+   * shifts by the same offset); without one (the dashboard flow) each matched
+   * customer is asked to pick a new time. */
+  const kind = (newDate && newTime) ? 'move' : 'ask';
+  if (!date || !fromT || !toT) {
+    return { ok: false, error: 'Pick a source date and from/to times.' };
+  }
+  if (kind === 'move' && (!newDate || !newTime)) {
+    return { ok: false, error: 'Pick a destination date/time, or leave it blank to ask the customers.' };
   }
   if (fromT.mins >= toT.mins) return { ok: false, error: '"From" must be before "To".' };
   if (fromT.mins < 540 || toT.mins > 1020) return { ok: false, error: 'The window must be within 9:00 AM-5:00 PM.' };
-  const srcAnchorMs = etWallToMs(date.y, date.mo, date.d, fromT.hh, fromT.mi);
-  const dstAnchorMs = etWallToMs(newDate.y, newDate.mo, newDate.d, newTime.hh, newTime.mi);
-  const deltaMs = dstAnchorMs - srcAnchorMs;
-  if (!deltaMs) return { ok: false, error: 'Destination is the same time - pick a different date/time.' };
-  const anchorErr = validateSlotEt(dstAnchorMs);
-  if (anchorErr) return { ok: false, error: 'Destination: ' + anchorErr };
+  let deltaMs = 0;
+  if (kind === 'move') {
+    const srcAnchorMs = etWallToMs(date.y, date.mo, date.d, fromT.hh, fromT.mi);
+    const dstAnchorMs = etWallToMs(newDate.y, newDate.mo, newDate.d, newTime.hh, newTime.mi);
+    deltaMs = dstAnchorMs - srcAnchorMs;
+    if (!deltaMs) return { ok: false, error: 'Destination is the same time - pick a different date/time.' };
+    const anchorErr = validateSlotEt(dstAnchorMs);
+    if (anchorErr) return { ok: false, error: 'Destination: ' + anchorErr };
+  }
   const srcDateStr = String(body.date);
   const cal = await getCalendarEvents();
   const now = Date.now();
   const matches = [];
   (cal.items || []).forEach(function (it) {
-    if (!it.orderId) return;
+    if (!it.id) return;
     const startMs = Date.parse(it.start || '');
     if (isNaN(startMs) || startMs <= now) return;
     if (etDateStrOf(startMs) !== srcDateStr) return;
     const wall = new Date(startMs + etOffsetMs(startMs));
     const mins = wall.getUTCHours() * 60 + wall.getUTCMinutes();
     if (mins < fromT.mins || mins >= toT.mins) return;
-    matches.push({ orderId: it.orderId, eventId: it.id || '', fromMs: startMs, toMs: startMs + deltaMs });
+    matches.push({
+      orderId: it.orderId || '', eventId: it.id || '',
+      phone: it.phone || '', location: it.location || '', summary: it.summary || '',
+      fromMs: startMs, toMs: kind === 'move' ? startMs + deltaMs : 0
+    });
   });
   matches.sort(function (a, b) { return a.fromMs - b.fromMs; });
   if (!matches.length) {
-    return { ok: false, error: 'No upcoming booked appointments with an order id on ' + srcDateStr + ' in that time window.' };
+    return { ok: false, error: 'No upcoming appointments on ' + srcDateStr + ' in that time window.' };
   }
   if (matches.length > 16) {
     return { ok: false, error: 'That matches ' + matches.length + ' appointments - narrow the window (max 16 at a time).' };
   }
+  if (kind === 'move') {
+    for (let i = 0; i < matches.length; i++) {
+      const err = validateSlotEt(matches[i].toMs);
+      if (err) {
+        const label = matches[i].orderId ? ('order ' + matches[i].orderId) : (matches[i].location || matches[i].summary || 'an appointment');
+        return { ok: false, error: 'Destination for ' + label + ' (' + etIsoOf(matches[i].toMs) + '): ' + err };
+      }
+    }
+  }
   const preview = matches.map(function (m) {
     return {
-      orderId: m.orderId, eventId: m.eventId,
-      fromIso: etIsoOf(m.fromMs), toIso: etIsoOf(m.toMs),
+      orderId: m.orderId, eventId: m.eventId, phone: m.phone,
+      location: m.location, summary: m.summary,
+      fromIso: etIsoOf(m.fromMs), toIso: m.toMs ? etIsoOf(m.toMs) : '',
       fromMs: m.fromMs, toMs: m.toMs
     };
   });
-  if (body.preview) return { ok: true, preview: true, count: preview.length, matches: preview };
+  if (body.preview) return { ok: true, preview: true, kind: kind, count: preview.length, matches: preview };
   const by = user && user.type === 'google' ? user.email : (user && user.username) || 'web';
   const batchId = 'wb_' + Date.now().toString(36) + '_' + crypto.randomBytes(2).toString('hex');
   const queued = [];
   for (let i = 0; i < matches.length; i++) {
-    const r = queueReschedule(matches[i].orderId, matches[i].toMs, { source: 'batch', batchId: batchId, by: by });
+    const r = queueReschedule(
+      { orderId: matches[i].orderId, eventId: matches[i].eventId, phone: matches[i].phone, location: matches[i].location, summary: matches[i].summary },
+      matches[i].toMs,
+      { kind: kind, source: 'batch', batchId: batchId, by: by }
+    );
     if (!r.ok) return { ok: false, error: r.error, queued: queued };
-    queued.push({ orderId: matches[i].orderId, fromIso: etIsoOf(matches[i].fromMs), toIso: etIsoOf(matches[i].toMs) });
+    queued.push({
+      orderId: matches[i].orderId, eventId: matches[i].eventId,
+      fromIso: etIsoOf(matches[i].fromMs), toIso: matches[i].toMs ? etIsoOf(matches[i].toMs) : ''
+    });
   }
-  appendLog('WEB UI: batch reschedule queued ' + queued.length + ' appointment(s) ' + batchId);
-  return { ok: true, count: queued.length, batchId: batchId, queued: queued };
+  appendLog('WEB UI: batch reschedule (' + kind + ') queued ' + queued.length + ' appointment(s) ' + batchId);
+  return { ok: true, kind: kind, count: queued.length, batchId: batchId, queued: queued };
 }
 
 /* ---------- HTTP server ---------- */

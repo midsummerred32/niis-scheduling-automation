@@ -74,12 +74,13 @@ reminder texts.
   MONROEVILLE | Phone (216) … | Customer said: "…"`).
 - **Web dashboard** — port **8787**, HTTP Basic auth and/or **Sign in with Google**
   (restricted to `GOOGLE_ALLOWED_DOMAIN`, default `@leavittunited.com`; see Setup).
-  Each upcoming appointment with an order id has a **Reschedule** button (pick the new
-  date/time; same Tue/Thu/no-same-day/drive-time validation, customer texted the new
-  time via the reply job within ~10 min), plus a **batch mover**: pick a date and a
-  from–to time window and every appointment starting in that window shifts by the
-  same offset to the destination date/time (preview lists each move; per-appointment
-  results appear under “Reschedule requests”).
+  Each upcoming appointment has a **Reschedule** button that **asks the customer for a
+  new time**: the reply job texts them up to 3 open Tue/Thu slots (same
+  no-same-day/drive-time rules) and the appointment only moves when they reply with a
+  pick — no date-picking for you. A **batch ask** does the same for every appointment
+  starting on a chosen date within a from–to window (e.g. all of 12/16, 9–11 AM;
+  preview lists each customer, results under “Reschedule requests”). Self-booked
+  calendar-link appointments work too, with or without an order id.
   Shows queue/last run reports,
   today's texts, replies, offered/booked times, upcoming calendar appointments with
   addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/

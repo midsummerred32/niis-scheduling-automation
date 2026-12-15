@@ -97,8 +97,15 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
   alert on failure), customer text ("You're rescheduled for …"), and state fixes
   (`booked`, `selfBookedSync.status`, reminder cleared). Vague requests get numbered
   reschedule offers (`rescheduleProposalText`) — nothing moves without a concrete
-  valid slot. Operator paths: Telegram `/reschedule <id> <date time>` and one-off
-  `MANUAL_RESCHEDULE="<id>|<ISO ET>"` on a `MODE=once` reply run (never in `.env`).
+  valid slot. Operator paths: Telegram `/reschedule <id> <date time>`, one-off
+  `MANUAL_RESCHEDULE="<id>|<ISO ET>"` on a `MODE=once` reply run (never in `.env`), and
+  the dashboard (per-appointment button + batch by source date/from–to window), which
+  queues kind=`ask` requests in reply state `webRescheduleRequests`: the reply job
+  texts up to 3 open slots (`askRescheduleText`, registered in
+  `isAutomationOutboundText`) and the move happens only when the customer replies;
+  self-booked events without an order id use event-keyed reply records
+  (`event:<id>`, watched by Phase 0) and calendar-only moves
+  (`executeCalendarEventReschedule`).
 - **Human-in-the-loop guard:** automation recognizes its own outbound templates
   (cold text, proposals, confirmations, reminders). A different outbound GV message
   after the automation's last template message = a human handled the thread → manual

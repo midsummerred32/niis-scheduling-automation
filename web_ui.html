@@ -135,14 +135,12 @@
       <h2>Upcoming appointments</h2>
       <div id="appointments"></div>
       <div class="batchbar" id="batchBar">
-        <div class="fld"><label for="batchDate">Move appointments on</label><input class="input" type="date" id="batchDate"></div>
+        <div class="fld"><label for="batchDate">Appointments on</label><input class="input" type="date" id="batchDate"></div>
         <div class="fld"><label for="batchFrom">From</label><input class="input" type="time" id="batchFrom" step="1800" value="09:00"></div>
         <div class="fld"><label for="batchTo">To (exclusive)</label><input class="input" type="time" id="batchTo" step="1800" value="12:00"></div>
-        <span class="batcharrow">→</span>
-        <div class="fld"><label for="batchNewDate">New date</label><input class="input" type="date" id="batchNewDate"></div>
-        <div class="fld"><label for="batchNewTime">New start</label><input class="input" type="time" id="batchNewTime" step="1800" value="13:00"></div>
-        <button class="btn warn" type="button" id="btnBatchMove">Move range</button>
+        <button class="btn warn" type="button" id="btnBatchMove">Ask these customers</button>
       </div>
+      <div class="small muted" style="margin-top:6px">Texts each customer in that window asking them to pick a new time (3 open Tue/Thu options). Nothing moves until they reply.</div>
       <div id="batchPreview" class="small"></div>
     </section>
   </div>
@@ -205,16 +203,12 @@
   <div class="modal">
     <h2 id="rsTitle">Reschedule appointment</h2>
     <div class="meta" id="rsMeta"></div>
-    <div class="row2">
-      <div class="fld"><label for="rsDate">New date</label><input class="input" type="date" id="rsDate"></div>
-      <div class="fld"><label for="rsTime">New start time</label><input class="input" type="time" id="rsTime" step="1800"></div>
-    </div>
-    <div class="preview" id="rsPreview"></div>
-    <div class="hint">Tue/Thu only · 9:00 AM–5:00 PM · 30-min visit · on the hour/half hour · at least 2 hours ahead · no same-day. Drive-time conflicts with nearby appointments are rejected automatically. The customer gets a text with the new time.</div>
+    <div class="preview">Text the customer asking them to pick a new time? They'll get <strong>3 open Tue/Thu options</strong> and reply with a number (or another time). The appointment does <strong>not</strong> move until they reply.</div>
+    <div class="hint">Offers honor the usual rules — Tue/Thu 9–5, 30-minute visit, at least 2 hours ahead, no same-day, and drive-time conflicts with nearby appointments. Skipped automatically (with a note here) if the customer opted out or a human already messaged them.</div>
     <div id="rsError" class="err small" style="margin-top:8px"></div>
     <div class="actions2">
       <button class="btn ghost" type="button" id="rsCancel">Cancel</button>
-      <button class="btn ok" type="button" id="rsConfirm">Reschedule</button>
+      <button class="btn ok" type="button" id="rsConfirm">Text customer options</button>
     </div>
   </div>
 </div>
@@ -345,8 +339,8 @@
         else rem = '<span class="badge muted">Day of</span>';
         var act;
         if (a.isPast) act = '<span class="small muted">—</span>';
-        else if (a.orderId) act = '<button type="button" class="btn small warn btn-resched" data-order="' + esc(a.orderId) + '" data-loc="' + esc(a.location || '') + '" data-start="' + esc(a.start || '') + '">Reschedule</button>';
-        else act = '<span class="small muted" title="No order id on this calendar event">—</span>';
+        else if (a.id) act = '<button type="button" class="btn small warn btn-resched" data-order="' + esc(a.orderId || '') + '" data-event="' + esc(a.id) + '" data-loc="' + esc(a.location || '') + '" data-start="' + esc(a.start || '') + '" data-phone="' + esc(a.phone || '') + '" title="Ask the customer to pick a new time">Reschedule</button>';
+        else act = '<span class="small muted">—</span>';
         return '<tr' + cls + '><td>' + when + '</td><td>' + order + '</td><td>' + loc + '</td><td>' + rem + '</td><td>' + act + '</td></tr>';
       }).join('');
       $('appointments').innerHTML = '<table><thead><tr><th>When</th><th>Order</th><th>Address</th><th>Reminder</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
@@ -357,11 +351,13 @@
     if (rreq.length) {
       $('reschedCard').style.display = '';
       var rmap = { pending: ['Pending — runs next reply check', 'warn'], done: ['Done', 'good'], error: ['Failed', 'bad'] };
-      $('reschedRequests').innerHTML = '<table><thead><tr><th>Order</th><th>New time</th><th>Status</th><th>Requested</th><th>Result</th></tr></thead><tbody>' +
+      $('reschedRequests').innerHTML = '<table><thead><tr><th>Order / event</th><th>Kind</th><th>Status</th><th>Requested</th><th>Result</th></tr></thead><tbody>' +
         rreq.map(function (r) {
           var st = rmap[r.status] || [r.status || '?', 'muted'];
-          return '<tr><td class="mono">' + esc(r.orderId) + '</td><td>' + esc(fmtSlot(r.startIso)) +
-            '<div class="small">' + esc(r.source === 'batch' ? 'batch move' : 'single') + (r.by ? ' · ' + esc(r.by) : '') + '</div></td>' +
+          var who = r.orderId ? '<span class="mono">' + esc(r.orderId) + '</span>' : '<span class="small">calendar event</span>';
+          if (r.location) who += '<div class="small">' + esc(r.location) + '</div>';
+          var kindLabel = (r.kind === 'move' ? 'exact move' : 'ask customer') + ' · ' + (r.source === 'batch' ? 'batch' : 'single');
+          return '<tr><td>' + who + '</td><td>' + esc(kindLabel) + (r.by ? '<div class="small">' + esc(r.by) + '</div>' : '') + '</td>' +
             '<td><span class="badge ' + st[1] + '">' + esc(st[0]) + '</span></td>' +
             '<td>' + fmtTs(r.requestedAt) + '</td><td>' + (r.message ? esc(r.message) : '<span class="small">—</span>') +
             (r.finishedAt ? '<div class="small">' + fmtTs(r.finishedAt) + '</div>' : '') + '</td></tr>';
@@ -608,49 +604,24 @@
     return { hh: hh, mi: mi, mins: hh * 60 + mi };
   }
   function pad2(n) { return String(n).padStart(2, '0'); }
-  function validatePick(dateStr, timeStr) {
-    var d = parseDateStr(dateStr);
-    var t = parseTimeStr(timeStr);
-    if (!d || !t) return 'Pick a date and time.';
-    var dow = d.getDay();
-    if (dow !== 2 && dow !== 4) return 'Appointments are Tuesday/Thursday only (that date is a ' + ['Sunday','Monday','Tuesday','Wednesday','Thursday','Friday','Saturday'][dow] + ').';
-    if (t.mi !== 0 && t.mi !== 30) return 'Pick a time on the hour or half hour.';
-    if (t.mins < 540 || t.mins + 30 > 1020) return 'Appointments run 9:00 AM-5:00 PM (30-minute visit) - last start 4:30 PM.';
-    var today = summary && summary.today ? summary.today : '';
-    if (today && dateStr <= today) return 'No same-day appointments - pick a future Tuesday or Thursday.';
-    return '';
-  }
-  function previewText(dateStr, timeStr) {
-    var d = parseDateStr(dateStr);
-    var t = parseTimeStr(timeStr);
-    if (!d || !t) return '';
-    var endH = Math.floor((t.mins + 30) / 60), endM = (t.mins + 30) % 60;
-    var day = d.toLocaleDateString('en-US', { weekday: 'short', month: 'short', day: 'numeric' });
-    return '<strong>' + esc(day) + ' at ' + esc(fmtTime12(t.hh, t.mi)) + '-' + esc(fmtTime12(endH, endM)) + '</strong> ET (30-minute visit)';
-  }
-  function updateRsPreview() {
-    var err = validatePick($('rsDate').value, $('rsTime').value);
-    $('rsPreview').innerHTML = err ? '<span class="err">' + esc(err) + '</span>' : previewText($('rsDate').value, $('rsTime').value);
-    $('rsConfirm').disabled = !!err;
+  function apptLabel(a) {
+    if (a.orderId) return 'Order <span class="mono">' + esc(a.orderId) + '</span>' + (a.location ? ' · ' + esc(a.location) : '');
+    return esc(a.location || a.summary || 'Appointment');
   }
   function openReschedule(btn) {
     var orderId = btn.getAttribute('data-order') || '';
+    var eventId = btn.getAttribute('data-event') || '';
     var loc = btn.getAttribute('data-loc') || '';
     var startIso = btn.getAttribute('data-start') || '';
-    var startMs = Date.parse(startIso);
-    currentRs = { orderId: orderId };
-    $('rsMeta').innerHTML = 'Order <span class="mono">' + esc(orderId) + '</span>' +
+    var phone = btn.getAttribute('data-phone') || '';
+    currentRs = { orderId: orderId, eventId: eventId, phone: phone, location: loc };
+    $('rsMeta').innerHTML = (orderId ? 'Order <span class="mono">' + esc(orderId) + '</span>' : 'Calendar appointment (no order id yet)') +
       (loc ? ' · ' + esc(loc) : '') +
       (startIso ? '<br>Currently: <strong>' + esc(fmtSlot(startIso)) + '</strong>' : '');
-    if (!isNaN(startMs)) {
-      var w = etWall(startMs);
-      $('rsDate').value = w.date;
-      $('rsTime').value = pad2(w.hh) + ':' + pad2(w.mi);
-    }
     $('rsError').textContent = '';
-    updateRsPreview();
+    $('rsConfirm').disabled = false;
     $('rsModal').classList.add('show');
-    try { $('rsDate').focus(); } catch (e) {}
+    try { $('rsConfirm').focus(); } catch (e) {}
   }
   function closeReschedule() {
     $('rsModal').classList.remove('show');
@@ -669,24 +640,23 @@
   }
   async function submitReschedule() {
     if (!currentRs) return;
-    var err = validatePick($('rsDate').value, $('rsTime').value);
-    if (err) { $('rsError').textContent = err; return; }
+    var who = currentRs.orderId ? 'order ' + currentRs.orderId : 'appointment at ' + (currentRs.location || 'the property');
     $('rsConfirm').disabled = true;
     $('rsError').textContent = '';
     try {
-      var j = await postJson('/api/reschedule', {
+      await postJson('/api/reschedule', {
         orderId: currentRs.orderId,
-        start: $('rsDate').value + 'T' + $('rsTime').value
+        eventId: currentRs.eventId,
+        phone: currentRs.phone,
+        location: currentRs.location
       });
-      var when = j.request && j.request.startIso ? fmtSlot(j.request.startIso) : previewText($('rsDate').value, $('rsTime').value);
       closeReschedule();
-      showBanner('Reschedule queued for order ' + currentRsOrderId(j) + ' -> ' + when + '. It runs on the next reply check (within ~10 minutes, weekdays) - watch "Reschedule requests" for the result. The customer will be texted the new time.', true);
+      showBanner('Ask queued for ' + who + '. On the next reply check (within ~10 minutes, weekdays) the customer gets a text with 3 open Tue/Thu times to pick from - the appointment stays put until they reply. Watch "Reschedule requests" for the result.', true);
       await load();
     } catch (e) {
       $('rsError').textContent = String(e && e.message ? e.message : e);
       $('rsConfirm').disabled = false;
     }
-    function currentRsOrderId(j) { return (j.request && j.request.orderId) || ''; }
   }
   function nextTueThu(fromDate) {
     var d = new Date(fromDate.getFullYear(), fromDate.getMonth(), fromDate.getDate());
@@ -704,20 +674,15 @@
     var dateStr = $('batchDate').value;
     var fromT = parseTimeStr($('batchFrom').value);
     var toT = parseTimeStr($('batchTo').value);
-    var newDateStr = $('batchNewDate').value;
-    var newT = parseTimeStr($('batchNewTime').value);
-    if (!dateStr || !fromT || !toT || !newDateStr || !newT) return { err: 'Fill in the date, from/to times, and destination date/time.' };
+    if (!dateStr || !fromT || !toT) return { err: 'Fill in the date and from/to times.' };
     if (fromT.mins >= toT.mins) return { err: '"From" must be before "To".' };
-    var srcD = parseDateStr(dateStr), dstD = parseDateStr(newDateStr);
-    var deltaMs = (dstD.getTime() + newT.mins * 60000) - (srcD.getTime() + fromT.mins * 60000);
-    if (!deltaMs) return { err: 'Destination is the same time - pick a different date/time.' };
     var items = (summary && summary.appointments) || [];
     var matches = items.filter(function (a) {
-      if (!a.orderId || a.isPast || !a.startMs) return false;
+      if (!a.id || a.isPast || !a.startMs) return false;
       var w = etWall(a.startMs);
       return w.date === dateStr && w.mins >= fromT.mins && w.mins < toT.mins;
     }).sort(function (a, b) { return a.startMs - b.startMs; });
-    return { matches: matches, deltaMs: deltaMs };
+    return { matches: matches };
   }
   function updateBatchPreview() {
     var box = $('batchPreview');
@@ -726,24 +691,20 @@
       var base = parseDateStr(summary.today) || new Date();
       var src = nextTueThu(base);
       $('batchDate').value = fmtDateStr(src);
-      $('batchNewDate').value = fmtDateStr(src);
     }
     var r = batchMatches();
     if (r.err) { box.innerHTML = '<span class="err">' + esc(r.err) + '</span>'; $('btnBatchMove').disabled = true; return; }
-    var verr = validatePick($('batchNewDate').value, $('batchNewTime').value);
-    if (verr) { box.innerHTML = '<span class="err">Destination: ' + esc(verr) + '</span>'; $('btnBatchMove').disabled = true; return; }
     if (!r.matches.length) {
-      box.innerHTML = 'No upcoming booked appointments with an order id in that window.';
+      box.innerHTML = 'No upcoming appointments in that window.';
       $('btnBatchMove').disabled = true;
       return;
     }
     $('btnBatchMove').disabled = false;
     var lines = r.matches.slice(0, 8).map(function (a) {
-      var nw = new Date(a.startMs + r.deltaMs).toISOString();
-      return '<div>Order <span class="mono">' + esc(a.orderId) + '</span>: ' + esc(fmtSlot(a.start)) + ' → <strong>' + esc(fmtSlot(nw)) + '</strong></div>';
+      return '<div>' + apptLabel(a) + ': ' + esc(fmtSlot(a.start)) + (a.phone ? ' · ' + esc(a.phone) : '') + ' — will be asked to pick a new time</div>';
     });
     if (r.matches.length > 8) lines.push('<div class="small">and ' + (r.matches.length - 8) + ' more…</div>');
-    box.innerHTML = '<strong>Will move ' + r.matches.length + ' appointment(s)</strong> — same spacing, each re-checked for conflicts and drive time:<div style="margin-top:4px">' + lines.join('') + '</div>';
+    box.innerHTML = '<strong>Will text ' + r.matches.length + ' customer(s)</strong> asking each to pick a new time (3 open Tue/Thu options each). Appointments stay put until they reply:<div style="margin-top:4px">' + lines.join('') + '</div>';
   }
   async function submitBatch() {
     var r = batchMatches();
@@ -753,14 +714,12 @@
       var j = await postJson('/api/reschedule-batch', {
         date: $('batchDate').value,
         from: $('batchFrom').value,
-        to: $('batchTo').value,
-        newDate: $('batchNewDate').value,
-        newTime: $('batchNewTime').value
+        to: $('batchTo').value
       });
-      showBanner('Batch reschedule queued: ' + (j.count || (j.queued || []).length) + ' appointment(s) will move on the next reply checks (weekdays, within ~10 minutes each) - watch "Reschedule requests" for per-appointment results.', true);
+      showBanner('Batch ask queued: ' + (j.count || (j.queued || []).length) + ' customer(s) will be texted 3 open times to pick from on the next reply checks (weekdays, within ~10 minutes each) - watch "Reschedule requests" for per-customer results. Nothing moves until each customer replies.', true);
       await load();
     } catch (e) {
-      showBanner('Batch move failed: ' + String(e && e.message ? e.message : e), false);
+      showBanner('Batch ask failed: ' + String(e && e.message ? e.message : e), false);
       updateBatchPreview();
     }
   }
@@ -773,8 +732,7 @@
   $('rsConfirm').addEventListener('click', submitReschedule);
   $('rsModal').addEventListener('click', function (ev) { if (ev.target === $('rsModal')) closeReschedule(); });
   document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeReschedule(); });
-  ['rsDate', 'rsTime'].forEach(function (id) { $(id).addEventListener('input', updateRsPreview); });
-  ['batchDate', 'batchFrom', 'batchTo', 'batchNewDate', 'batchNewTime'].forEach(function (id) {
+  ['batchDate', 'batchFrom', 'batchTo'].forEach(function (id) {
     $(id).addEventListener('input', updateBatchPreview);
   });
   $('btnBatchMove').addEventListener('click', submitBatch);
