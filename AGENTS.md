@@ -1,0 +1,138 @@
+# AGENTS.md — NIIS Scheduling Automation
+
+Instructions for AI coding agents working in this repo. This repo is the **Docker**
+port of the NIIS scheduling automation: it drives NIIS (nationalis.com) and Google
+Voice via Playwright/Chromium, texts unscheduled orders, answers customer replies,
+books USAA property inspections on Google Calendar, syncs appointments back into
+NIIS, sends day-of reminders, and serves a password-protected web dashboard.
+
+## Hard rules (never violate)
+
+- **Secrets live only on the Docker host** in `~/niis-automation/.env` (mode `600`).
+  Never put real credentials in this repo — `automation_source.js` uses placeholders
+  (`__NIIS_USER__`, etc.) that `app.js` substitutes from env at runtime. `.env.example`
+  is the placeholder template; keep it secret-free.
+- **Never run the desktop and Docker schedulers at the same time.** Two live
+  schedulers will double-text customers. The desktop automations are intentionally
+  paused while this Docker scheduler runs. Check before resuming anything desktop.
+- **Do not weaken browser security** or find another way around a denied permission.
+- **Do not send a test text to Matt (4407240536).** He is the backup alert recipient
+  only. Test to Trevor (2165092893) or a customer-approved number instead, and only
+  with the user's OK.
+- **Weekdays only** (ET). Cold texting runs 7:00 AM–6:00 PM ET; the reply role runs
+  all day on weekdays; day-of reminders keep the 7 AM–6 PM ET window.
+
+## Architecture
+
+One shared automation source, run in two offset roles so they never overlap in the
+browser. The scheduler lives in `app.js` (`main()` → `tick()`), checking ET time
+every 10 seconds:
+
+| Role | Minutes | Window (ET, weekdays) | Job |
+|---|---|---|---|
+| `cold` | :00/:10/:20/:30/:40/:50 | 7:00–18:59 (hours 7–18) | Close-outs + cold texts (+ Slybroadcast voicemail at final attempt) |
+| `reply` | :05/:15/:25/:35/:45/:55 | all day (weekdays) | Customer replies, calendar booking, calendar→NIIS sync, day-of reminders*, Telegram commands |
+
+*Reminders are dispatched from the reply job but gated to 7 AM–6 PM ET inside
+`sendAppointmentReminders()` in `automation_source.js`.
+
+The Docker scheduler is the production owner. State is per-role JSON on disk
+(`state/cold.json`, `state/reply.json`); `daily` / `all` is only for manual runs.
+
+## Key files
+
+| File | Purpose |
+|---|---|
+| `automation_source.js` | The automation (both roles). Built into a function by `app.js`; placeholders substituted from env. **Source of truth for behavior.** |
+| `app.js` | Docker runner: Playwright persistent context, env→`ARGS` wiring, scheduler tick loop, `MODE=once`/`MODE=login`. |
+| `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/feature-request`. |
+| `web_ui.html` | Dashboard frontend (incl. order search + feature-request form). |
+| `shim.js` | `createTools` — minimal browser tool surface used by `automation_source.js`. |
+| `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |
+| `Dockerfile` | Node ≥20 + Playwright/Chromium image. |
+| `docker-compose.yml` | `niis-automation` + `niis-web` services; GHCR image, `pull_policy: missing`. |
+| `.env.example` | All env vars (placeholders). Mirror new vars here when you add them. |
+| `.github/workflows/docker.yml` | Builds/pushes `ghcr.io/midsummerred32/niis-scheduling-automation:latest` (+ `sha-*`) on push to `main`. |
+| `README.md` | Feature/setup docs. Keep in sync with behavior changes. |
+
+## Appointment & scheduling rules
+
+- **Tue/Thu 9–5**, 30-min visit, **30-minute travel buffer**, **2-hour lead**,
+  **no same-day appointments** (enforced in `validSlot()` + `openSlots()` skipping today ET).
+- When offering times, **cluster** near existing calendar appointments (closest gap
+  respecting travel buffer, then busier day, then earliest).
+- Self-booked Google Calendar link appointments are matched to the NIIS queue by
+  phone/alternate phone/property address and mirrored into NIIS via `setAppt.cfm`
+  (`syncCalendarAppointmentsToNiis`, state `ST.selfBookedSync`, max 2/run, 20-min
+  retry; same-day self-booked events are skipped and flagged for manual entry).
+- **Human-in-the-loop guard:** automation recognizes its own outbound templates
+  (cold text, proposals, confirmations, reminders). A different outbound GV message
+  after the automation's last template message = a human handled the thread → manual
+  hold, no booking/proposal over it, no cold text/voicemail for 3 days, reminder
+  suppressed if a human already messaged today. See `humanOutbound()`.
+
+## Slybroadcast (ringless voicemail)
+
+- Gated by env, dormant until configured. Configured ⇔ UID + password + caller ID +
+  (`SLYBROADCAST_SYS_AUDIO` preferred, or `SLYBROADCAST_AUDIO`, or `SLYBROADCAST_AUDIO_URL`).
+- In the cold job, orders at the final attempt before close-out (`SLYBROADCAST_MIN_ATTEMPTS`,
+  default 2) get a voicemail **instead of** the final SMS; NIIS note `Left message
+  (Automated Slybroadcast).`; state `ST.voicemails` prevents repeats; API failure →
+  falls back to the normal GV SMS. Caller ID is the GV number `2162024081` (host `.env` only).
+
+## Alerts
+
+- Trevor `2165092893` (primary), Matt `4407240536` (backup copy). Telegram bot
+  `@NIIS1738Bot`, chat `5376514131` via `NOTIFY_PHONE` / `TELEGRAM_*`.
+
+## Developing & testing
+
+```bash
+# Syntax check (automation_source.js is a function body, wrapped here):
+node --check app.js web.js
+node -e 'const fs=require("fs");const s=fs.readFileSync("automation_source.js","utf8");new Function("input","tools","return (async () => {\n"+s+"\n})();");console.log("ok")'
+
+# One dry run of a role against Docker-host code (use a temp STATE_DIR):
+docker compose run --rm -e MODE=once -e ROLE=cold -e DRY_RUN=1 -e STATE_DIR=/tmp/dry-state niis-automation
+# ROLE=reply for the reply side. DRY_RUN never sends texts or writes real state.
+```
+
+- **Browser profile lock:** a `MODE=once` run opens the same persistent profile
+  (`data/browser/`). If two instances collide, remove stale
+  `data/browser/SingletonLock`, `SingletonCookie`, `SingletonSocket` between runs,
+  and never run a `once` while the scheduler container is live.
+- **Dashboard:** port **8787** (never 8080). Basic Auth from `WEB_USER`/`WEB_PASSWORD`.
+  NIIS order search (`/api/orders`) logs into NIIS over HTTP and parses
+  `inspector.cfm` rows; `total` = rendered row count (NIIS can report `Total: 0`
+  with rows present). Parser is tested against raw samples — re-verify against a
+  fresh sample if NIIS markup changes.
+
+## Deployment
+
+Runtime state/data/logs and `.env` live **on the host only** (`ssh docker`,
+`~/niis-automation/`); they are gitignored here (`data/ state/ logs/`).
+
+1. Commit + push to `main` → GitHub Actions builds/pushes the GHCR image.
+2. On the host: `cd ~/niis-automation && docker compose pull && docker compose up -d`.
+3. **Gotcha:** full `docker compose pull` has stalled on the large Chromium layer on
+   this host. Fast workaround — rebuild a thin layer with only the changed files:
+   ```dockerfile
+   FROM ghcr.io/midsummerred32/niis-scheduling-automation:latest
+   COPY --chown=node:node app.js automation_source.js web.js web_ui.html ./
+   ```
+   Build it, tag as `...:latest`, then `docker compose up -d --no-build`. (`docker
+   compose up -d` alone keeps the old image — always pull or rebuild.)
+4. Verify: `docker compose ps` (both services up), `logs/automation.log` shows
+   `Scheduler starting (weekdays all day; cold 7:00-18:00 ET, reply all day; ...)`,
+   and the next tick reports `ok: true` in `state/runtime.json`.
+
+## When you change behavior
+
+- Update `README.md` (and `../AUTOMATION.md` if present) and `.env.example` for any
+  new env var. Keep the two docs consistent.
+- Keep `automation_source.js` and any desktop reference copy in sync if both exist.
+- Before pushing, grep the diff for secrets
+  (`NIIS_PASS=`, `WEB_PASSWORD=`, `SLYBROADCAST_PASSWORD=`, `GCAL_REFRESH=`) — only
+  placeholders may appear.
+- After deploying, watch one tick of each role in `logs/automation.log` and confirm
+  `state/runtime.json` has no `error` before calling it done.
