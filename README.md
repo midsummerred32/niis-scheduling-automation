@@ -34,6 +34,18 @@ reminder texts.
   Telegram `/text` for that order until that date. A clear “now works / go ahead” lifts
   the hold. A dated “don't text me until <date>” is treated as a deferral, not a
   permanent opt-out (permanent words like “unsubscribe” still opt out).
+- **Rescheduling booked appointments** — booked customers stay watched even after
+  their order leaves the unscheduled queue (synthetic orders are built from their
+  calendar events). If they text “move it to Thursday 11am”, give a concrete new time,
+  or pick a number from offered reschedule times, the reply job validates the slot
+  (Tue/Thu 9–5, travel buffer, 2-hour lead, no same-day), moves the Google Calendar
+  event, updates NIIS via `setAppt.cfm` (with a log-note fallback + Trevor/Matt alert
+  if that fails), and texts the customer “You're rescheduled for …”. Vague requests
+  (“can we move it?”) get numbered alternative times first — nothing moves until the
+  customer picks a concrete valid slot. Operators can also move a booking with the
+  Telegram command `/reschedule <orderId> <date time>` (e.g. `/reschedule 7480446
+  2026-12-17 11:00`), or a one-off `MODE=once` run with
+  `MANUAL_RESCHEDULE="<orderId>|<ISO ET start>"`.
 - **Alternate contact numbers** — if a customer provides a different number in the
   thread (e.g. “contact my property manager at 216-555-1234”), that number is saved on
   the order and all proposals, booking confirmations, reminders, and replies from that
@@ -54,8 +66,9 @@ reminder texts.
   `Left message (Automated Slybroadcast).`. If Slybroadcast fails, the run falls back
   to the normal Google Voice text; when unconfigured, cold texting is unchanged.
 - **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
-  Telegram only); `/status`, `/text <id>`, `/pause`, `/resume`, `/alerts on|off` are
-  handled by the reply job. Telegram polling and commands only run inside this app.
+  Telegram only); `/status`, `/text <id>`, `/reschedule <id> <date time>`, `/pause`,
+  `/resume`, `/alerts on|off` are handled by the reply job. Telegram polling and
+  commands only run inside this app.
   Order-related alerts include the order id, property address, phone number, and the
   customer's exact message (e.g. `Manual reply needs you: Order 7480446 | 49 MONROE ST,
   MONROEVILLE | Phone (216) … | Customer said: "…"`).

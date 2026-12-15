@@ -74,6 +74,17 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
   voicemails, and Telegram `/text` until that date. A dated "don't text me until …" is
   a deferral, **not** a permanent opt-out (permanent words still opt out). "Now works /
   go ahead" clears the hold.
+- **Rescheduling:** booked orders leave the queue after NIIS sync, so Phase 0 also
+  watches booked customers via synthetic orders built from `gcalSyncableEvents()`.
+  A booked reply with reschedule intent / a concrete new time / a numbered pick from
+  `rec.rescheduleSlots` runs `executeReschedule()`: `validSlot()` + busy check
+  (excluding the order's own event), calendar PATCH preserving duration
+  (`gcalReschedule`), NIIS `setAppt` update (`submitApptToNiis`, log-note fallback +
+  alert on failure), customer text ("You're rescheduled for …"), and state fixes
+  (`booked`, `selfBookedSync.status`, reminder cleared). Vague requests get numbered
+  reschedule offers (`rescheduleProposalText`) — nothing moves without a concrete
+  valid slot. Operator paths: Telegram `/reschedule <id> <date time>` and one-off
+  `MANUAL_RESCHEDULE="<id>|<ISO ET>"` on a `MODE=once` reply run (never in `.env`).
 - **Human-in-the-loop guard:** automation recognizes its own outbound templates
   (cold text, proposals, confirmations, reminders). A different outbound GV message
   after the automation's last template message = a human handled the thread → manual
