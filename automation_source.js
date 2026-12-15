@@ -771,6 +771,97 @@ async function logAttempt(niisTab, id, note) {
   }
 }
 
+/* Submit a (possibly changed) appointment time for an order through NIIS's
+ * setAppt form. Used when a booked appointment is rescheduled: the order may
+ * already have left the unscheduled queue, so the calendar->NIIS sync (which
+ * matches against the queue) cannot be relied on to update it. Best effort:
+ * returns { ok, err } and never throws. */
+async function submitApptToNiis(orderId, startMs, note) {
+  try {
+    var c = etClock(startMs);
+    var dateStr = pad2(c.m) + "/" + pad2(c.d) + "/" + c.y;
+    var hh12 = c.hh % 12; if (hh12 === 0) hh12 = 12;
+    var timeStr = hh12 + ":" + pad2(c.mi);
+    var ampm = c.hh < 12 ? "AM" : "PM";
+    await nav(niisTab, NIIS_BASE + "/calendar/setAppt.cfm?oid=" + orderId);
+    var formReady = false;
+    for (var fr = 0; fr < 6; fr++) {
+      await w(niisTab, 500);
+      try { formReady = !!(await ev(niisTab, "!!document.getElementById('form1')")); } catch (e) { formReady = false; }
+      if (formReady) break;
+    }
+    if (!formReady) return { ok: false, err: "no-form" };
+    var res = await ev(niisTab, "(" + p_submitAppt.toString() + ")(" +
+      JSON.stringify(orderId) + "," + JSON.stringify(dateStr) + "," + JSON.stringify(timeStr) + "," +
+      JSON.stringify(ampm) + "," + JSON.stringify(note) + ")");
+    if (!res || !res.ok) return { ok: false, err: (res && (res.err || ("http-" + (res.status || "?")))) || "failed" };
+    return { ok: true, stillInQueue: !!res.stillInQueue };
+  } catch (e) {
+    return { ok: false, err: String(e && e.message ? e.message : e).slice(0, 80) };
+  }
+}
+
+/* Move a booked customer's appointment to newStartMs: validates the slot
+ * (Tue/Thu, buffer, lead, no same-day), PATCHes the calendar event, updates
+ * NIIS via setAppt (falling back to a log note on failure), texts the customer
+ * the new time, and fixes reply/sync/reminder state. Callers handle DRY mode
+ * and any proposal flow. Returns { ok, err?, oldStart, eventId, textOk, niisOk, niisErr, niisNote }. */
+async function executeReschedule(o, rec, newStartMs, contactDigits) {
+  var booked = (rec && rec.booked) || {};
+  var eventId = booked.id || "";
+  var oldStartMs = booked.start ? Date.parse(booked.start) : 0;
+  if (!eventId) return { ok: false, err: "no-event-id", oldStart: oldStartMs, eventId: "" };
+  if (!newStartMs || isNaN(newStartMs)) return { ok: false, err: "bad-time", oldStart: oldStartMs, eventId: eventId };
+  if (oldStartMs && newStartMs === oldStartMs) return { ok: false, err: "already-that-time", oldStart: oldStartMs, eventId: eventId };
+  if (!validSlot(newStartMs)) return { ok: false, err: "invalid-slot", oldStart: oldStartMs, eventId: eventId };
+  var cur = await gcalGetEvent(eventId);
+  if (!cur.ok) return { ok: false, err: "get-event:" + cur.err, oldStart: oldStartMs, eventId: eventId };
+  var ownStart = cur.startMs || oldStartMs;
+  var ownEnd = cur.endMs || (ownStart + VISIT_MIN * 60000);
+  var durMs = (ownEnd > ownStart) ? (ownEnd - ownStart) : VISIT_MIN * 60000;
+  var busy = await gcalBusy(newStartMs - 3600000, newStartMs + durMs + 3600000);
+  if (busy == null) return { ok: false, err: "calendar-unavailable", oldStart: ownStart, eventId: eventId };
+  if (busyConflict(busyWithoutOwn(busy, ownStart, ownEnd), newStartMs, newStartMs + durMs)) {
+    return { ok: false, err: "conflict", oldStart: ownStart, eventId: eventId };
+  }
+  var gr = await gcalReschedule(eventId, newStartMs, durMs);
+  if (!gr.ok) return { ok: false, err: "calendar:" + gr.err, oldStart: ownStart, eventId: eventId };
+  busyCache = null;
+  var niisNote = "Appointment rescheduled from " + fmtDay(ownStart) + " " + fmtTime(ownStart) +
+    " to " + fmtDay(newStartMs) + " " + fmtTime(newStartMs) + ". (Automated reschedule)";
+  var niisRes = { ok: false, err: "skipped" };
+  if (canStart(14000)) {
+    niisRes = await submitApptToNiis(o.id, newStartMs, niisNote);
+    if (!niisRes.ok) {
+      /* Audit trail + human visibility when setAppt could not be updated. */
+      if (canStart(9000)) {
+        var lr = await logAttempt(niisTab, o.id, niisNote + " [NIIS appointment form not updated - please correct manually]");
+        niisTab = lr.tab || niisTab;
+      } else {
+        ST.pendingLog[o.id] = { date: ET.today, ts: new Date(NOW).toISOString(), note: niisNote };
+      }
+    }
+  }
+  var ownDigits = digitsOf(o.phone);
+  var dest = digitsOf(contactDigits) || digitsOf(rec.contactPhone) || ownDigits;
+  var sr = dest ? await sendToContact(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart), dest === ownDigits) : { ok: false };
+  rec.booked = { id: eventId, start: isoEt(newStartMs) };
+  rec.slots = [isoEt(newStartMs)];
+  delete rec.rescheduleSlots;
+  ST.replies[o.id] = rec;
+  var prevSync = ST.selfBookedSync[eventId] || {};
+  ST.selfBookedSync[eventId] = {
+    status: niisRes.ok ? "synced" : "rescheduled-niis-failed",
+    at: new Date(NOW).toISOString(), orderId: o.id, start: isoEt(newStartMs),
+    mode: prevSync.mode || "reply", rescheduledFrom: ownStart ? isoEt(ownStart) : ""
+  };
+  delete ST.reminders[eventId];
+  return {
+    ok: true, oldStart: ownStart, eventId: eventId, start: newStartMs,
+    textOk: !!(sr && sr.ok), niisOk: !!niisRes.ok, niisErr: niisRes.err || "", niisNote: niisNote
+  };
+}
+
 async function readRecordLog(niisTab, id) {
   await nav(niisTab, NIIS_BASE + "/recordlog/index.cfm?id=" + id + "&appt=0");
   await w(niisTab, 1300);
@@ -1050,6 +1141,56 @@ async function gcalBook(o, startMs, contactDigits) {
     var j = await r.json();
     if (!r.ok) return { ok: false, err: (j.error && j.error.message) || ("http " + r.status) };
     return { ok: true, id: j.id };
+  } catch (e) {
+    return { ok: false, err: String(e && e.message ? e.message : e).slice(0, 60) };
+  }
+}
+
+async function gcalGetEvent(eventId) {
+  var tok = await gcalToken();
+  if (!tok) return { ok: false, err: "auth" };
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events/" + encodeURIComponent(eventId), {
+        headers: { Authorization: "Bearer " + tok },
+        signal: reqSignal()
+      });
+    var j = await r.json();
+    if (!r.ok) return { ok: false, err: (j.error && j.error.message) || ("http " + r.status) };
+    var sMs = j.start ? Date.parse(j.start.dateTime || j.start.date || "") : NaN;
+    var eMs = j.end ? Date.parse(j.end.dateTime || j.end.date || "") : NaN;
+    return { ok: true, id: j.id, startMs: sMs, endMs: eMs };
+  } catch (e) {
+    return { ok: false, err: String(e && e.message ? e.message : e).slice(0, 60) };
+  }
+}
+
+/* Move an existing calendar event to newStartMs, preserving its duration.
+ * PATCH only touches start/end, leaving summary/location/description intact. */
+async function gcalReschedule(eventId, newStartMs, durationMs) {
+  var tok = await gcalToken();
+  if (!tok) return { ok: false, err: "auth" };
+  var dur = durationMs;
+  if (!dur) {
+    var cur = await gcalGetEvent(eventId);
+    if (!cur.ok) return cur;
+    dur = (cur.endMs > cur.startMs) ? (cur.endMs - cur.startMs) : VISIT_MIN * 60000;
+  }
+  var endMs = newStartMs + dur;
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events/" + encodeURIComponent(eventId) + "?sendUpdates=none", {
+        method: "PATCH",
+        headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          start: { dateTime: isoEt(newStartMs), timeZone: "America/New_York" },
+          end: { dateTime: isoEt(endMs), timeZone: "America/New_York" }
+        }),
+        signal: reqSignal()
+      });
+    var j = await r.json();
+    if (!r.ok) return { ok: false, err: (j.error && j.error.message) || ("http " + r.status) };
+    return { ok: true, id: j.id || eventId, startMs: newStartMs, endMs: endMs };
   } catch (e) {
     return { ok: false, err: String(e && e.message ? e.message : e).slice(0, 60) };
   }
@@ -1604,6 +1745,36 @@ function confirmText(o, ms) {
     "It takes 5-10 minutes. I'll text when I'm on the way. Thanks, Matt Leavitt.";
 }
 
+function rescheduleConfirmText(o, newMs, oldMs) {
+  return "You're rescheduled for " + fmtDay(newMs) + " at " + fmtTime(newMs) + " at " + addrShort(o) +
+    " (moved from " + fmtDay(oldMs) + " at " + fmtTime(oldMs) + "). " +
+    "It takes 5-10 minutes. I'll text when I'm on the way. Thanks, Matt Leavitt.";
+}
+
+function rescheduleProposalText(o, slots) {
+  var lines = [];
+  for (var i = 0; i < slots.length; i++) {
+    lines.push((i + 1) + ") " + fmtDay(slots[i]) + " at " + fmtTime(slots[i]));
+  }
+  return "No problem - I can move your visit at " + addrShort(o) + " to:\n" +
+    lines.join("\n") +
+    "\nReply with the number or another time that works and I'll confirm.";
+}
+
+/* Explicit "move my appointment" wording in a booked customer's reply. */
+function isRescheduleIntent(norm) {
+  return /\b(reschedule|re schedule|move (?:it|my|the|this|that|to|my appointment)|change (?:it|my|the|this|that|to)|switch (?:it|my|the|to)?|different time|another (?:time|day)|other time|instead|push (?:it|back|to)|earlier|later time|can t make it|cant make it|can not make it|won t be (?:home|there|available)|not going to be (?:home|there|available)|doesn t work (?:for me )?(?:anymore)?|does not work|no longer works|time (?:changed|changed for me))\b/.test(norm);
+}
+
+/* Drop the busy interval that is the customer's own current booking, so a
+ * reschedule close to the old time is not blocked by itself. */
+function busyWithoutOwn(busy, ownStartMs, ownEndMs) {
+  if (!ownStartMs || !ownEndMs) return busy || [];
+  return (busy || []).filter(function (b) {
+    return !(Date.parse(b.start) === ownStartMs && Date.parse(b.end) === ownEndMs);
+  });
+}
+
 function cleanInboundText(item) {
   var t = String(item.text || "");
   t = t.replace(/^Message from you,\s*/i, "");
@@ -1625,7 +1796,7 @@ function cleanInboundText(item) {
  * templates; anything else outbound in a customer thread was typed by a human
  * (Matt/Trevor), so the automation must not answer over it. */
 function isAutomationOutboundText(t) {
-  return /^(This is Matt Leavitt with USAA\. I can stop by|You're confirmed for|Property:|Reminder: your)/.test(String(t || ""));
+  return /^(This is Matt Leavitt with USAA\. I can stop by|You're confirmed for|You're rescheduled for|No problem - I can move your visit|Property:|Reminder: your)/.test(String(t || ""));
 }
 
 /* First human-typed outbound message in a thread that comes after the last
@@ -1735,6 +1906,14 @@ function parseWhen(raw, nowMs) {
     out.date = { y: c.y, m: c.m, d: c.d };
     out.earliest = etMs(c.y, c.m, c.d, 0, 0);
     out.latest = out.earliest + 86400000;
+  }
+
+  if (!out.date && /\btomorrow\b/.test(t)) {
+    var tom = etMs(now.y, now.m, now.d, 0, 0) + 86400000;
+    var tc2 = etClock(tom);
+    out.date = { y: tc2.y, m: tc2.m, d: tc2.d };
+    out.earliest = tom;
+    out.latest = tom + 86400000;
   }
 
   if (!out.date && !out.earliest && /\bnext week\b/.test(t)) {
@@ -2005,10 +2184,110 @@ async function handleReply(o, th, stt) {
     return { action: "manual", raw: raw, human: true };
   }
 
-  /* Already on the calendar - a new message is a change request, so leave it to Matt. */
+  /* Already on the calendar. A reschedule request ("move it to Thursday
+   * 11am", a numbered pick from our reschedule offers, or a concrete new
+   * time) is handled automatically: validate the new slot, move the calendar
+   * event, update NIIS, and text the customer the new time. Vague requests
+   * get fresh reschedule offers; anything else stays manual for Matt. */
   if (rec.booked) {
-    remember("booked-manual");
-    return { action: "manual", raw: raw };
+    var bookedStartMs = rec.booked.start ? Date.parse(rec.booked.start) : 0;
+    var parsedR0 = parseWhen(raw, NOW);
+    var reschedSlotsMs = (rec.rescheduleSlots || []).map(function (s) { return Date.parse(s); }).filter(function (x) { return !isNaN(x); });
+    var bareChoiceR = !!reschedSlotsMs.length &&
+      /^(?:option\s*|number\s*|#\s*)?[123](?:\s*(?:works|please|is fine|good|ok|okay))?\s*[.!?]*$/i.test(String(raw || "").trim());
+    var pickR = pickProposed({ slots: rec.rescheduleSlots || [] }, norm, parsedR0);
+    var targetR = pickR;
+    if (targetR == null && parsedR0.date && parsedR0.time) {
+      targetR = etMs(parsedR0.date.y, parsedR0.date.m, parsedR0.date.d, parsedR0.time.hh, parsedR0.time.mi);
+    }
+    if (targetR == null && bookedStartMs) {
+      var bc0 = etClock(bookedStartMs);
+      if (parsedR0.time && !parsedR0.date) {
+        /* "move it to 11am" - same day as the current booking, new time. */
+        targetR = etMs(bc0.y, bc0.m, bc0.d, parsedR0.time.hh, parsedR0.time.mi);
+      } else if (!parsedR0.time) {
+        /* "sometime 11-12" / "between 11 and 12" on the booked day. */
+        var rng = norm.match(/\b(\d{1,2})\s*(?:-|to)\s*(\d{1,2})\s*(am|pm)?\b/);
+        if (rng && !/\d{1,2}\/\d{1,2}/.test(norm)) {
+          var rh = parseInt(rng[1], 10);
+          var rmid = rng[3] || (/\bafternoon\b/.test(norm) ? "pm" : "");
+          if (rmid === "pm" && rh < 12) rh += 12;
+          if (rh >= 9 && rh < 17) targetR = etMs(bc0.y, bc0.m, bc0.d, rh, 0);
+        }
+      }
+    }
+    var wantsReschedR = isRescheduleIntent(norm) || bareChoiceR || pickR != null ||
+      (targetR != null && targetR !== bookedStartMs && !!(parsedR0.date || parsedR0.time));
+    var cancelOnlyR = /\bcancel\b/.test(norm) && targetR == null && !bareChoiceR;
+    if (!wantsReschedR || cancelOnlyR) {
+      remember("booked-manual");
+      return { action: "manual", raw: raw };
+    }
+    if (targetR != null && bookedStartMs && targetR === bookedStartMs) {
+      remember("booked-manual", { rescheduleSameTime: true });
+      return { action: "manual", raw: raw };
+    }
+
+    /* Concrete new time: move it if the slot is valid and free. */
+    if (targetR != null && validSlot(targetR)) {
+      if (DRY) {
+        remember("dry-reschedule", { rescheduleSlots: [isoEt(targetR)] });
+        return { action: "dry-reschedule", start: targetR, oldStart: bookedStartMs, raw: raw };
+      }
+      var xr = await executeReschedule(o, rec, targetR, contactDigits);
+      if (!xr.ok) {
+        if (xr.err !== "conflict" && xr.err !== "invalid-slot") {
+          remember("error", { err: "reschedule:" + xr.err });
+          return { action: "error", note: "reschedule:" + xr.err, raw: raw };
+        }
+        /* slot taken/invalid - fall through and offer fresh times below */
+      } else {
+        remember("rescheduled", {
+          booked: { id: xr.eventId, start: isoEt(xr.start) }, slots: [isoEt(xr.start)],
+          prevBookedStart: xr.oldStart ? isoEt(xr.oldStart) : "", textOk: xr.textOk,
+          niisOk: xr.niisOk, niisErr: xr.niisErr || ""
+        });
+        return {
+          action: "rescheduled", start: xr.start, oldStart: xr.oldStart, eventId: xr.eventId,
+          textOk: xr.textOk, niisOk: xr.niisOk, niisErr: xr.niisErr || "", niisNote: xr.niisNote, raw: raw
+        };
+      }
+    }
+
+    /* No usable concrete time (or it was taken): offer reschedule times in
+     * the requested window. The customer picks with a number or a time. */
+    var fromR = Math.max(parsedR0.earliest || 0, NOW + LEAD_MIN * 60000);
+    var toR = parsedR0.latest && parsedR0.latest > fromR ? parsedR0.latest : fromR + 21 * 86400000;
+    if (parsedR0.date && !parsedR0.time && toR < fromR + 86400000) toR = fromR + 86400000;
+    var busyR = await gcalBusy(fromR, toR + 86400000);
+    if (busyR == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
+    busyR = busyWithoutOwn(busyR, bookedStartMs, bookedStartMs + VISIT_MIN * 60000);
+    var wantR = /\bmorning\b/.test(norm) ? "am" : (/\bafternoon\b/.test(norm) ? "pm" : "");
+    var perDayR = (parsedR0.date && !parsedR0.time) ? 2 : 1;
+    var rawSlotsR = openSlots(busyR, fromR, toR, wantR ? 8 : 3, perDayR);
+    var slotsR = rawSlotsR;
+    if (wantR) {
+      slotsR = rawSlotsR.filter(function (ms) {
+        var c = etClock(ms);
+        return wantR === "am" ? c.hh < 12 : c.hh >= 12;
+      }).slice(0, 3);
+      if (!slotsR.length) slotsR = rawSlotsR.slice(0, 3);
+    }
+    if (!slotsR.length) {
+      var fR = Math.max(toR, NOW + LEAD_MIN * 60000);
+      var tR = fR + 21 * 86400000;
+      var busyR3 = await gcalBusy(fR, tR + 86400000);
+      if (busyR3 != null) slotsR = openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000), fR, tR, 3, 1);
+    }
+    if (!slotsR.length) { remember("error", { err: "no-open-slots" }); return { action: "error", note: "no-open-slots", raw: raw }; }
+    if (DRY) { remember("dry-reschedule-propose", { rescheduleSlots: slotsR.map(isoEt) }); return { action: "dry-reschedule-propose", slots: slotsR, oldStart: bookedStartMs, raw: raw }; }
+    var prR = await sendToContact(gvTab, contactDigits, rescheduleProposalText(o, slotsR), contactDigits === ownDigits);
+    if (!prR || !prR.ok) {
+      remember("reschedule-propose-failed");
+      return { action: "error", note: "text:" + ((prR && prR.err) || "unverified"), raw: raw };
+    }
+    remember("reschedule-proposed", { rescheduleSlots: slotsR.map(isoEt), slots: bookedStartMs ? [isoEt(bookedStartMs)] : undefined, textOk: true });
+    return { action: "reschedule-proposed", slots: slotsR, oldStart: bookedStartMs, textOk: true, raw: raw };
   }
 
   var choiceReply = !!(rec && rec.slots && rec.slots.length) &&
@@ -2136,6 +2415,25 @@ async function recordReply(o, th, stt) {
     STATS.replyProposed.push(o.id + suf + " (" + r.slots.length + (r.textOk ? "" : ", text failed") + ")");
   } else if (r.action === "dry-propose") {
     STATS.replyProposed.push(o.id + " (" + r.slots.length + " times (dry))");
+  } else if (r.action === "rescheduled") {
+    STATS.replyRescheduled.push(o.id + " moved " + fmtDay(r.oldStart) + " " + fmtTime(r.oldStart) + " -> " +
+      fmtDay(r.start) + " " + fmtTime(r.start) + suf + (r.textOk ? "" : " [confirm text failed]") +
+      (r.niisOk ? "" : " [NIIS update failed: " + (r.niisErr || "?") + "]"));
+    if (!r.niisOk) {
+      notifyLines.push("Appointment rescheduled on calendar but NIIS update failed: " + orderAlertContext(o, alt || o.phone) +
+        " | New time: " + fmtDay(r.start) + " at " + fmtTime(r.start) + " | Please correct NIIS manually." +
+        (alertMessageText(r.raw) ? ' | Customer said: "' + alertMessageText(r.raw) + '"' : ""));
+    }
+    if (!r.textOk) {
+      notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(o, alt || o.phone) +
+        " | New time: " + fmtDay(r.start) + " at " + fmtTime(r.start) + " | Please text the customer manually.");
+    }
+  } else if (r.action === "dry-reschedule") {
+    STATS.replyRescheduled.push(o.id + " would move " + fmtDay(r.oldStart) + " -> " + fmtDay(r.start) + " " + fmtTime(r.start) + " (dry)");
+  } else if (r.action === "reschedule-proposed") {
+    STATS.replyRescheduleProposed.push(o.id + suf + " (" + r.slots.length + " new times offered)");
+  } else if (r.action === "dry-reschedule-propose") {
+    STATS.replyRescheduleProposed.push(o.id + " (" + r.slots.length + " new times (dry))");
   } else if (r.action === "manual") {
     STATS.replyManual.push(o.id + suf);
     if (r.human) STATS.humanHold.push(o.id + suf);
@@ -2172,6 +2470,19 @@ async function recordReply(o, th, stt) {
       ST.pendingLog[o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
     }
   }
+  /* Reschedule audit note: when the setAppt form update failed, executeReschedule
+   * already tried a log note; make sure one is queued if budget ran out. */
+  if (r.action === "rescheduled" && !r.niisOk && !DRY) {
+    var rnote = r.niisNote || ("Appointment rescheduled to " + fmtDay(r.start) + " " + fmtTime(r.start) + ". (Automated reschedule)");
+    if (canStart(9000)) {
+      var rlr = await logAttempt(niisTab, o.id, rnote);
+      niisTab = rlr.tab || niisTab;
+      STATS.replyLogged.push(o.id);
+      replyLogIds.push(o.id);
+    } else {
+      ST.pendingLog[o.id] = { date: ET.today, ts: new Date(NOW).toISOString(), note: rnote };
+    }
+  }
   /* Deferral note in NIIS: record the customer's requested wait date so a
    * human sees it in the order notes (and a failed log retries via pendingLog). */
   if (r.action === "deferred" && !r.alreadyDeferred && !DRY) {
@@ -2191,6 +2502,7 @@ async function recordReply(o, th, stt) {
 const TG_HELP = "NIIS bot commands:\n" +
   "/status - queue, texts today, pending logs, held replies\n" +
   "/text <orderId> - send the standard text to that order now\n" +
+  "/reschedule <orderId> <date time> - move a booked appointment (e.g. /reschedule 7480446 2026-12-17 11:00)\n" +
   "/pause - pause all automation work (replies included)\n" +
   "/resume - resume work\n" +
   "/alerts on|off - toggle attention alerts\n" +
@@ -2230,6 +2542,65 @@ async function tgForceText(byId, id) {
   }
   ST.pendingLog[id] = { date: ET.today, ts: new Date(NOW).toISOString() };
   return "Texted order " + id + " (" + d + "); attempt log queued for next run.";
+}
+
+/* /reschedule handler: move a booked order's appointment to a new time,
+ * e.g. "/reschedule 7480446 2026-12-17 11:00" or "/reschedule 7480446 Thu 11am"
+ * (a bare time uses the current booking's day). Validates the slot, moves the
+ * calendar event, updates NIIS, and texts the customer the new time. */
+async function tgReschedule(arg) {
+  var text = String(arg || "").trim();
+  var idm = text.match(/\b(\d{5,})\b/);
+  if (!idm) return "Usage: /reschedule <orderId> <date time> (e.g. /reschedule 7480446 2026-12-17 11:00)";
+  var id = idm[1];
+  var rec = ST.replies[id];
+  if (!rec || !rec.booked) return "Order " + id + " has no booked appointment to reschedule.";
+  if (DRY) return "Dry run - not rescheduling order " + id + ".";
+  var rest = text.replace(idm[0], " ").replace(/\s+/g, " ").trim();
+  var bookedMs = rec.booked.start ? Date.parse(rec.booked.start) : 0;
+  var targetMs = null;
+  var isoM = rest.match(/(\d{4})-(\d{2})-(\d{2})(?:[ T](\d{1,2}):(\d{2}))?/);
+  if (isoM && isoM[4] != null) {
+    targetMs = etMs(parseInt(isoM[1], 10), parseInt(isoM[2], 10), parseInt(isoM[3], 10), parseInt(isoM[4], 10), parseInt(isoM[5], 10));
+  } else {
+    var p = parseWhen(rest, NOW);
+    if (p.date && p.time) targetMs = etMs(p.date.y, p.date.m, p.date.d, p.time.hh, p.time.mi);
+    else if (p.time && bookedMs) {
+      var bc = etClock(bookedMs);
+      targetMs = etMs(bc.y, bc.m, bc.d, p.time.hh, p.time.mi);
+    }
+  }
+  if (targetMs == null || isNaN(targetMs)) {
+    return "Could not parse a date+time from \"" + rest.slice(0, 60) + "\". Currently booked: " +
+      (bookedMs ? fmtDay(bookedMs) + " at " + fmtTime(bookedMs) : "?") + ". Try /reschedule " + id + " 2026-12-17 11:00.";
+  }
+  if (!validSlot(targetMs)) {
+    return "That time (" + fmtDay(targetMs) + " " + fmtTime(targetMs) + ") is not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today). Nothing changed.";
+  }
+  var ord = null;
+  var evs = await gcalSyncableEvents();
+  if (evs) for (var ei = 0; ei < evs.length; ei++) {
+    if (evs[ei].orderId === id) {
+      ord = { id: id, phone: evs[ei].phone, address: evs[ei].address || evs[ei].location || "", city: "", zip: "" };
+      break;
+    }
+  }
+  if (!ord) ord = { id: id, phone: digitsOf(rec.contactPhone) || "", address: "", city: "", zip: "" };
+  var dest = digitsOf(rec.contactPhone) || digitsOf(ord.phone);
+  var xr = await executeReschedule(ord, rec, targetMs, dest);
+  if (!xr.ok) {
+    if (xr.err === "conflict") return "That slot (" + fmtDay(targetMs) + " " + fmtTime(targetMs) + ") conflicts with another appointment (incl. 30-min travel buffer). Nothing changed.";
+    if (xr.err === "already-that-time") return "Order " + id + " is already at " + fmtDay(targetMs) + " " + fmtTime(targetMs) + ".";
+    return "Reschedule failed for order " + id + ": " + xr.err + ". Nothing changed (or calendar already moved - check NIIS).";
+  }
+  rec.action = "rescheduled";
+  rec.at = new Date(NOW).toISOString();
+  rec.textOk = xr.textOk; rec.niisOk = xr.niisOk; rec.niisErr = xr.niisErr || "";
+  ST.replies[id] = rec;
+  return "Rescheduled order " + id + ": " + fmtDay(xr.oldStart) + " " + fmtTime(xr.oldStart) + " -> " +
+    fmtDay(xr.start) + " " + fmtTime(xr.start) + "." +
+    (xr.textOk ? " Customer texted the new time." : " WARNING: customer confirmation text failed - please text them.") +
+    (xr.niisOk ? " NIIS updated." : " WARNING: NIIS update failed (" + (xr.niisErr || "?") + ") - please correct NIIS manually.");
 }
 
 /* Poll Telegram for commands from whitelisted chats and act on up to two per
@@ -2289,6 +2660,8 @@ async function pollTelegramCommands(queue) {
         else reply = "Usage: /alerts on|off (currently " + (ST.alertsOff ? "off" : "on") + ")";
       } else if (cmd === "/text") {
         reply = await tgForceText(byId, arg);
+      } else if (cmd === "/reschedule") {
+        reply = await tgReschedule(arg);
       } else if (cmd.charAt(0) === "/") {
         reply = "Unknown command. /help lists what's available.";
       } else {
@@ -2317,6 +2690,8 @@ const STATS = {
   already: [],
   replied: [],
   replyBooked: [],
+  replyRescheduled: [],
+  replyRescheduleProposed: [],
   reminders: [],
   reminderErrors: [],
   agendaSent: [],
@@ -2428,6 +2803,81 @@ try {
       var preRec = ST.replies[queue[bp].id];
       var preAlt = preRec && digitsOf(preRec.contactPhone);
       if (preAlt && preAlt !== pd && !byPhone[preAlt] && !ST.optOut[preAlt]) byPhone[preAlt] = queue[bp];
+    }
+    /* Booked orders leave the unscheduled queue once synced to NIIS, so watch
+     * their calendar events too: a booked customer who texts "move it to..."
+     * must still map back to the order for rescheduling. Synthetic order
+     * objects are built from the calendar event (phone/address/order id). */
+    try {
+      var bevts = await gcalSyncableEvents();
+      if (bevts) for (var bvi = 0; bvi < bevts.length; bvi++) {
+        var bev = bevts[bvi];
+        if (!bev.orderId || bev.start <= NOW) continue;
+        var brec2 = ST.replies[bev.orderId];
+        if (!brec2 || !brec2.booked) continue;
+        if (brec2.booked.id === bev.eventId && brec2.booked.start !== isoEt(bev.start)) {
+          brec2.booked.start = isoEt(bev.start); /* calendar was moved by hand; trust it */
+        }
+        var bph = digitsOf(bev.phone);
+        if (!bph || byPhone[bph] || ST.optOut[bph]) continue;
+        var bsynth = { id: bev.orderId, phone: bev.phone, address: bev.address || bev.location || "", city: "", zip: "", attempts: 0, dnt: false };
+        byPhone[bph] = bsynth;
+        var balt2 = digitsOf(brec2.contactPhone);
+        if (balt2 && balt2 !== bph && !byPhone[balt2] && !ST.optOut[balt2]) byPhone[balt2] = bsynth;
+      }
+    } catch (e) { STATS.replyErrors.push("booked-watch:" + String(e && e.message ? e.message : e).slice(0, 40)); }
+    /* One-off operator reschedule (manual MODE=once runs only; env
+     * MANUAL_RESCHEDULE="<orderId>|<ISO ET start>", never set in .env):
+     * moves that order's booking through the same executeReschedule path. */
+    var manR = String(ARGS.manualReschedule || "").trim();
+    if (manR && !ST.paused) {
+      try {
+        var manParts = manR.split("|");
+        var manId = String(manParts[0] || "").trim();
+        var manMs = Date.parse(String(manParts[1] || "").trim());
+        var manRec = ST.replies[manId];
+        var manOrder = null;
+        for (var moi = 0; moi < queue.length; moi++) if (queue[moi].id === manId) manOrder = queue[moi];
+        if (!manOrder) {
+          var manEvs = await gcalSyncableEvents();
+          if (manEvs) for (var mei = 0; mei < manEvs.length; mei++) {
+            if (manEvs[mei].orderId === manId) {
+              manOrder = { id: manId, phone: manEvs[mei].phone, address: manEvs[mei].address || manEvs[mei].location || "", city: "", zip: "", attempts: 0, dnt: false };
+              break;
+            }
+          }
+          if (!manOrder && manRec && manRec.booked) {
+            manOrder = { id: manId, phone: manRec.contactPhone || "", address: "", city: "", zip: "", attempts: 0, dnt: false };
+          }
+        }
+        if (!manId || isNaN(manMs) || !manOrder || !manRec || !manRec.booked) {
+          STATS.replyErrors.push("manual-reschedule:bad-request:" + manId);
+        } else if (DRY) {
+          STATS.replyRescheduled.push(manId + " manual reschedule to " + fmtDay(manMs) + " " + fmtTime(manMs) + (validSlot(manMs) ? "" : " [INVALID SLOT]") + " (dry)");
+        } else {
+          var manDest = digitsOf(manRec.contactPhone) || digitsOf(manOrder.phone);
+          var manRes = await executeReschedule(manOrder, manRec, manMs, manDest);
+          if (!manRes.ok) {
+            STATS.replyErrors.push("manual-reschedule:" + manId + ":" + manRes.err);
+          } else {
+            manRec.action = "rescheduled";
+            manRec.at = new Date(NOW).toISOString();
+            manRec.textOk = manRes.textOk; manRec.niisOk = manRes.niisOk; manRec.niisErr = manRes.niisErr || "";
+            ST.replies[manId] = manRec;
+            STATS.replyRescheduled.push(manId + " moved " + fmtDay(manRes.oldStart) + " " + fmtTime(manRes.oldStart) + " -> " +
+              fmtDay(manRes.start) + " " + fmtTime(manRes.start) + " (manual)" + (manRes.textOk ? "" : " [confirm text failed]") +
+              (manRes.niisOk ? "" : " [NIIS update failed: " + (manRes.niisErr || "?") + "]"));
+            if (!manRes.niisOk) {
+              notifyLines.push("Appointment rescheduled on calendar but NIIS update failed: " + orderAlertContext(manOrder, manDest) +
+                " | New time: " + fmtDay(manRes.start) + " at " + fmtTime(manRes.start) + " | Please correct NIIS manually.");
+            }
+            if (!manRes.textOk) {
+              notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(manOrder, manDest) +
+                " | New time: " + fmtDay(manRes.start) + " at " + fmtTime(manRes.start) + " | Please text the customer manually.");
+            }
+          }
+        }
+      } catch (e) { STATS.replyErrors.push("manual-reschedule:" + String(e && e.message ? e.message : e).slice(0, 60)); }
     }
     if (!ST.paused) {
       try {
@@ -2754,6 +3204,8 @@ try {
     if (STATS.agendaSent.length) P.push("Morning agenda sent to Matt: " + STATS.agendaSent.join(", "));
     if (STATS.agendaErrors.length) P.push("Agenda issues: " + STATS.agendaErrors.slice(0, 5).join(" | "));
     if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
+    if (STATS.replyRescheduled.length) P.push("Appointments rescheduled: " + STATS.replyRescheduled.slice(0, 10).join(", "));
+    if (STATS.replyRescheduleProposed.length) P.push("Reschedule times offered: " + STATS.replyRescheduleProposed.slice(0, 10).join(", "));
     if (STATS.replyProposed.length) P.push("Times proposed: " + STATS.replyProposed.slice(0, 10).join(", "));
     if (STATS.replyDeferred.length) P.push("Customer-requested deferrals: " + STATS.replyDeferred.slice(0, 10).join(", "));
     if (STATS.replyManual.length) P.push("Replies left for manual: " + STATS.replyManual.slice(0, 10).join(", "));
@@ -2797,8 +3249,8 @@ try {
   try { await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
-  var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length;
-  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length;
+  var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
   if (IS_REPLY) {

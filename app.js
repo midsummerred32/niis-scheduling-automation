@@ -142,7 +142,8 @@ async function runRole(role, options) {
       slyAudioType: process.env.SLYBROADCAST_AUDIO_TYPE || 'wav',
       slyCallerId: process.env.SLYBROADCAST_CALLER_ID || '',
       slyMinAttempts: process.env.SLYBROADCAST_MIN_ATTEMPTS || '',
-      slyApiUrl: process.env.SLYBROADCAST_API_URL || ''
+      slyApiUrl: process.env.SLYBROADCAST_API_URL || '',
+      manualReschedule: process.env.MANUAL_RESCHEDULE || ''
     };
     if (options.dry) args.dryRun = true;
     if (process.env.ONLY) args.only = process.env.ONLY;
