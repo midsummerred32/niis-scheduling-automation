@@ -90,11 +90,14 @@ address as its location, order id and phone in the description.
   Registry (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`).
 - `entrypoint.sh`, `Dockerfile`, `docker-compose.yml` — Chromium + Playwright image,
   optional Xvfb/x11vnc/noVNC for first-time Google Voice login.
-- `.env.example` — placeholders only. The real `.env` lives only on the Docker host.
+- `.env.example` — placeholders only. The real `.env` lives only on the production VM
+  (Ubuntu VM 102 `niis-automation` on `tootsieroll`; `ssh niis`, 192.168.7.213).
 
 ## Setup
 
-1. On the Docker host (e.g. Proxmox Docker VM), copy this project to `~/niis-automation`.
+1. On the production VM (`ssh niis` — Ubuntu VM 102 on `tootsieroll`), copy this project
+   to `~/niis-automation`. (Migrated 2026-12-15 from the generalized `docker` host; the
+   old copy there is stopped and must not be started.)
 2. Create `.env` from `.env.example` with real values and `chmod 600 .env`:
 
    - `NIIS_USER`, `NIIS_PASS`
@@ -129,12 +132,12 @@ address as its location, order id and phone in the description.
      niis-automation-niis-automation
    ```
 
-   Forward port 6080 (`ssh -L 6080:localhost:6080 docker`), open
+   Forward port 6080 (`ssh -L 6080:localhost:6080 niis`), open
    `http://localhost:6080/vnc.html`, click **Connect** (no password), sign in to Google
    Voice (and NIIS if prompted), then stop `niis-login`, clear `Singleton*`, and
    `docker compose up -d`.
 
-5. Open the dashboard at `http://<docker-host>:8787` and sign in with `WEB_USER` /
+5. Open the dashboard at `http://192.168.7.213:8787` (production VM) and sign in with `WEB_USER` /
    `WEB_PASSWORD`.
 
 ## Operations

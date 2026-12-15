@@ -8,7 +8,8 @@ NIIS, sends day-of reminders, and serves a password-protected web dashboard.
 
 ## Hard rules (never violate)
 
-- **Secrets live only on the Docker host** in `~/niis-automation/.env` (mode `600`).
+- **Secrets live only on the production VM** (Proxmox VM 102 `niis-automation` on
+  `tootsieroll`; `ssh niis`, 192.168.7.213) in `~/niis-automation/.env` (mode `600`).
   Never put real credentials in this repo — `automation_source.js` uses placeholders
   (`__NIIS_USER__`, etc.) that `app.js` substitutes from env at runtime. `.env.example`
   is the placeholder template; keep it secret-free.
@@ -123,8 +124,10 @@ docker compose run --rm -e MODE=once -e ROLE=cold -e DRY_RUN=1 -e STATE_DIR=/tmp
 
 ## Deployment
 
-Runtime state/data/logs and `.env` live **on the host only** (`ssh docker`,
-`~/niis-automation/`); they are gitignored here (`data/ state/ logs/`).
+Runtime state/data/logs and `.env` live **on the production VM only** (`ssh niis`,
+192.168.7.213; Proxmox VM 102 on `tootsieroll`, `~/niis-automation/`); they are gitignored
+here (`data/ state/ logs/`). The old generalized `docker` host copy was stopped at the
+2026-12-15 migration — do not start NIIS containers there (would double-run).
 
 1. Commit + push to `main` → GitHub Actions builds/pushes the GHCR image.
 2. On the host: `cd ~/niis-automation && docker compose pull && docker compose up -d`.
