@@ -88,6 +88,23 @@ const NOTIFY_PHONES = String(ARGS.notifyPhone || "").split(/[\s,;]+/).map(functi
  * to these chats. Empty token disables Telegram entirely. */
 const TG_TOKEN = String(ARGS.telegramToken || "");
 const TG_CHATS = String(ARGS.telegramChats || "").split(/[\s,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+/* Slybroadcast ringless voicemail (optional): before closing out an order, send
+ * the final "last message" voicemail drop. Configured only when uid, password,
+ * caller ID, and either an account audio file name or audio URL are supplied. */
+const SLY_UID = String(ARGS.slyUid || "");
+const SLY_PASS = String(ARGS.slyPassword || "");
+const SLY_AUDIO = String(ARGS.slyAudio || "");
+const SLY_URL = String(ARGS.slyUrl || "");
+const SLY_AUDIO_TYPE = String(ARGS.slyAudioType || "wav");
+const SLY_CALLER_ID = String(ARGS.slyCallerId || "");
+const SLY_MIN_ATTEMPTS = (function () {
+  var n = Number(ARGS.slyMinAttempts);
+  return isFinite(n) && n >= 1 ? Math.floor(n) : 2;
+})();
+const SLY_API_URL = String(ARGS.slyApiUrl || "https://www.slybroadcast.com/gateway/vmb.json.php");
+function slyConfigured() {
+  return !!(SLY_UID && SLY_PASS && SLY_CALLER_ID && (SLY_AUDIO || SLY_URL));
+}
 var notifyLines = [];
 var notifyManualSigs = [];
 const NOW = Number(IN.now) || Date.now();
@@ -113,6 +130,8 @@ if (!ST.replies) ST.replies = {};
 if (!ST.optOut) ST.optOut = {};
 if (!ST.notifiedManual) ST.notifiedManual = {};
 if (!ST.reminders) ST.reminders = {};
+if (!ST.voicemails) ST.voicemails = {};
+if (!ST.selfBookedSync) ST.selfBookedSync = {};
 if (ST.tgOffset == null) ST.tgOffset = 0;
 if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;
@@ -331,7 +350,7 @@ function p_verifyLast() {
   return { n: items.length, lastMe: /Message from you/i.test(t), snippet: t.replace(/\s+/g, " ").slice(0, 80) };
 }
 
-function p_setLog() {
+function p_setLog(note) {
   function set(id, v) {
     var e = document.getElementById(id);
     if (!e) return false;
@@ -344,10 +363,74 @@ function p_setLog() {
   set("Att_PhAttempt", "2");
   set("Att_PhAttemptText", "Text message");
   set("Att_PhResult", "3");
-  set("notes", "Left message.");
+  set("notes", note || "Left message.");
   var b = document.getElementById("rlSubmit");
   if (b) b.click();
   return true;
+}
+
+/* Page-side helper: fill NIIS's setAppt form for an order and submit it via the
+ * logged-in session. Returns whether the order is still in the unscheduled
+ * queue in the returned page. Used to mirror self-booked Google Calendar link
+ * appointments into NIIS automatically. */
+async function p_submitAppt(orderId, dateStr, timeStr, ampm, note) {
+  function set(id, v) {
+    var e = document.getElementById(id);
+    if (!e) return false;
+    e.value = v;
+    e.dispatchEvent(new Event("input", { bubbles: true }));
+    e.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+  var f = document.getElementById("form1") || document.querySelector('form[name="form1"]');
+  if (!f) return { ok: false, err: "no-form" };
+  var oid = document.querySelector('input[name="orderid"]');
+  if (!oid || String(oid.value) !== String(orderId)) return { ok: false, err: "order-mismatch" };
+  var okDate = set("Att_PhDate", dateStr);
+  var okTime = set("Att_PhTime", timeStr);
+  var okAp = set("Att_PhTimeAP", ampm);
+  var okNotes = set("notes", note);
+  if (!okDate || !okTime || !okAp || !okNotes) return { ok: false, err: "missing-fields" };
+  var doDate = (document.getElementById("do_date") || {}).value || "";
+  var resu = document.getElementById("resuToggle");
+  if (resu) {
+    var dm = String(doDate).match(/^(\d{4})-(\d{2})-(\d{2})/);
+    var ap = String(dateStr).match(/^(\d{2})\/(\d{2})\/(\d{4})$/);
+    var over = false;
+    if (dm && ap) {
+      var d1 = Date.UTC(parseInt(dm[1], 10), parseInt(dm[2], 10) - 1, parseInt(dm[3], 10));
+      var d2 = Date.UTC(parseInt(ap[3], 10), parseInt(ap[1], 10) - 1, parseInt(ap[2], 10));
+      over = Math.round((d2 - d1) / 86400000) > 27;
+    }
+    resu.value = over ? "1" : "0";
+    if (over) {
+      var r = document.querySelector('input[name="Att_PhResult"][value="24"]');
+      if (r) r.checked = true;
+    }
+  }
+  var body = new URLSearchParams(new FormData(f));
+  body.set("rlSubmit", "Save");
+  try {
+    var resp = await fetch(f.action || "setAppt.cfm", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: body.toString(),
+      credentials: "same-origin"
+    });
+    var txt = await resp.text();
+    var plain = txt.replace(/<script[\s\S]*?<\/script>/gi, " ").replace(/<style[\s\S]*?<\/style>/gi, " ")
+      .replace(/<[^>]+>/g, " ").replace(/&nbsp;/gi, " ").replace(/\s+/g, " ");
+    var still = new RegExp("Order ID:\\s*" + orderId + "\\b").test(plain);
+    var qm = plain.match(/Appointments to Schedule\s*=\s*(\d+)/i);
+    return {
+      ok: resp.ok && /Appointments to Schedule\s*=/i.test(plain),
+      status: resp.status,
+      stillInQueue: still,
+      queueTotal: qm ? parseInt(qm[1], 10) : null
+    };
+  } catch (e) {
+    return { ok: false, err: String(e && e.message ? e.message : e) };
+  }
 }
 
 function p_setComment(txt) {
@@ -594,10 +677,51 @@ async function maybeNotify(lines) {
   return anyOk;
 }
 
-async function logAttempt(niisTab, id) {
+/* Send one ringless voicemail drop through Slybroadcast's JSON gateway. Uses
+ * URL-encoded form fields (the documented API format) and treats
+ * {"new_campaign":"OK","session_id":...} as success. Best-effort: never throws. */
+async function slySendVoicemail(o, phoneDigits) {
+  if (!slyConfigured()) return { ok: false, err: "not-configured" };
+  var to = digitsOf(phoneDigits) || digitsOf(o.phone);
+  if (!to) return { ok: false, err: "no-phone" };
+  var payload = {
+    c_uid: SLY_UID,
+    c_password: SLY_PASS,
+    c_method: "new_campaign",
+    c_phone: to,
+    c_callerID: SLY_CALLER_ID,
+    c_date: "now",
+    c_title: "NIIS last message order " + o.id
+  };
+  if (SLY_AUDIO) payload.c_record_audio = SLY_AUDIO;
+  else {
+    payload.c_url = SLY_URL;
+    payload.c_audio = SLY_AUDIO_TYPE || "wav";
+  }
+  try {
+    var r = await fetch(SLY_API_URL, {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: formBody(payload),
+      signal: reqSignal(12000)
+    });
+    var txt = await r.text();
+    var j = null;
+    try { j = JSON.parse(txt); } catch (e) {}
+    if (j && (String(j.new_campaign || "").toUpperCase() === "OK")) {
+      return { ok: true, sessionId: j.session_id ? String(j.session_id) : "" };
+    }
+    var err = j && j.ERROR ? j.ERROR : (j ? JSON.stringify(j).slice(0, 140) : ("http " + r.status + " " + txt.slice(0, 80)));
+    return { ok: false, err: String(err).slice(0, 160) };
+  } catch (e) {
+    return { ok: false, err: String(e && e.message ? e.message : e).slice(0, 120) };
+  }
+}
+
+async function logAttempt(niisTab, id, note) {
   await nav(niisTab, NIIS_BASE + "/calendar/logAttempt.cfm?oid=" + id);
   await w(niisTab, 1000);
-  try { await ev(niisTab, "(" + p_setLog.toString() + ")()"); } catch (e) {}
+  try { await ev(niisTab, "(" + p_setLog.toString() + ")(" + JSON.stringify(note || "Left message.") + ")"); } catch (e) {}
   await w(niisTab, 1900);
   await acceptDialogs(niisTab, 1);
   /* the form may close itself; make sure we still have a usable NIIS tab */
@@ -789,9 +913,9 @@ function formBody(obj) {
   return parts.join("&");
 }
 
-function reqSignal() {
+function reqSignal(ms) {
   try {
-    if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) return AbortSignal.timeout(6000);
+    if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) return AbortSignal.timeout(ms || 6000);
   } catch (e) {}
   return undefined;
 }
@@ -885,7 +1009,8 @@ async function gcalBookedIds() {
   if (!tok) return null;
   try {
     var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
-      "/events?singleEvents=true&maxResults=250&fields=" + encodeURIComponent("items(description,status)") +
+      "/events?singleEvents=true&maxResults=250&fields=" +
+      encodeURIComponent("items(id,summary,location,description,start,end,status)") +
       "&timeMin=" + encodeURIComponent(isoEt(NOW - 86400000)) +
       "&timeMax=" + encodeURIComponent(isoEt(NOW + 120 * 86400000)), {
       headers: { Authorization: "Bearer " + tok },
@@ -898,6 +1023,11 @@ async function gcalBookedIds() {
       if (it.status === "cancelled") return;
       var m = String(it.description || "").match(/\bOrder\s+(\d{5,})/i);
       if (m) ids[m[1]] = true;
+      var ev = parseInspectionEvent(it);
+      if (ev) {
+        if (ev.orderId) ids[ev.orderId] = true;
+        if (ev.phone) ids[digitsOf(ev.phone)] = true;
+      }
     });
     bookedIdsCache = ids;
     return ids;
@@ -958,8 +1088,192 @@ function parseInspectionEvent(it) {
     phone: phone,
     start: ms,
     location: loc,
+    address: addr,
     summary: sm
   };
+}
+
+function normAddr(s) {
+  return String(s || "").toUpperCase().replace(/[^A-Z0-9 ]+/g, " ").replace(/\s+/g, " ").trim();
+}
+
+function bookedOnCalendar(bookedIds, id, phone) {
+  if (!bookedIds) return false;
+  if (id && bookedIds[id]) return true;
+  var d = digitsOf(phone);
+  return !!(d && bookedIds[d]);
+}
+
+/* Calendar-link self-bookings and automation reply-bookings that should be
+ * mirrored into NIIS's appointment form. Only inspection events with a usable
+ * phone/order id are considered; plain-calendar events are ignored. */
+async function gcalSyncableEvents() {
+  var tok = await gcalToken();
+  if (!tok) return null;
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events?singleEvents=true&orderBy=startTime&maxResults=250&fields=" +
+      encodeURIComponent("items(id,summary,location,description,start,end,status)") +
+      "&timeMin=" + encodeURIComponent(isoEt(NOW - 12 * 3600000)) +
+      "&timeMax=" + encodeURIComponent(isoEt(NOW + 90 * 86400000)), {
+        headers: { Authorization: "Bearer " + tok },
+        signal: reqSignal()
+      });
+    var j = await r.json();
+    if (!r.ok) {
+      STATS.errors.push("calendar-sync:list:" + ((j.error && j.error.status) || r.status));
+      return null;
+    }
+    var out = [];
+    (j.items || []).forEach(function (it) {
+      var ev = parseInspectionEvent(it);
+      if (!ev) return;
+      var selfBooked = /\bProperty Inspections?\b/i.test(ev.summary) && !/^USAA Inspection/i.test(ev.summary) && !ev.orderId;
+      var replyBooked = /^USAA Inspection/i.test(ev.summary) && !!ev.orderId;
+      if (!selfBooked && !replyBooked) return;
+      ev.selfBooked = selfBooked;
+      var nm = ev.summary.match(/\(([^)]+)\)/);
+      ev.name = nm ? nm[1].trim() : "";
+      out.push(ev);
+    });
+    return out;
+  } catch (e) {
+    STATS.errors.push("calendar-sync:list:" + String(e && e.message ? e.message : e).slice(0, 40));
+    return null;
+  }
+}
+
+function matchOrderForEvent(ev, queue) {
+  if (ev.orderId) {
+    for (var i = 0; i < queue.length; i++) if (queue[i].id === ev.orderId) return queue[i];
+    return null;
+  }
+  var ep = digitsOf(ev.phone);
+  if (ep) {
+    for (var a = 0; a < queue.length; a++) {
+      var o = queue[a];
+      if (digitsOf(o.phone) === ep) return o;
+      var rec = ST.replies[o.id];
+      if (rec && digitsOf(rec.contactPhone) === ep) return o;
+    }
+  }
+  var ea = normAddr(ev.address || ev.location);
+  if (ea) {
+    for (var b = 0; b < queue.length; b++) {
+      var q = queue[b];
+      var oa = normAddr((q.address || "") + " " + (q.city || ""));
+      if (!oa) continue;
+      if (ea === oa || ea.indexOf(oa) >= 0 || oa.indexOf(ea) >= 0) return q;
+    }
+  }
+  return null;
+}
+
+/* Mirror upcoming calendar inspection appointments into NIIS via setAppt.cfm.
+ * State is keyed by calendar event id so each booking is entered once; failed
+ * attempts cool down for 20 minutes and retry on a later run. Self-booked link
+ * events (no order id) are matched to the unscheduled queue by phone/address. */
+async function syncCalendarAppointmentsToNiis(queue) {
+  if (DRY || ST.paused) return;
+  var evs = await gcalSyncableEvents();
+  if (!evs || !evs.length) return;
+  var maxSync = 2;
+  var syncedCount = 0;
+  var handledOrders = {};
+  for (var i = 0; i < evs.length; i++) {
+    var cev = evs[i];
+    var prev = ST.selfBookedSync[cev.eventId];
+    if (prev && prev.status !== "error") continue;
+    if (prev && prev.status === "error") {
+      var pat = prev.at ? Date.parse(prev.at) : 0;
+      if (pat && (NOW - pat) < 20 * 60000) continue;
+    }
+    var order = matchOrderForEvent(cev, queue);
+    if (!order) {
+      ST.selfBookedSync[cev.eventId] = {
+        status: "not-in-queue", at: new Date(NOW).toISOString(), orderId: cev.orderId || "",
+        start: isoEt(cev.start), checkedDate: ET.today
+      };
+      continue;
+    }
+    var c = etClock(cev.start);
+    var isToday = c.y === ET.y && c.m === ET.m && c.d === ET.d;
+    if (cev.start <= NOW || isToday) {
+      ST.selfBookedSync[cev.eventId] = {
+        status: isToday && cev.start > NOW ? "same-day-manual" : "past",
+        at: new Date(NOW).toISOString(), orderId: order.id, start: isoEt(cev.start), checkedDate: ET.today
+      };
+      if (isToday && cev.start > NOW) {
+        STATS.selfBookedManual.push(order.id + " at " + fmtTime(cev.start));
+        if (!ST.notifiedManual["selfbooked|" + cev.eventId]) {
+          ST.notifiedManual["selfbooked|" + cev.eventId] = new Date(NOW).toISOString();
+          notifyLines.push("Self-booked appointment today needs manual NIIS entry: order " + order.id + " at " + fmtTime(cev.start));
+        }
+      }
+      continue;
+    }
+    if (handledOrders[order.id]) {
+      ST.selfBookedSync[cev.eventId] = {
+        status: "duplicate-order", at: new Date(NOW).toISOString(), orderId: order.id,
+        start: isoEt(cev.start), checkedDate: ET.today
+      };
+      continue;
+    }
+    if (syncedCount >= maxSync || !canStart(14000)) break;
+    var ec = etClock(cev.start);
+    var dateStr = pad2(ec.m) + "/" + pad2(ec.d) + "/" + ec.y;
+    var hh12 = ec.hh % 12; if (hh12 === 0) hh12 = 12;
+    var timeStr = hh12 + ":" + pad2(ec.mi);
+    var ampm = ec.hh < 12 ? "AM" : "PM";
+    var note = cev.selfBooked
+      ? "Customer self-scheduled via Google Calendar link (" + (cev.name || order.id) + ")."
+      : "Customer scheduled via text reply (NIIS automation).";
+    await nav(niisTab, NIIS_BASE + "/calendar/setAppt.cfm?oid=" + order.id);
+    var formReady = false;
+    for (var fr = 0; fr < 6; fr++) {
+      await w(niisTab, 500);
+      try { formReady = !!(await ev(niisTab, "!!document.getElementById('form1')")); } catch (e) { formReady = false; }
+      if (formReady) break;
+    }
+    if (!formReady) {
+      STATS.errors.push("calendar-sync:" + order.id + ":no-form");
+      ST.selfBookedSync[cev.eventId] = { status: "error", at: new Date(NOW).toISOString(), orderId: order.id, start: isoEt(cev.start), err: "no-form" };
+      continue;
+    }
+    var res = null;
+    try {
+      res = await ev(niisTab, "(" + p_submitAppt.toString() + ")(" +
+        JSON.stringify(order.id) + "," + JSON.stringify(dateStr) + "," + JSON.stringify(timeStr) + "," +
+        JSON.stringify(ampm) + "," + JSON.stringify(note) + ")");
+    } catch (e) {
+      res = { ok: false, err: String(e && e.message ? e.message : e) };
+    }
+    if (!res || !res.ok || res.stillInQueue) {
+      var rerr = (res && (res.err || (res.stillInQueue ? "still-in-queue" : ("http-" + (res.status || "?"))))) || "failed";
+      STATS.errors.push("calendar-sync:" + order.id + ":" + String(rerr).slice(0, 60));
+      ST.selfBookedSync[cev.eventId] = {
+        status: "error", at: new Date(NOW).toISOString(), orderId: order.id, start: isoEt(cev.start), err: String(rerr).slice(0, 80)
+      };
+      continue;
+    }
+    syncedCount++;
+    handledOrders[order.id] = true;
+    ST.selfBookedSync[cev.eventId] = {
+      status: "synced", at: new Date(NOW).toISOString(), orderId: order.id,
+      start: isoEt(cev.start), mode: cev.selfBooked ? "self-booked" : "reply", name: cev.name || ""
+    };
+    var rec = ST.replies[order.id] || {};
+    if (!rec.booked) {
+      rec.action = "booked";
+      rec.at = new Date(NOW).toISOString();
+      rec.text = rec.text || (cev.selfBooked ? "Self-booked via Google Calendar link" : "Booked via reply (calendar sync)");
+      rec.slots = rec.slots && rec.slots.length ? rec.slots : [isoEt(cev.start)];
+      rec.booked = { id: cev.eventId, start: isoEt(cev.start) };
+      rec.key = rec.key || ("calendar-sync|" + cev.eventId);
+      ST.replies[order.id] = rec;
+    }
+    STATS.selfBookedSynced.push(order.id + (cev.selfBooked ? " (self)" : " (reply)") + " -> " + fmtDay(cev.start) + " " + fmtTime(cev.start));
+  }
 }
 
 /* Appointments on the calendar for today (ET). */
@@ -1050,6 +1364,7 @@ function busyConflict(busy, s, e) {
 function validSlot(ms) {
   if (!ms || isNaN(ms)) return false;
   if (ms < NOW + LEAD_MIN * 60000) return false;
+  if (isTodayEt(ms)) return false; /* never offer or book same-day appointments */
   var c = etClock(ms);
   if (c.dow !== 2 && c.dow !== 4) return false;
   if (c.mi !== 0 && c.mi !== 30) return false;
@@ -1057,34 +1372,74 @@ function validSlot(ms) {
   return mins >= 9 * 60 && mins + VISIT_MIN <= 17 * 60;
 }
 
-/* Up to `limit` open Tue/Thu slots inside [fromMs, toMs]. */
+/* How far an open slot is from the nearest existing calendar event on the same
+ * ET day, used to cluster new inspections next to appointments already booked. */
+function slotGapInfo(busy, s) {
+  var e = s + VISIT_MIN * 60000;
+  var c = etClock(s);
+  var dayStart = etMs(c.y, c.m, c.d, 0, 0);
+  var dayEnd = dayStart + 86400000;
+  var minGap = Infinity;
+  var count = 0;
+  for (var i = 0; i < (busy || []).length; i++) {
+    var bs = Date.parse(busy[i].start), be = Date.parse(busy[i].end);
+    if (isNaN(bs) || isNaN(be)) continue;
+    if (be <= dayStart || bs >= dayEnd) continue;
+    count++;
+    var gap = (bs >= e) ? (bs - e) : ((be <= s) ? (s - be) : 0);
+    if (gap < minGap) minGap = gap;
+  }
+  return { count: count, gap: minGap };
+}
+
+/* Up to `limit` open Tue/Thu slots inside [fromMs, toMs]. Prefer slots on days
+ * that already have appointments and, within those days, the open slots closest
+ * to an existing event (while still honoring the travel buffer). */
 function openSlots(busy, fromMs, toMs, limit, perDay) {
   var maxPerDay = perDay || 1;
-  var out = [];
+  var candidates = [];
   var start = etClock(fromMs);
   var base = Date.UTC(start.y, start.m - 1, start.d);
-  for (var i = 0; i <= SLOT_HORIZON_DAYS && out.length < limit; i++) {
+  for (var i = 0; i <= SLOT_HORIZON_DAYS; i++) {
     var cd = new Date(base + i * 86400000);
     var y = cd.getUTCFullYear(), mo = cd.getUTCMonth() + 1, dd = cd.getUTCDate(), dow = cd.getUTCDay();
+    if (etMs(y, mo, dd, 0, 0) > toMs) break;
+    if (y === ET.y && mo === ET.m && dd === ET.d) continue; /* no same-day appointments */
     if (dow !== 2 && dow !== 4) continue;
-    var picks = 0;
     for (var block = 9 * 60; block + VISIT_MIN <= 17 * 60; block += 30) {
       var s = etMs(y, mo, dd, Math.floor(block / 60), block % 60);
       if (s < fromMs) continue;
-      if (s > toMs) return out;
-      if (s < NOW + LEAD_MIN * 60000) continue;
-      var tooClose = false;
-      for (var k = 0; k < out.length; k++) {
-        if (Math.abs(out[k] - s) < 3600000) { tooClose = true; break; }
-      }
-      if (tooClose) continue;
+      if (s > toMs) break;
+      if (!validSlot(s)) continue;
       if (busyConflict(busy || [], s, s + VISIT_MIN * 60000)) continue;
-      out.push(s);
-      picks++;
-      if (out.length >= limit) return out;
-      if (picks >= maxPerDay) break;
+      candidates.push({ s: s, info: slotGapInfo(busy || [], s) });
     }
   }
+  candidates.sort(function (a, b) {
+    var ac = a.info.count > 0 ? 1 : 0, bc = b.info.count > 0 ? 1 : 0;
+    /* clustered (same day has events) first, then closest gap, then busier day */
+    if (ac !== bc) return bc - ac;
+    if (ac && a.info.gap !== b.info.gap) return a.info.gap - b.info.gap;
+    if (ac && a.info.count !== b.info.count) return b.info.count - a.info.count;
+    return a.s - b.s;
+  });
+  var out = [];
+  var dayCounts = {};
+  for (var ci = 0; ci < candidates.length && out.length < limit; ci++) {
+    var cand = candidates[ci];
+    var cs = cand.s;
+    var cc = etClock(cs);
+    var dayKey = cc.y + "-" + pad2(cc.m) + "-" + pad2(cc.d);
+    if ((dayCounts[dayKey] || 0) >= maxPerDay) continue;
+    var tooClose = false;
+    for (var k = 0; k < out.length; k++) {
+      if (Math.abs(out[k] - cs) < 3600000) { tooClose = true; break; }
+    }
+    if (tooClose) continue;
+    out.push(cs);
+    dayCounts[dayKey] = (dayCounts[dayKey] || 0) + 1;
+  }
+  out.sort(function (a, b) { return a - b; });
   return out;
 }
 
@@ -1581,6 +1936,9 @@ const STATS = {
   optedOut: [],
   replyErrors: [],
   replyLogged: [],
+  selfBookedSynced: [],
+  selfBookedManual: [],
+  voicemails: [],
   awaitingReply: [],
   peerWarn: "",
   noPhone: [],
@@ -1655,6 +2013,13 @@ try {
     }
   }
 
+  /* Mirror calendar inspection appointments into NIIS (reply job). */
+  if (IS_REPLY && !ST.paused && !DRY) {
+    try { await syncCalendarAppointmentsToNiis(queue); } catch (e) {
+      STATS.errors.push("calendar-sync:" + String(e && e.message ? e.message : e).slice(0, 50));
+    }
+  }
+
   /* ---- Phase 0: answer customers who texted back, before cold outreach ---- */
   var byPhone = {};
   if (!IS_COLD) {
@@ -1683,7 +2048,8 @@ try {
     for (var pi = 0; pi < pend.length && pi < 20; pi++) {
       if (!canStart(15000)) break;
       var pid = pend[pi];
-      var pr = await logAttempt(niisTab, pid);
+      var pnote = (ST.pendingLog[pid] && ST.pendingLog[pid].note) || "Left message.";
+      var pr = await logAttempt(niisTab, pid, pnote);
       niisTab = pr.tab || niisTab;
       pendingLogged.push(pid);
     }
@@ -1695,7 +2061,7 @@ try {
   var closeCount = 0;
 
   var bookedIds = null;
-  if (IS_COLD && !peerLoaded) bookedIds = await gcalBookedIds();
+  if (IS_COLD) bookedIds = await gcalBookedIds();
 
   /* Close-outs need ~20 s, so they run on the top-of-hour job only; the other
    * runs spend their whole budget on texting. */
@@ -1708,13 +2074,15 @@ try {
     if (closeCount >= MAX_CLOSES) { STATS.closeDeferred.push(q.id + "(cap)"); continue; }
     var qt = ST.texted[q.id];
     if (qt && qt.date === ET.today) { STATS.closeDeferred.push(q.id + "(texted today)"); continue; }
+    var qvm = ST.voicemails[q.id];
+    if (qvm && qvm.date === ET.today) { STATS.closeDeferred.push(q.id + "(voicemail today)"); continue; }
     if (repliedSet.has(q.id)) continue;
     var qrec = replyRec(q.id);
     if (qrec && qrec.booked) { STATS.closeDeferred.push(q.id + "(booked)"); continue; }
     if (qrec && qrec.action === "proposed") { STATS.closeDeferred.push(q.id + "(awaiting reply)"); continue; }
     if (IS_COLD && replyHold(qrec)) { STATS.closeDeferred.push(q.id + "(reply hold)"); continue; }
     if (IS_COLD && isOptOut(q, digitsOf(q.phone))) { STATS.closeDeferred.push(q.id + "(opt-out)"); continue; }
-    if (IS_COLD && bookedIds && bookedIds[q.id]) { STATS.closeDeferred.push(q.id + "(on calendar)"); continue; }
+    if (IS_COLD && bookedOnCalendar(bookedIds, q.id, q.phone)) { STATS.closeDeferred.push(q.id + "(on calendar)"); continue; }
 
     if (!canStart(17000)) { STATS.closeDeferred.push(q.id + "(time)"); break; }
 
@@ -1777,8 +2145,11 @@ try {
     if (isOptOut(o, d)) { STATS.dnt.push(o.id + "(opt-out)"); continue; }
     var rb = replyRec(o.id);
     if (rb && rb.booked) continue; /* already on the calendar */
+    var vprev = ST.voicemails[o.id];
+    if (vprev && vprev.date === ET.today) { STATS.already.push(o.id); continue; }
+    if (slyConfigured() && vprev) { STATS.already.push(o.id + "(voicemail sent)"); continue; }
     if (IS_COLD && replyHold(rb)) { STATS.awaitingReply.push(o.id); continue; }
-    if (IS_COLD && bookedIds && bookedIds[o.id]) continue;
+    if (IS_COLD && bookedOnCalendar(bookedIds, o.id, d)) continue;
     var prev = ST.texted[o.id];
     if (prev && prev.date === ET.today) { STATS.already.push(o.id); continue; }
     if (textTries >= MAX_TEXTS) { STATS.deferred.push(o.id); continue; }
@@ -1804,6 +2175,32 @@ try {
         STATS.already.push(o.id);
         continue;
       }
+    }
+
+    /* Orders at the last attempt before close-out get a Slybroadcast ringless
+     * voicemail instead of a final SMS when Slybroadcast is configured. */
+    var useVm = slyConfigured() && o.attempts >= SLY_MIN_ATTEMPTS;
+    if (useVm) {
+      if (DRY) { STATS.voicemails.push(o.id + "(dry)"); continue; }
+      if (!canStart(12000)) { STATS.deferred.push(o.id + "(time)"); break; }
+      var vr = await slySendVoicemail(o, d);
+      if (vr.ok) {
+        ST.voicemails[o.id] = { date: ET.today, phone: d, ts: new Date(NOW).toISOString(), sessionId: vr.sessionId || "" };
+        STATS.voicemails.push(o.id);
+        if (canStart(9000)) {
+          var lvr = await logAttempt(niisTab, o.id, "Left message (Automated Slybroadcast).");
+          niisTab = lvr.tab || niisTab;
+          logQueued.push(o.id);
+        } else {
+          ST.pendingLog[o.id] = {
+            date: ET.today, ts: new Date(NOW).toISOString(),
+            note: "Left message (Automated Slybroadcast)."
+          };
+        }
+        continue;
+      }
+      /* If Slybroadcast fails, fall back to the normal final text. */
+      STATS.errors.push(o.id + ":voicemail:" + (vr.err || "unverified"));
     }
 
     var message = msgFor(o);
@@ -1895,6 +2292,17 @@ try {
     var when = v && v.ts ? Date.parse(v.ts) : 0;
     if (!when || when < cutoff) delete ST.reminders[k];
   });
+  Object.keys(ST.voicemails).forEach(function (k) {
+    var v = ST.voicemails[k];
+    var when = v && v.ts ? Date.parse(v.ts) : 0;
+    if (!when || when < cutoff) delete ST.voicemails[k];
+  });
+  var syncCutoff = NOW - 180 * 24 * 3600 * 1000;
+  Object.keys(ST.selfBookedSync).forEach(function (k) {
+    var v = ST.selfBookedSync[k];
+    var when = v && v.at ? Date.parse(v.at) : 0;
+    if (!when || when < syncCutoff) delete ST.selfBookedSync[k];
+  });
 
   var awaiting = [];
   for (var ari = 0; ari < STATS.awaitingReply.length; ari++) {
@@ -1909,12 +2317,15 @@ try {
   if (STATS.relogged) P.push("NIIS session had expired - signed in automatically.");
   if (!IS_REPLY) {
     P.push("Texts sent: " + STATS.sent.length + (STATS.sent.length ? " (" + STATS.sent.slice(0, 40).join(", ") + ")" : ""));
+    if (STATS.voicemails.length) P.push("Voicemails sent: " + STATS.voicemails.length + " (" + STATS.voicemails.slice(0, 20).join(", ") + ")");
     P.push("Attempts logged: " + STATS.logged.length);
     P.push("Close-outs: " + STATS.closed.length + (STATS.closed.length ? " (" + STATS.closed.join(", ") + ")" : ""));
   } else {
     P.push("Attempts logged: " + STATS.logged.length);
   }
   if (!IS_COLD) {
+    if (STATS.selfBookedSynced.length) P.push("Calendar appts synced to NIIS: " + STATS.selfBookedSynced.slice(0, 10).join(", "));
+    if (STATS.selfBookedManual.length) P.push("Self-booked today needing manual NIIS entry: " + STATS.selfBookedManual.slice(0, 10).join(", "));
     if (STATS.reminders.length) P.push("Appointment reminders sent: " + STATS.reminders.slice(0, 10).join(", "));
     if (STATS.reminderErrors.length) P.push("Reminder issues: " + STATS.reminderErrors.slice(0, 5).join(" | "));
     if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
@@ -1958,8 +2369,8 @@ try {
   try { await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
-  var didWork = STATS.sent.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length;
-  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.optedOut.length || STATS.reminders.length;
+  var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
   if (IS_REPLY) {

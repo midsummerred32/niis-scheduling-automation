@@ -132,7 +132,15 @@ async function runRole(role, options) {
       role: role,
       notifyPhone: process.env.NOTIFY_PHONE || '',
       telegramToken: process.env.TELEGRAM_TOKEN || '',
-      telegramChats: process.env.TELEGRAM_CHATS || ''
+      telegramChats: process.env.TELEGRAM_CHATS || '',
+      slyUid: process.env.SLYBROADCAST_UID || '',
+      slyPassword: process.env.SLYBROADCAST_PASSWORD || '',
+      slyAudio: process.env.SLYBROADCAST_AUDIO || '',
+      slyUrl: process.env.SLYBROADCAST_AUDIO_URL || '',
+      slyAudioType: process.env.SLYBROADCAST_AUDIO_TYPE || 'wav',
+      slyCallerId: process.env.SLYBROADCAST_CALLER_ID || '',
+      slyMinAttempts: process.env.SLYBROADCAST_MIN_ATTEMPTS || '',
+      slyApiUrl: process.env.SLYBROADCAST_API_URL || ''
     };
     if (options.dry) args.dryRun = true;
     if (process.env.ONLY) args.only = process.env.ONLY;

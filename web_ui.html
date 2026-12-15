@@ -70,6 +70,11 @@
   .kv { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; border-bottom: 1px dashed rgba(42,54,68,.6); }
   .kv:last-child { border-bottom: none; }
   a { color: var(--accent); }
+  .input { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit; }
+  .input:focus { outline: none; border-color: var(--accent); }
+  textarea.input { resize: vertical; }
+  .searchbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
+  .searchbar .input { flex: 1 1 240px; min-width: 180px; }
   @media (max-width: 700px) { header { position: static; } main { padding: 14px; } .grid.two { grid-template-columns: 1fr; } .card { overflow-x: auto; } }
 </style>
 </head>
@@ -105,6 +110,22 @@
     </section>
   </div>
   <section class="card">
+    <h2>NIIS order search</h2>
+    <form id="orderSearchForm" class="searchbar">
+      <select id="orderSearchType" class="input" aria-label="Search by">
+        <option value="orderid">Order ID</option>
+        <option value="lastname">Last Name</option>
+        <option value="locationaddress">Address</option>
+        <option value="policy">Policy</option>
+      </select>
+      <input id="orderSearchQ" class="input" type="text" placeholder="Order id, last name, address, or policy" autocomplete="off" maxlength="80">
+      <button class="btn ok" type="submit" id="btnOrderSearch">Search</button>
+      <button class="btn ghost" type="button" id="btnOrderClear">Clear</button>
+    </form>
+    <div id="orderSearchMeta" class="small"></div>
+    <div id="orderSearchResults" style="margin-top:8px"></div>
+  </section>
+  <section class="card">
     <h2>Replies &amp; held conversations</h2>
     <div id="replies"></div>
   </section>
@@ -118,6 +139,20 @@
       <div id="pending"></div>
     </section>
   </div>
+  <section class="card">
+    <h2>Request a feature</h2>
+    <form id="featureForm">
+      <div style="display:flex;flex-direction:column;gap:8px;max-width:760px">
+        <input id="featureTitle" class="input" type="text" maxlength="200" placeholder="Short title (e.g. Add a text template editor)" autocomplete="off">
+        <textarea id="featureDetails" class="input" rows="2" maxlength="4000" placeholder="What would you like the dashboard or automation to do?"></textarea>
+        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
+          <button class="btn ok" type="submit" id="btnFeatureSubmit">Submit request</button>
+          <span id="featureStatus" class="small"></span>
+        </div>
+      </div>
+    </form>
+    <div id="featureRecent" style="margin-top:12px"></div>
+  </section>
   <section class="card">
     <details>
       <summary>Recent automation log</summary>
@@ -187,7 +222,7 @@
     var queue = coldRole.queueNow != null ? coldRole.queueNow : (coldRole.queueStart != null ? coldRole.queueStart : null);
     var stats = [
       ['Queue', queue == null ? '—' : queue, 'unscheduled orders'],
-      ['Texts today', c.textedToday, 'cold outreach'],
+      ['Texts today', c.textedToday, 'cold outreach' + (c.voicemailsToday ? ' · ' + c.voicemailsToday + ' voicemail' : '')],
       ['Appointments', c.appointmentsUpcoming, c.appointmentsToday + ' today'],
       ['Reminders today', c.remindersToday + ' / ' + c.appointmentsToday, 'day-of texts sent'],
       ['Needs attention', c.manualReplies, 'held replies'],
@@ -271,6 +306,23 @@
       }).join('');
       $('texted').innerHTML = '<table><thead><tr><th>Order</th><th>Phone</th><th>Sent</th></tr></thead><tbody>' + trows + '</tbody></table>';
     }
+    if (s.voicemails && s.voicemails.length) {
+      var vrows = s.voicemails.map(function (v) {
+        return '<tr><td class="mono">' + esc(v.id) + '</td><td>' + fmtPhone(v.phone) + '</td><td>' + fmtTs(v.ts) + '</td></tr>';
+      }).join('');
+      $('texted').innerHTML += '<h3 style="margin:14px 0 6px;font-size:13px;color:var(--muted);font-weight:600">Slybroadcast voicemails (recent)</h3>' +
+        '<table><thead><tr><th>Order</th><th>Phone</th><th>Sent</th></tr></thead><tbody>' + vrows + '</tbody></table>';
+    }
+
+    /* Feature requests */
+    var freq = s.featureRequests || [];
+    if (!freq.length) {
+      $('featureRecent').innerHTML = '<div class="small">No feature requests yet.</div>';
+    } else {
+      $('featureRecent').innerHTML = '<div class="small" style="margin-bottom:4px">Recent requests</div>' + freq.map(function (x) {
+        return '<div class="kv"><span>' + esc(x.title) + (x.details ? ' <span class="small">— ' + esc(String(x.details).slice(0, 140)) + '</span>' : '') + '</span><span class="small">' + fmtTs(x.createdAt) + '</span></div>';
+      }).join('');
+    }
 
     /* Pending logs + opt-outs */
     var ph = '';
@@ -291,6 +343,56 @@
     $('pending').innerHTML = ph;
 
     $('logs').textContent = (s.logs || []).join('\n') || 'No log lines yet.';
+  }
+
+  function renderOrderResults(j) {
+    if (!j.orders || !j.orders.length) {
+      $('orderSearchMeta').textContent = '0 results for “' + j.query + '”.';
+      $('orderSearchResults').innerHTML = '<div class="empty">No matching NIIS orders.</div>';
+      return;
+    }
+    var rows = j.orders.map(function (o) {
+      var status = '<span class="badge ' + esc(o.statusKey || 'muted') + '">' + esc(o.status || '') + '</span>';
+      if (o.appointment) status += '<div class="small">Appt: ' + esc(o.appointment) + '</div>';
+      var auto = [];
+      if (o.automation) {
+        if (o.automation.bookedStart) auto.push('<span class="badge good">Booked</span> ' + esc(fmtSlot(o.automation.bookedStart)));
+        else if (o.automation.replyAction) auto.push('<span class="badge info">Reply: ' + esc(o.automation.replyAction) + '</span>');
+        if (o.automation.textedToday) auto.push('<span class="badge info">Texted today</span>');
+        else if (o.automation.lastTextDate) auto.push('<span class="small">Last text ' + esc(o.automation.lastTextDate) + '</span>');
+        if (o.automation.replyText) auto.push('<div class="small">“' + esc(o.automation.replyText) + '”</div>');
+      }
+      return '<tr><td class="mono">' + esc(o.id) + '</td><td>' + esc(o.name || '—') +
+        '<div class="small">' + esc(o.policy || '') + '</div></td><td>' + esc(o.address || '—') +
+        '<div class="small">' + esc(o.city || '') + '</div></td><td>' + esc(o.dueDate || '—') +
+        '<div class="small">' + esc(o.daysActive ? o.daysActive + ' days' : '') + (o.report ? ' ' + esc(o.report) : '') + '</div></td><td>' +
+        status + '</td><td>' + (auto.length ? auto.join(' ') : '<span class="small">—</span>') + '</td></tr>';
+    }).join('');
+    $('orderSearchMeta').textContent = j.total + ' result' + (j.total === 1 ? '' : 's') + (j.cached ? ' · cached' : '') + ' · ' + fmtTs(j.searchedAt);
+    $('orderSearchResults').innerHTML = '<table><thead><tr><th>Order</th><th>Name / Policy</th><th>Address</th><th>Due</th><th>NIIS status</th><th>Automation</th></tr></thead><tbody>' + rows + '</tbody></table>';
+  }
+
+  async function runOrderSearch(fresh) {
+    var q = $('orderSearchQ').value.trim();
+    var type = $('orderSearchType').value;
+    if (!q) {
+      $('orderSearchMeta').textContent = '';
+      $('orderSearchResults').innerHTML = '<div class="empty">Enter an order id, last name, address, or policy to search NIIS.</div>';
+      return;
+    }
+    $('btnOrderSearch').disabled = true;
+    $('orderSearchMeta').textContent = 'Searching NIIS…';
+    try {
+      var r = await fetch('/api/orders?q=' + encodeURIComponent(q) + '&type=' + encodeURIComponent(type) + (fresh ? '&fresh=1' : ''), { cache: 'no-store' });
+      var j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      renderOrderResults(j);
+    } catch (e) {
+      $('orderSearchMeta').innerHTML = '<span class="err">Search failed: ' + esc(e && e.message ? e.message : e) + '</span>';
+      $('orderSearchResults').innerHTML = '';
+    } finally {
+      $('btnOrderSearch').disabled = false;
+    }
   }
 
   async function load() {
@@ -333,6 +435,42 @@
   $('btnAlertsOn').addEventListener('click', function () { control('alerts-on'); });
   $('btnAlertsOff').addEventListener('click', function () { control('alerts-off'); });
   $('btnRefresh').addEventListener('click', load);
+  $('orderSearchForm').addEventListener('submit', function (ev) { ev.preventDefault(); runOrderSearch(true); });
+  $('btnOrderClear').addEventListener('click', function () {
+    $('orderSearchQ').value = '';
+    $('orderSearchMeta').textContent = '';
+    $('orderSearchResults').innerHTML = '';
+  });
+  $('featureForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    var title = $('featureTitle').value.trim();
+    var details = $('featureDetails').value.trim();
+    if (!title && !details) {
+      $('featureStatus').innerHTML = '<span class="err">Enter a title or description.</span>';
+      return;
+    }
+    $('btnFeatureSubmit').disabled = true;
+    $('featureStatus').textContent = 'Saving…';
+    try {
+      var r = await fetch('/api/feature-request', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ title: title, details: details })
+      });
+      var j = await r.json();
+      if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
+      $('featureTitle').value = '';
+      $('featureDetails').value = '';
+      $('featureStatus').innerHTML = '<span class="badge good">Saved</span> ' + esc(j.request.id) +
+        (j.notified ? ' · Telegram notified' : '') +
+        ' · <a href="' + esc(j.githubIssueUrl) + '" target="_blank" rel="noopener">Open as GitHub issue</a>';
+      await load();
+    } catch (e) {
+      $('featureStatus').innerHTML = '<span class="err">' + esc(e && e.message ? e.message : e) + '</span>';
+    } finally {
+      $('btnFeatureSubmit').disabled = false;
+    }
+  });
 
   load();
   setInterval(load, 20000);

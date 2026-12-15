@@ -13,7 +13,13 @@ reminder texts.
 - **Reply handling** — every 10 minutes at `:05/:15/:25/:35/:45/:55`, 7:00 AM–6:00 PM ET,
   weekdays only. Scans Google Voice threads, answers customer replies, proposes open
   Tuesday/Thursday slots, books a named or numbered valid slot on Google Calendar, sends
-  the confirmation text, and logs the attempt.
+  the confirmation text, and logs the attempt. Also mirrors calendar inspection
+  appointments into NIIS (`setAppt.cfm`): self-booked Google Calendar link events are
+  matched to the unscheduled queue by phone or property address, and reply-booked
+  automation events are synced after booking. Same-day self-booked events are skipped
+  and flagged for manual NIIS entry (same-day appointments are not auto-scheduled).
+  Tracks each calendar event once in `selfBookedSync`, with a 20-minute retry cooldown
+  for failures.
 - **Alternate contact numbers** — if a customer provides a different number in the
   thread (e.g. “contact my property manager at 216-555-1234”), that number is saved on
   the order and all proposals, booking confirmations, reminders, and replies from that
@@ -21,19 +27,31 @@ reminder texts.
 - **Appointment reminders** — the reply job checks today's `USAA Inspection` and
   `Property Inspections` calendar events and sends one reminder text per appointment on
   the day of the visit (state keyed by calendar event id + date, so it never repeats).
+- **Slybroadcast ringless voicemail (optional)** — when configured via
+  `SLYBROADCAST_*` env vars, orders reaching the final attempt before close-out
+  (`SLYBROADCAST_MIN_ATTEMPTS`, default `2` prior attempts) get a ringless voicemail
+  drop instead of the final SMS, and the NIIS attempt is logged with note
+  `Left message (Automated Slybroadcast).`. If Slybroadcast fails, the run falls back
+  to the normal Google Voice text; when unconfigured, cold texting is unchanged.
 - **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
   Telegram only); `/status`, `/text <id>`, `/pause`, `/resume`, `/alerts on|off` are
   handled by the reply job. Telegram polling and commands only run inside this app.
 - **Web dashboard** — port **8787**, HTTP Basic auth. Shows queue/last run reports,
   today's texts, replies, offered/booked times, upcoming calendar appointments with
   addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/
-  resume the automation and toggle alerts.
+  resume the automation and toggle alerts. Includes a live **NIIS order search** (by order
+  id, last name, address, or policy; direct HTTP login session) with NIIS status,
+  appointment time, and automation history, plus a **Request a feature** form that saves
+  to `state/feature_requests.json`, notifies Telegram (if configured), and offers an
+  “Open as GitHub issue” link.
 
 ## Appointment rules
 
 Tuesday/Thursday only, 9:00 AM–5:00 PM ET, 30-minute visit, 30-minute travel gap,
-2-hour lead time. The booking calendar event includes the order address as its location,
-order id and phone in the description.
+2-hour lead time, and **no same-day appointments**. Open slots prefer days that already
+have calendar appointments and, within those days, the slots closest to an existing event
+while still respecting the travel buffer. The booking calendar event includes the order
+address as its location, order id and phone in the description.
 
 ## Files
 
@@ -43,7 +61,10 @@ order id and phone in the description.
   substitutes `.env` values in memory only.
 - `shim.js` — Playwright-backed implementation of the `tools.browser.*` API used by the
   automation source.
-- `web.js` + `web_ui.html` — password-protected dashboard server and UI.
+- `web.js` + `web_ui.html` — password-protected dashboard server and UI (summary,
+  controls, NIIS order search, feature requests).
+- `.github/workflows/docker.yml` — builds and publishes the image to GitHub Container
+  Registry (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`).
 - `entrypoint.sh`, `Dockerfile`, `docker-compose.yml` — Chromium + Playwright image,
   optional Xvfb/x11vnc/noVNC for first-time Google Voice login.
 - `.env.example` — placeholders only. The real `.env` lives only on the Docker host.
@@ -58,12 +79,19 @@ order id and phone in the description.
    - `NOTIFY_PHONE` (comma-separated; first is primary, rest backup copies)
    - `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` (optional)
    - `WEB_USER`, `WEB_PASSWORD` (required for the dashboard; use a strong password)
+   - `SLYBROADCAST_UID`, `SLYBROADCAST_PASSWORD`, `SLYBROADCAST_CALLER_ID`, and
+     `SLYBROADCAST_AUDIO` (account audio file name) **or** `SLYBROADCAST_AUDIO_URL`
+     + `SLYBROADCAST_AUDIO_TYPE` (optional; leave blank to disable)
+   - `GITHUB_REPO` (optional, defaults to `midsummerred32/niis-scheduling-automation`)
 
-3. Build and start:
+3. Pull the published image (built by GitHub Actions) and start:
 
    ```bash
-   docker compose up -d --build
+   docker compose pull
+   docker compose up -d
    ```
+
+   Or build locally instead: `docker compose up -d --build`.
 
 4. **First-time Google Voice login** (persistent Chromium profile in `./data/browser`;
    normally one-time, repeat if the session expires):

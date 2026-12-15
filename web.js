@@ -17,6 +17,10 @@ const LOG_FILE = path.join(LOG_DIR, 'automation.log');
 const UI_FILE = path.join(__dirname, 'web_ui.html');
 const WEB_USER = process.env.WEB_USER || 'admin';
 const WEB_PASSWORD = process.env.WEB_PASSWORD || '';
+const NIIS_USER = process.env.NIIS_USER || '';
+const NIIS_PASS = process.env.NIIS_PASS || '';
+const GITHUB_REPO = process.env.GITHUB_REPO || 'midsummerred32/niis-scheduling-automation';
+const FEATURE_FILE = path.join(STATE_DIR, 'feature_requests.json');
 
 const GCAL = {
   clientId: process.env.GCAL_CLIENT_ID || '',
@@ -181,6 +185,267 @@ async function getCalendarEvents() {
   }
 }
 
+/* ---------- NIIS order search (direct HTTP, cookie session) ---------- */
+const NIIS_BASE = 'https://nationalis.com';
+let niisCookies = {};
+let niisSessionAt = 0;
+let niisLoginP = null;
+let orderSearchCache = {};
+
+function niisStoreCookies(res) {
+  let list = [];
+  try {
+    if (typeof res.headers.getSetCookie === 'function') list = res.headers.getSetCookie();
+  } catch (e) {}
+  if (!list.length) {
+    const raw = res.headers.get('set-cookie');
+    if (raw) list = raw.split(/,(?=\s*[^;,=\s]+=)/);
+  }
+  list.forEach(function (line) {
+    const m = String(line).match(/^\s*([^=;\s]+)=([^;]*)/);
+    if (m) niisCookies[m[1]] = m[2];
+  });
+}
+function niisCookieHeader() {
+  return Object.keys(niisCookies).map(function (k) { return k + '=' + niisCookies[k]; }).join('; ');
+}
+async function niisFetchText(pathname, opts) {
+  opts = opts || {};
+  let url = /^https?:/i.test(pathname) ? pathname : NIIS_BASE + pathname;
+  let method = opts.method || 'GET';
+  let body = opts.body;
+  let headers = Object.assign({
+    'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) NIIS-Dashboard',
+    'Accept': 'text/html,application/xhtml+xml'
+  }, opts.headers || {});
+  for (let hop = 0; hop < 6; hop++) {
+    const ck = niisCookieHeader();
+    if (ck) headers.Cookie = ck;
+    const r = await fetch(url, {
+      method: method, headers: headers, body: body, redirect: 'manual',
+      signal: AbortSignal.timeout(8000)
+    });
+    niisStoreCookies(r);
+    if (r.status >= 300 && r.status < 400) {
+      const loc = r.headers.get('location');
+      if (!loc) return { ok: false, status: r.status, url: url, text: '' };
+      const next = new URL(loc, url).toString();
+      if (r.status === 303 || ((r.status === 301 || r.status === 302) && method === 'POST')) {
+        method = 'GET'; body = undefined; delete headers['Content-Type'];
+      }
+      url = next;
+      continue;
+    }
+    const text = await r.text();
+    return { ok: r.ok, status: r.status, url: url, text: text };
+  }
+  throw new Error('NIIS redirect loop');
+}
+async function niisLogin() {
+  if (!NIIS_USER || !NIIS_PASS) throw new Error('NIIS credentials not configured');
+  if (niisLoginP) return niisLoginP;
+  niisLoginP = (async function () {
+    niisCookies = {};
+    niisSessionAt = 0;
+    await niisFetchText('/login.cfm');
+    const r = await niisFetchText('/login_action.cfm', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/x-www-form-urlencoded',
+        'Referer': NIIS_BASE + '/login.cfm'
+      },
+      body: new URLSearchParams({ username: NIIS_USER, password: NIIS_PASS }).toString()
+    });
+    if (!r.ok || /name="password"|id="username"/i.test(r.text) || /login\.cfm/i.test(r.url)) {
+      throw new Error('NIIS login failed');
+    }
+    niisSessionAt = Date.now();
+  })();
+  try { await niisLoginP; } finally { niisLoginP = null; }
+}
+
+function decodeHtml(s) {
+  return String(s == null ? '' : s)
+    .replace(/&nbsp;/gi, ' ')
+    .replace(/&amp;/gi, '&')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&#(\d+);/g, function (_, n) { try { return String.fromCharCode(Number(n)); } catch (e) { return ' '; } })
+    .replace(/&[a-z]+;/gi, ' ');
+}
+function plainText(s) {
+  return decodeHtml(String(s || '').replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+function parseOrderSearchHtml(html) {
+  const out = [];
+  const totalM = html.match(/Total:\s*(?:<[^>]+>\s*)*(\d+)/i);
+  const re = /<div class="([^"]*hoverRow[^"]*)"([^>]*)>([\s\S]*?)<\/div>/gi;
+  let m;
+  while ((m = re.exec(html)) !== null) {
+    const cls = m[1], attrs = m[2], inner = m[3];
+    const oidM = attrs.match(/data-ordid=["'](\d+)["']/i);
+    if (!oidM) {
+      const am = plainText(inner).match(/Appointment set for:\s*(.+)$/i);
+      if (am && out.length) out[out.length - 1].appointment = am[1].trim();
+      continue;
+    }
+    const clid = (attrs.match(/data-clid=["'](\d+)["']/i) || [])[1] || '';
+    const span10 = Array.from(inner.matchAll(/<span class="[^"]*span10 onCli[^"]*"[^>]*>([\s\S]*?)<\/span>/gi)).map(function (x) { return plainText(x[1]); });
+    const span5 = Array.from(inner.matchAll(/<span class="[^"]*span5 onCli[^"]*"[^>]*>([\s\S]*?)<\/span>/gi)).map(function (x) { return plainText(x[1]); });
+    const name = plainText((inner.match(/<span class="[^"]*span8 onCli[^"]*"[^>]*>([\s\S]*?)<\/span>/i) || [])[1] || '');
+    const address = plainText((inner.match(/<span class="[^"]*span15 onCli[^"]*"[^>]*>([\s\S]*?)<\/span>/i) || [])[1] || '');
+    const repSpans = Array.from(inner.matchAll(/<span class="span5">([\s\S]*?)<\/span>/gi))
+      .map(function (x) { return plainText(x[1]); }).filter(Boolean);
+    const report = repSpans.length ? repSpans[repSpans.length - 1] : '';
+    let status = '', statusKey = 'muted';
+    if (/setRed/.test(cls)) { status = 'Overdue'; statusKey = 'bad'; }
+    else if (/setFuchsia/.test(cls)) { status = 'Due in 5 days'; statusKey = 'warn'; }
+    else if (/setGreen/.test(cls)) { status = 'Scheduled'; statusKey = 'good'; }
+    else if (/setBlue/.test(cls)) { status = 'Unscheduled'; statusKey = 'info'; }
+    else if (/setBlack/.test(cls)) { status = 'Non-appointment'; statusKey = 'muted'; }
+    if (/setBold/.test(cls)) {
+      status = status ? 'Priority / ' + status : 'Priority';
+      statusKey = 'warn';
+    }
+    if (!status) status = 'Open';
+    out.push({
+      id: oidM[1],
+      clientId: clid,
+      policy: span10.length ? span10[0] : '',
+      client: span5[1] || '',
+      daysActive: parseInt((span5[2] || '').replace(/\D/g, ''), 10) || 0,
+      dueDate: span5[3] || '',
+      name: name,
+      address: address,
+      city: span10.length > 1 ? span10[span10.length - 1] : '',
+      report: report,
+      status: status,
+      statusKey: statusKey,
+      appointment: ''
+    });
+  }
+  /* NIIS occasionally reports Total: 0 even when rows are returned; trust the
+   * rendered result list for the count shown in the dashboard. */
+  return { total: out.length, orders: out };
+}
+
+async function searchNiisOrders(query, type, fresh) {
+  let q = String(query || '').trim().slice(0, 80);
+  if (!q) return { ok: false, error: 'Enter an order id, name, policy, or address to search.' };
+  const allowed = { orderid: true, policy: true, lastname: true, locationaddress: true };
+  const t = allowed[String(type || 'orderid').toLowerCase()] ? String(type || 'orderid').toLowerCase() : 'orderid';
+  if (!NIIS_USER || !NIIS_PASS) return { ok: false, error: 'NIIS credentials are not configured for the dashboard.' };
+  const key = t + '|' + q.toLowerCase();
+  const now = Date.now();
+  if (!fresh && orderSearchCache[key] && (now - orderSearchCache[key].at) < 60000) {
+    return Object.assign({}, orderSearchCache[key].data, { cached: true });
+  }
+  let result = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      if (!niisSessionAt) await niisLogin();
+      const r = await niisFetchText('/ssecure/browser/inspector.cfm', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/x-www-form-urlencoded',
+          'Referer': NIIS_BASE + '/ssecure/browser/inspector.cfm'
+        },
+        body: new URLSearchParams({
+          inspectorsearchtype: t,
+          inspectorsearch: q,
+          inspectorgroupby: 'locationzip'
+        }).toString()
+      });
+      if (!r.ok) throw new Error('NIIS returned HTTP ' + r.status);
+      if (/name="password"|Login to NIIS|Forgot Password/i.test(r.text)) {
+        if (attempt === 0) { await niisLogin(); continue; }
+        throw new Error('NIIS login failed');
+      }
+      const parsed = parseOrderSearchHtml(r.text);
+      const cold = readJson(path.join(STATE_DIR, 'cold.json'));
+      const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      const today = etParts(now).today;
+      parsed.orders.forEach(function (o) {
+        const tx = cold.texted && cold.texted[o.id];
+        const rp = reply.replies && reply.replies[o.id];
+        o.automation = {
+          textedToday: !!(tx && tx.date === today),
+          lastTextDate: tx ? (tx.date || '') : '',
+          replyAction: rp ? (rp.action || '') : '',
+          bookedStart: rp && rp.booked ? (rp.booked.start || '') : '',
+          replyText: rp && rp.text ? String(rp.text).slice(0, 120) : ''
+        };
+      });
+      result = {
+        ok: true, query: q, type: t, total: parsed.total, orders: parsed.orders,
+        searchedAt: new Date().toISOString(), cached: false
+      };
+      orderSearchCache[key] = { at: now, data: result };
+      Object.keys(orderSearchCache).forEach(function (k) {
+        if (now - orderSearchCache[k].at > 5 * 60000) delete orderSearchCache[k];
+      });
+      break;
+    } catch (e) {
+      niisCookies = {};
+      niisSessionAt = 0;
+      if (attempt === 1) {
+        return { ok: false, error: String(e && e.message ? e.message : e).slice(0, 200) };
+      }
+    }
+  }
+  return result || { ok: false, error: 'NIIS search failed.' };
+}
+
+/* ---------- feature requests ---------- */
+function listFeatureRequests() {
+  const raw = readJson(FEATURE_FILE);
+  return Array.isArray(raw) ? raw : [];
+}
+function saveFeatureRequest(title, details) {
+  const list = listFeatureRequests().slice();
+  const req = {
+    id: 'fr_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex'),
+    title: String(title || '').slice(0, 200),
+    details: String(details || '').slice(0, 4000),
+    createdAt: new Date().toISOString(),
+    status: 'open'
+  };
+  list.push(req);
+  if (list.length > 200) list.splice(0, list.length - 200);
+  try { fs.mkdirSync(STATE_DIR, { recursive: true }); } catch (e) {}
+  writeJsonAtomic(FEATURE_FILE, list);
+  return req;
+}
+async function notifyFeatureRequest(req) {
+  const token = process.env.TELEGRAM_TOKEN || '';
+  const chats = String(process.env.TELEGRAM_CHATS || '').split(/[\s,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+  if (!token || !chats.length) return false;
+  const msg = 'Feature request from NIIS dashboard:\n' + req.title +
+    (req.details ? '\n' + req.details : '') + '\nID: ' + req.id;
+  let anyOk = false;
+  for (let i = 0; i < chats.length; i++) {
+    try {
+      const r = await fetch('https://api.telegram.org/bot' + token + '/sendMessage', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ chat_id: chats[i], text: msg.slice(0, 4000) }),
+        signal: AbortSignal.timeout(5000)
+      });
+      const j = await r.json().catch(function () { return null; });
+      if (r.ok && j && j.ok) anyOk = true;
+    } catch (e) {}
+  }
+  return anyOk;
+}
+function githubIssueUrl(req) {
+  const title = encodeURIComponent('[Feature] ' + req.title);
+  const body = encodeURIComponent((req.details || '') + '\n\n---\nRequested from the NIIS dashboard (' + req.id + ')');
+  return 'https://github.com/' + GITHUB_REPO + '/issues/new?title=' + title + '&body=' + body;
+}
+
 /* ---------- summary for the dashboard ---------- */
 function latestReportsFromLog() {
   const lines = tailLog(2000);
@@ -245,6 +510,11 @@ async function buildSummary() {
     const v = cold.closed[id] || {};
     return { id: id, date: v.date || '', ts: v.ts || '', url: v.url || '' };
   }).sort(function (a, b) { return String(b.ts).localeCompare(String(a.ts)); }).slice(0, 20);
+
+  const voicemails = Object.keys(cold.voicemails || {}).map(function (id) {
+    const v = cold.voicemails[id] || {};
+    return { id: id, date: v.date || '', ts: v.ts || '', phone: v.phone || '', sessionId: v.sessionId || '' };
+  }).sort(function (a, b) { return String(b.ts).localeCompare(String(a.ts)); });
 
   const replies = Object.keys(reply.replies || {}).map(function (id) {
     const r = reply.replies[id] || {};
@@ -323,11 +593,14 @@ async function buildSummary() {
       bookedReplies: replies.filter(function (r) { return r.action === 'booked' && r.booked; }).length,
       appointmentsUpcoming: appointments.filter(function (a) { return !a.isPast; }).length,
       appointmentsToday: appointments.filter(function (a) { return a.isToday; }).length,
-      remindersToday: appointments.filter(function (a) { return a.isToday && a.reminderSent; }).length
+      remindersToday: appointments.filter(function (a) { return a.isToday && a.reminderSent; }).length,
+      voicemailsToday: voicemails.filter(function (v) { return v.date === et.today; }).length
     },
     roles: { cold: roleInfo('cold'), reply: roleInfo('reply') },
     textedToday: textedToday,
+    voicemails: voicemails.slice(0, 10),
     recentClosed: recentClosed,
+    featureRequests: listFeatureRequests().slice(-5).reverse(),
     replies: replies,
     pendingLogs: pendingLogs,
     optOut: optOut,
@@ -411,6 +684,29 @@ const server = http.createServer(async function (req, res) {
       const body = await readBody(req);
       const result = setControl(String(body.action || ''));
       return send(res, result.ok ? 200 : 400, 'application/json', JSON.stringify(result));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/orders') {
+      const result = await searchNiisOrders(
+        url.searchParams.get('q') || '',
+        url.searchParams.get('type') || 'orderid',
+        url.searchParams.get('fresh') === '1' || url.searchParams.get('fresh') === 'true'
+      );
+      return send(res, result.ok ? 200 : 400, 'application/json; charset=utf-8', JSON.stringify(result));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/feature-request') {
+      const body = await readBody(req);
+      const title = String(body.title || '').trim().slice(0, 200);
+      const details = String(body.details || '').trim().slice(0, 4000);
+      if (!title && !details) {
+        return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Please enter a feature title or description.' }));
+      }
+      const rq = saveFeatureRequest(title || details.slice(0, 80), details);
+      appendLog('WEB UI: feature request ' + rq.id + ' saved');
+      let notified = false;
+      try { notified = await notifyFeatureRequest(rq); } catch (e) {}
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({
+        ok: true, request: rq, notified: notified, githubIssueUrl: githubIssueUrl(rq)
+      }));
     }
     return send(res, 404, 'text/plain', 'Not found');
   } catch (e) {
