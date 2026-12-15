@@ -1,0 +1,1883 @@
+/*
+ * NIIS scheduling automation (OpenCode scheduled Code Mode job)
+ * Runs every 30 minutes, 9:00 AM-6:00 PM America/New_York.
+ * Each run is a small batch because the runtime kills Code Mode at 30s.
+ *
+ * Flow:
+ *  1. Pull the unscheduled orders from NIIS (schedAppts.cfm).
+ *  2. For each order: normalize the phone, check the Google Voice thread.
+ *     - customer replied (unanswered inbound) -> skip, report for manual follow-up
+ *     - already texted today -> skip
+ *     - otherwise send the standard scheduling text (link by county)
+ *  3. After a verified send, log "Left message." in NIIS Log Attempt.
+ *  4. Close out orders only when:
+ *       total attempts >= 3 AND (no (63) Return Report to Field Rep OR
+ *       at least 3 attempts after the most recent (63) return)
+ *     Adds Date Inspected + a comment, then Save/Submit.
+ *  5. Report a summary to the session; never re-text the same order twice a day.
+ *
+ * Known constraints (from the 2026-12-07 run):
+ *  - GV: existing threads -> textarea[aria-label="Text message"] + JS setter + Send.
+ *        new threads -> "Send new message" -> fill recipient (browser.fill, ref from
+ *        snapshot) -> click .send-to-button -> set textarea -> Send.
+ *  - NIIS: logAttempt.cfm fields Att_PhType=1, Att_PhAttempt=2, Att_PhResult=3,
+ *        Att_PhAttemptText="Text message", notes="Left message.", submit rlSubmit.
+ *  - NIIS close-out: forms/index.cfm?pk=<id>, frames main + comments,
+ *        completioncode=3, dateinspected=MM/DD/YYYY, comment, input[name=submit1]
+ *        value=Submit, accept the "set the complete code to Close Out" confirm.
+ */
+
+const NIIS_BASE = "https://nationalis.com/ssecure";
+const LINKS = {
+  summit: "https://calendar.app.google/fWPmDgqDttaaTuAj6",
+  cuyahoga: "https://calendar.app.google/7V2LSUk2AH3rGoiY9"
+};
+
+/* NIIS login. The live automation has the real values injected at creation time;
+ * this reference copy deliberately leaves them blank so the password does not
+ * sit in Documents. Recreate from a session that has browser permission. */
+const NIIS_USER = "__NIIS_USER__";
+const NIIS_PASS = "__NIIS_PASS__";
+
+/* Google Calendar (Carone Calendar). Same injection rule: the live automation
+ * holds the real values, this reference copy keeps placeholders. Used to look up
+ * open slots and to put a customer's agreed appointment on the calendar. */
+const GCAL = {
+  clientId: "__GCAL_CLIENT_ID__",
+  secret: "__GCAL_SECRET__",
+  refresh: "__GCAL_REFRESH__",
+  calendar: "matt@leavittunited.com"
+};
+
+/* Appointment rules agreed with Matt: Tue/Thu only, 9:00-5:00, 30 minute
+ * inspections with a 30 minute travel gap between them. */
+const VISIT_MIN = 30;
+const TRAVEL_MIN = 30;
+const LEAD_MIN = 120;
+const SLOT_HORIZON_DAYS = 30;
+const SUMMIT = new Set(("AKRON|BARBERTON|BATH|BOSTON HEIGHTS|CLINTON|COPLEY|COVENTRY|COVENTRY TOWNSHIP|CUYAHOGA FALLS|FAIRLAWN|GREEN|HUDSON|LAKEMORE|MACEDONIA|MOGADORE|MONROE FALLS|MUNROE FALLS|NEW FRANKLIN|NORTHFIELD|NORTON|PENINSULA|REMINDERVILLE|RICHFIELD|SAGAMORE HILLS|SILVER LAKE|SPRINGFIELD|STOW|TALLMADGE|TWINSBURG|BOSTON|NORTHAMPTON").split("|"));
+const STARK = new Set(("ALLIANCE|BEACH CITY|BREWSTER|CANAL FULTON|CANTON|EAST CANTON|EAST SPARTA|HARTVILLE|HILLS AND DALES|LOUISVILLE|MAGNOLIA|MASSILLON|MEYERS LAKE|MINERVA|NAVARRE|NORTH CANTON|PERRY HEIGHTS|UNIONTOWN|WAYNESBURG|WILMOT|NORTH LAWRENCE|CANTON TOWNSHIP|JACKSON TOWNSHIP|LAKE TOWNSHIP|NIMISHILLEN TOWNSHIP|OSNABURG TOWNSHIP|PARIS TOWNSHIP|PERRY TOWNSHIP|PIKE TOWNSHIP|PLAIN TOWNSHIP|SANDY TOWNSHIP|SUGAR CREEK TOWNSHIP|TUSCARAWAS TOWNSHIP|WASHINGTON TOWNSHIP|BETHLEHEM TOWNSHIP|LAWRENCE TOWNSHIP|MARLBORO TOWNSHIP|LEXINGTON TOWNSHIP").split("|"));
+const CUYAHOGA = new Set(("CLEVELAND|LAKEWOOD|PARMA|PARMA HEIGHTS|EUCLID|CLEVELAND HEIGHTS|SHAKER HEIGHTS|GARFIELD HEIGHTS|MAPLE HEIGHTS|BEDFORD|BEDFORD HEIGHTS|BEREA|BROOK PARK|BROOKLYN|BROOKLYN HEIGHTS|BROOKPARK|BROOK PARK|BAY VILLAGE|BEACHWOOD|BENTLEYVILLE|BRATENAHL|BRECKSVILLE|BROADVIEW HEIGHTS|CHAGRIN FALLS|CUYAHOGA HEIGHTS|EAST CLEVELAND|FAIRVIEW PARK|GATES MILLS|GLENWILLOW|HIGHLAND HEIGHTS|HIGHLAND HILLS|HUNTING VALLEY|INDEPENDENCE|LINNDALE|LYNDHURST|MAYFIELD|MAYFIELD HEIGHTS|MIDDLEBURG HEIGHTS|MORELAND HILLS|NEWBURGH HEIGHTS|NORTH OLMSTED|NORTH RANDALL|NORTH ROYALTON|OAKWOOD|OLMSTED FALLS|ORANGE|PEPPER PIKE|RICHMOND HEIGHTS|ROCKY RIVER|SEVEN HILLS|SOLON|SOUTH EUCLID|STRONGSVILLE|UNIVERSITY HEIGHTS|VALLEY VIEW|WALTON HILLS|WARRENSVILLE HEIGHTS|WESTLAKE|WOODMERE").split("|"));
+
+const IN = (typeof input !== "undefined" && input) ? input : {};
+const ARGS = IN.args || {};
+const DRY = !!ARGS.dryRun;
+const MAX_TEXTS = (ARGS.maxTexts == null) ? 40 : Number(ARGS.maxTexts);
+const MAX_CLOSES = (ARGS.maxCloses == null) ? 1 : Number(ARGS.maxCloses);
+/* Debug helper: args.only="7480270,7479540" limits the run to those orders. */
+const ONLY = String(ARGS.only || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
+/* Two production jobs share this source:
+ *   role "cold"  - close-outs + cold texts (no reply handling)
+ *   role "reply" - customer replies + calendar booking only
+ *   role "all"   - the original combined behaviour (dry runs / fallback)
+ * The jobs run on offset crons so they never overlap in the browser. */
+const ROLE = String(ARGS.role || "all").toLowerCase();
+const IS_REPLY = ROLE === "reply";
+const IS_COLD = ROLE === "cold";
+const PEER_NAME = String(ARGS.peer || "NIIS Reply Handling");
+const MAX_REPLY_READS = (ARGS.maxReplyReads == null) ? (IS_REPLY ? 5 : 2) : Number(ARGS.maxReplyReads);
+/* Optional attention alerts: when a run hits errors, leaves a new reply for
+ * manual follow-up, or auto-recovers an expired NIIS session, it texts these
+ * numbers on Google Voice (best-effort, only while the 30 s budget allows).
+ * Set per job via args.notifyPhone (comma-separated; first = primary, rest are
+ * backup copies). Empty disables alerts. */
+const NOTIFY_PHONES = String(ARGS.notifyPhone || "").split(/[\s,;]+/).map(function (s) { return s.replace(/\D/g, ""); }).filter(function (s) { return s.length >= 10; });
+/* Telegram command bot (optional): args.telegramToken + args.telegramChats
+ * (comma-separated chat ids allowed to issue commands / receive alerts).
+ * The reply job polls commands each run; both jobs mirror attention alerts
+ * to these chats. Empty token disables Telegram entirely. */
+const TG_TOKEN = String(ARGS.telegramToken || "");
+const TG_CHATS = String(ARGS.telegramChats || "").split(/[\s,;]+/).map(function (s) { return s.trim(); }).filter(Boolean);
+var notifyLines = [];
+var notifyManualSigs = [];
+const NOW = Number(IN.now) || Date.now();
+
+/* The automation runtime kills a Code Mode run at 30 s, so each run does a small
+ * batch and returns well before that. More frequent triggers drain the queue. */
+const START_MS = Date.now();
+const BUDGET_MS = 27000;
+function elapsedMs() { return Date.now() - START_MS; }
+function remainingMs() { return BUDGET_MS - elapsedMs(); }
+function canStart(reserveMs) { return elapsedMs() + (reserveMs || 10000) <= BUDGET_MS; }
+/* Never sleep past the budget: a cold browser + login can otherwise eat the
+ * whole 30 s and the run is killed before it can even report. */
+function clampWait(ms, reserveMs) {
+  return Math.max(400, Math.min(ms, remainingMs() - (reserveMs || 2000)));
+}
+const ST = (IN.state && typeof IN.state === "object") ? IN.state : {};
+if (!ST.texted) ST.texted = {};
+if (!ST.closed) ST.closed = {};
+if (!ST.notes) ST.notes = {};
+if (!ST.pendingLog) ST.pendingLog = {};
+if (!ST.replies) ST.replies = {};
+if (!ST.optOut) ST.optOut = {};
+if (!ST.notifiedManual) ST.notifiedManual = {};
+if (!ST.reminders) ST.reminders = {};
+if (ST.tgOffset == null) ST.tgOffset = 0;
+if (ST.paused == null) ST.paused = false;
+if (ST.alertsOff == null) ST.alertsOff = false;
+
+/* ---------- shared state between the two production jobs ---------- */
+/* The cold-text job reads the reply job's saved state (opt-outs, bookings and
+ * orders waiting on a reply) so the split never double-texts or re-texts an
+ * opt-out. If the automation list is unavailable, the GV last-message check and
+ * the calendar event scan still protect the customer. */
+var peer = { replies: {}, optOut: {}, paused: false, alertsOff: false };
+var peerLoaded = false;
+var peerWarn = "";
+async function loadPeerState() {
+  if (!IS_COLD) return;
+  try {
+    var r = await tools.automation.list();
+    var list = (r && r.automations) || [];
+    var m = null;
+    for (var i = 0; i < list.length; i++) {
+      if (list[i] && list[i].name === PEER_NAME) { m = list[i]; break; }
+    }
+    if (!m) { peerWarn = "peer-missing"; return; }
+    var s = (m.state && typeof m.state === "object") ? m.state : {};
+    peer.replies = s.replies || {};
+    peer.optOut = s.optOut || {};
+    peer.paused = !!s.paused;
+    peer.alertsOff = !!s.alertsOff;
+    peerLoaded = true;
+  } catch (e) {
+    peerWarn = "peer-state:" + String(e && e.message ? e.message : e).slice(0, 40);
+  }
+}
+function replyRec(id) {
+  return (IS_COLD ? peer.replies[id] : ST.replies[id]) || null;
+}
+function replyHold(rec) {
+  if (!rec) return false;
+  if (rec.booked) return true;
+  var at = rec.at ? Date.parse(rec.at) : 0;
+  var age = at ? (NOW - at) : 1e12;
+  if (rec.action === "optout") return true;
+  if (rec.action === "proposed" && age < 14 * 86400000) return true;
+  if ((rec.action === "manual" || rec.action === "booked-manual") && age < 7 * 86400000) return true;
+  return false;
+}
+function isOptOut(o, d) {
+  if (ST.optOut[d] || ST.optOut[o.id]) return true;
+  if (IS_COLD && (peer.optOut[d] || peer.optOut[o.id])) return true;
+  return false;
+}
+
+function pad2(n) { return (n < 10 ? "0" : "") + n; }
+
+/* Code Mode has no Intl, so compute US Eastern time by hand.
+ * DST starts 2nd Sunday of March at 2:00 AM EST (07:00 UTC) and
+ * ends 1st Sunday of November at 2:00 AM EDT (06:00 UTC). */
+function nthSundayUTC(year, monthIndex, nth) {
+  var first = new Date(Date.UTC(year, monthIndex, 1)).getUTCDay();
+  return 1 + ((7 - first) % 7) + (nth - 1) * 7;
+}
+
+function easternOffsetHours(ms) {
+  var y = new Date(ms).getUTCFullYear();
+  var dstStart = Date.UTC(y, 2, nthSundayUTC(y, 2, 2), 7, 0, 0);
+  var dstEnd = Date.UTC(y, 10, nthSundayUTC(y, 10, 1), 6, 0, 0);
+  return (ms >= dstStart && ms < dstEnd) ? -4 : -5;
+}
+
+function etParts(ms) {
+  var d = new Date(ms + easternOffsetHours(ms) * 3600000);
+  var year = d.getUTCFullYear();
+  var month = d.getUTCMonth() + 1;
+  var day = d.getUTCDate();
+  return {
+    today: year + "-" + pad2(month) + "-" + pad2(day),
+    mmddyyyy: pad2(month) + "/" + pad2(day) + "/" + year,
+    hhmm: pad2(d.getUTCHours()) + ":" + pad2(d.getUTCMinutes()),
+    y: year, m: month, d: day
+  };
+}
+const ET = etParts(NOW);
+
+function fatal(msg) { var e = new Error(msg); e.fatal = true; throw e; }
+
+function countyOf(city) {
+  var c = String(city || "").toUpperCase().replace(/\s+/g, " ").trim();
+  if (!c) return "";
+  if (SUMMIT.has(c)) return "summit";
+  if (STARK.has(c)) return "stark";
+  if (CUYAHOGA.has(c)) return "cuyahoga";
+  var base = c.replace(/ (TOWNSHIP|TWP)$/, "");
+  if (SUMMIT.has(base)) return "summit";
+  if (STARK.has(base)) return "stark";
+  if (CUYAHOGA.has(base)) return "cuyahoga";
+  return "";
+}
+
+function msgFor(o) {
+  var c = countyOf(o.city);
+  var link = (c === "summit" || c === "stark") ? LINKS.summit : (c === "cuyahoga" ? LINKS.cuyahoga : null);
+  var cta = link
+    ? ("Please click the link to schedule, or text me a convenient time. " + link)
+    : "Please text me back a convenient time to schedule.";
+  return "Property: " + o.address + ", " + o.city + "\n\n" +
+    "Hi, I'm Matt Leavitt, working with USAA Insurance to schedule your homeowner's insurance photos. " +
+    "I'll photograph your kitchen, bathrooms, living room, basement mechanical, and home exterior. " +
+    "No bedrooms. It takes 5-10 minutes. " + cta + " Thanks, Matt.";
+}
+
+function digitsOf(p) {
+  var d = String(p || "").replace(/\D/g, "");
+  if (d.length === 11 && d.charAt(0) === "1") d = d.slice(1);
+  return d.length === 10 ? d : "";
+}
+
+function parseRow(t) {
+  var idm = t.match(/Order ID:\s*(\d+)/);
+  var atm = t.match(/Attempts:\s*(\d+)/);
+  var addr = t.match(/Address:\s*(.+?),\s*([A-Za-z .'\-]+?)\s+OH\s+(\d{5})/);
+  var ph = t.match(/Phone:\s*(.*?)\s*Alt Phone:/);
+  return {
+    id: idm ? idm[1] : "",
+    attempts: atm ? parseInt(atm[1], 10) : 0,
+    address: addr ? addr[1].trim() : "",
+    city: addr ? addr[2].trim() : "",
+    zip: addr ? addr[3] : "",
+    phone: ph ? ph[1].trim() : "",
+    dnt: /DO NOT TEXT/i.test(t)
+  };
+}
+
+/* ---------- page-side functions (stringified into the page) ---------- */
+
+function p_queueRows() {
+  var rows = Array.prototype.slice.call(document.querySelectorAll("table tr")).filter(function (tr) {
+    return /Order ID:/.test(tr.innerText);
+  });
+  return rows.map(function (tr) { return tr.innerText; });
+}
+
+function p_readThread() {
+  var items = Array.prototype.slice.call(document.querySelectorAll("gv-message-item"));
+  var out = items.map(function (el) {
+    var t = (el.innerText || "").replace(/\s+/g, " ").trim();
+    var full = (t.match(/(?:January|February|March|April|May|June|July|August|September|October|November|December) \d{1,2} \d{4}, \d{1,2}:\d{2}\s*[AP]M/) || [])[0] || "";
+    return { fromMe: /Message from you/i.test(t), full: full, text: t.slice(0, 1500) };
+  });
+  return { n: out.length, items: out };
+}
+
+function p_threadList() {
+  var lis = Array.prototype.slice.call(document.querySelectorAll("li.list-item"));
+  var dateRe = /(?:Sun|Mon|Tue|Wed|Thu|Fri|Sat)[a-z]*,\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2}\s+\d{4}/;
+  return lis.map(function (li) {
+    var t = (li.innerText || "").replace(/\s+/g, " ").trim();
+    var dm = t.match(dateRe);
+    /* Google Voice wraps the phone numbers in directional isolates (U+202A..). */
+    var head = (dm ? t.slice(0, dm.index) : t).replace(/[\u202a-\u202e\u2066-\u2069]/g, "");
+    var pm = head.match(/\(?(\d{3})\)?[^\d]{0,4}(\d{3})[^\d]{0,4}(\d{4})/);
+    var body = head.replace(/^person\s+/, "");
+    body = body.replace(/^\(?\d{3}\)?[^\d]{0,4}\d{3}[^\d]{0,4}\d{4}\s*/, "");
+    body = body.replace(/^\(?\d{3}\)?[^\d]{0,4}\d{3}[^\d]{0,4}\d{4}\s*/, "");
+    body = body.replace(/^[.\s]+/, "");
+    return {
+      phone: pm ? pm[1] + pm[2] + pm[3] : "",
+      when: dm ? dm[0] : "",
+      body: body.slice(0, 240),
+      outbound: /^You:\s*/i.test(body)
+    };
+  });
+}
+
+function p_setMsg(txt) {
+  var ta = document.querySelector('textarea[aria-label="Text message"]');
+  if (!ta) return { ok: false, reason: "no-textarea" };
+  var setter = Object.getOwnPropertyDescriptor(window.HTMLTextAreaElement.prototype, "value").set;
+  setter.call(ta, txt);
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  ta.dispatchEvent(new Event("change", { bubbles: true }));
+  return { ok: true, len: ta.value.length };
+}
+
+function p_clickSend() {
+  var els = Array.prototype.slice.call(document.querySelectorAll('[aria-label="Send message"]'));
+  for (var i = 0; i < els.length; i++) {
+    if (!els[i].disabled) { els[i].click(); return { ok: true }; }
+  }
+  return { ok: false, reason: els.length ? "disabled" : "no-button" };
+}
+
+function p_clickNew() {
+  var els = Array.prototype.slice.call(document.querySelectorAll('[role="button"],button'));
+  for (var i = 0; i < els.length; i++) {
+    if (/Send new message/i.test(els[i].getAttribute("aria-label") || "")) {
+      els[i].click();
+      return true;
+    }
+  }
+  return false;
+}
+
+function p_clickSendTo() {
+  var b = document.querySelector(".cdk-overlay-pane button.send-to-button") ||
+          document.querySelector("button.send-to-button") ||
+          document.querySelector(".send-to-button");
+  if (!b) return false;
+  b.click();
+  return true;
+}
+
+function p_verifyLast() {
+  var items = document.querySelectorAll("gv-message-item");
+  if (!items.length) return { n: 0, lastMe: false };
+  var el = items[items.length - 1];
+  var t = el.innerText || "";
+  return { n: items.length, lastMe: /Message from you/i.test(t), snippet: t.replace(/\s+/g, " ").slice(0, 80) };
+}
+
+function p_setLog() {
+  function set(id, v) {
+    var e = document.getElementById(id);
+    if (!e) return false;
+    e.value = v;
+    e.dispatchEvent(new Event("input", { bubbles: true }));
+    e.dispatchEvent(new Event("change", { bubbles: true }));
+    return true;
+  }
+  set("Att_PhType", "1");
+  set("Att_PhAttempt", "2");
+  set("Att_PhAttemptText", "Text message");
+  set("Att_PhResult", "3");
+  set("notes", "Left message.");
+  var b = document.getElementById("rlSubmit");
+  if (b) b.click();
+  return true;
+}
+
+function p_setComment(txt) {
+  var ta = document.querySelector("#commentsTa");
+  if (!ta) return false;
+  ta.value = txt;
+  ta.dispatchEvent(new Event("input", { bubbles: true }));
+  ta.dispatchEvent(new Event("change", { bubbles: true }));
+  return ta.value.length;
+}
+
+function p_setClose(dateStr) {
+  var cc = document.querySelector('[name="completioncode"]');
+  if (!cc) return { ok: false, reason: "no-completioncode" };
+  cc.value = "3";
+  cc.dispatchEvent(new Event("change", { bubbles: true }));
+  cc.dispatchEvent(new Event("input", { bubbles: true }));
+  var di = document.querySelector('[name="dateinspected"]');
+  if (di) {
+    di.value = dateStr;
+    di.dispatchEvent(new Event("input", { bubbles: true }));
+    di.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  var subs = Array.prototype.slice.call(document.querySelectorAll('input[name="submit1"]'));
+  var b = null;
+  for (var i = 0; i < subs.length; i++) {
+    if (subs[i].value === "Submit") { b = subs[i]; break; }
+  }
+  if (!b) return { ok: false, reason: "no-submit-button" };
+  b.click();
+  return { ok: true };
+}
+
+function p_fillLogin(u, p) {
+  function setv(el, v) {
+    var d = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(el), "value");
+    if (d && d.set) d.set.call(el, v); else el.value = v;
+    el.dispatchEvent(new Event("input", { bubbles: true }));
+    el.dispatchEvent(new Event("change", { bubbles: true }));
+  }
+  var un = document.getElementById("username") || document.querySelector('input[name="username"]');
+  var pw = document.querySelector('input[name="password"]');
+  if (!un || !pw) return { ok: false, reason: "no-fields" };
+  setv(un, u);
+  setv(pw, p);
+  var f = un.form || pw.form;
+  var b = f && (f.querySelector('input[type="submit"]') || f.querySelector('button[type="submit"]'));
+  if (b) { b.click(); return { ok: true, via: "click" }; }
+  if (f) { f.submit(); return { ok: true, via: "submit" }; }
+  return { ok: false, reason: "no-submit" };
+}
+
+/* ---------- tool helpers ---------- */
+
+async function ev(tab, script) {
+  var r = await tools.browser.evaluate({ tabID: tab, script: script });
+  return r ? r.value : undefined;
+}
+
+async function evF(tab, frame, script) {
+  var r = await tools.browser.evaluate({ tabID: tab, frameID: frame, script: script });
+  return r ? r.value : undefined;
+}
+
+async function w(tab, ms) {
+  var cap = Math.min(ms, remainingMs() - 2000);
+  if (cap < 50) return;
+  try { await tools.browser.wait({ tabID: tab, delayMs: cap }); } catch (e) {}
+}
+
+async function nav(tab, url) {
+  await tools.browser.navigate({ tabID: tab, url: url });
+}
+
+/* Login must fit inside the 30 s run, so every step polls instead of sleeping
+ * for a fixed time and bails out early if the clock runs low. */
+async function loginNiis(tab) {
+  if (!NIIS_USER || !NIIS_PASS) return { ok: false, stage: "no-credentials" };
+  await nav(tab, "https://nationalis.com/login.cfm");
+
+  var ready = false;
+  for (var i = 0; i < 10 && remainingMs() > 17000; i++) {
+    var has = false;
+    try { has = await ev(tab, "!!(document.getElementById('username') && document.querySelector('input[name=password]'))"); } catch (e) {}
+    if (has) { ready = true; break; }
+    await w(tab, 400);
+  }
+  if (!ready) return { ok: false, stage: "form" };
+
+  var r = null;
+  try {
+    r = await ev(tab, "(" + p_fillLogin.toString() + ")(" +
+      JSON.stringify(NIIS_USER) + "," + JSON.stringify(NIIS_PASS) + ")");
+  } catch (e) {
+    return { ok: false, stage: "fill", err: String(e && e.message ? e.message : e) };
+  }
+  if (!r || !r.ok) return { ok: false, stage: "fill", reason: r ? r.reason : "?" };
+
+  var off = false, href = "";
+  for (var j = 0; j < 12 && remainingMs() > 12000; j++) {
+    await w(tab, 400);
+    try { href = String(await ev(tab, "location.href")); } catch (e) {}
+    if (href && !/login\.cfm/i.test(href)) { off = true; break; }
+  }
+  if (!off) return { ok: false, stage: "rejected", href: href };
+
+  /* A fresh login is sometimes bounced to calendar/index.cfm instead of the
+   * queue, so give the queue URL two tries before declaring failure. */
+  var st = null;
+  for (var k = 0; k < 2; k++) {
+    await nav(tab, NIIS_BASE + "/calendar/schedAppts.cfm");
+    st = await waitForQueue(tab, clampWait(k === 0 ? 6500 : 4500, 3500));
+    if (st.login) return { ok: false, stage: "rejected", href: String(st.href) };
+    if (st.loaded) return { ok: true, href: String(st.href) };
+  }
+  return { ok: false, stage: "queue", href: String(st ? st.href : "") };
+}
+
+/* Background tabs can render late, so poll for the queue instead of trusting a
+ * fixed wait. The page always prints "Appointments to Schedule = N". */
+async function waitForQueue(tab, maxMs) {
+  var waited = 0, max = maxMs || 20000;
+  var last = { loaded: false, login: false, total: null, href: "" };
+  while (waited <= max) {
+    var p = null;
+    try {
+      p = await ev(tab, "(() => { var b = document.body ? document.body.innerText : ''; " +
+        "var m = b.match(/Appointments to Schedule\\s*=\\s*(\\d+)/i); " +
+        "return { href: location.href, login: /login\\.cfm/i.test(location.href) || /Forgot Password|Please Log In/i.test(b), " +
+        "loaded: !!(m || /Order ID:/.test(b)), total: m ? parseInt(m[1], 10) : null }; })()");
+    } catch (e) {}
+    if (p) { last = p; if (p.login || p.loaded) return p; }
+    await w(tab, 1000);
+    waited += 1000;
+  }
+  return last;
+}
+
+async function waitForGv(tab, maxMs) {
+  var waited = 0, max = maxMs || 12000;
+  while (waited <= max) {
+    var b = "";
+    try { b = await ev(tab, "document.body ? document.body.innerText.slice(0,1200) : ''"); } catch (e) {}
+    if (/Send new message/i.test(String(b))) return true;
+    await w(tab, 600);
+    waited += 600;
+  }
+  return false;
+}
+
+async function acceptDialogs(tab, limit) {
+  var n = 0;
+  var seen = [];
+  while (n < (limit || 2)) {
+    var d = null;
+    try { d = (await tools.browser.dialog({ tabID: tab, action: "get" })).dialog; } catch (e) {}
+    if (!d) break;
+    seen.push(String(d.message || "").slice(0, 80));
+    try { await tools.browser.dialog({ tabID: tab, action: "accept" }); } catch (e) {}
+    n++;
+    await w(tab, 1200);
+  }
+  return seen;
+}
+
+async function sendExistingThread(gvTab, digits, message) {
+  var r = await ev(gvTab, "(" + p_setMsg.toString() + ")(" + JSON.stringify(message) + ")");
+  if (!r || !r.ok) return { ok: false, err: "set-textarea" };
+  await w(gvTab, 500);
+  var c = await ev(gvTab, "(" + p_clickSend.toString() + ")()");
+  if (!c || !c.ok) return { ok: false, err: "send:" + (c ? c.reason : "?") };
+  await w(gvTab, 2000);
+  var v = await ev(gvTab, "(" + p_verifyLast.toString() + ")()");
+  return { ok: !!(v && v.lastMe), verified: v };
+}
+
+async function sendNewThread(gvTab, digits, message) {
+  await nav(gvTab, "https://voice.google.com/u/0/messages");
+  await w(gvTab, 2600);
+  var opened = await ev(gvTab, "(" + p_clickNew.toString() + ")()");
+  if (!opened) return { ok: false, err: "no-new-message" };
+  await w(gvTab, 1300);
+  var snap = await tools.browser.snapshot({ tabID: gvTab, interactive: true, maxChars: 30000 });
+  var m = snap.content.match(/@?(e\d+)\s+\[textbox\]\s+"(?:Type a name or phone number|Enter a name or phone number)"/i);
+  if (!m) return { ok: false, err: "no-recipient-input" };
+  await tools.browser.fill({ tabID: gvTab, ref: "@" + m[1], text: digits });
+  await w(gvTab, 1500);
+  var chip = await ev(gvTab, "(" + p_clickSendTo.toString() + ")()");
+  if (!chip) return { ok: false, err: "no-send-to-button" };
+  await w(gvTab, 1000);
+  var r = await ev(gvTab, "(" + p_setMsg.toString() + ")(" + JSON.stringify(message) + ")");
+  if (!r || !r.ok) return { ok: false, err: "set-textarea" };
+  await w(gvTab, 400);
+  var c = await ev(gvTab, "(" + p_clickSend.toString() + ")()");
+  if (!c || !c.ok) return { ok: false, err: "send:" + (c ? c.reason : "?") };
+  await w(gvTab, 2200);
+  var v = await ev(gvTab, "(" + p_verifyLast.toString() + ")()");
+  return { ok: !!(v && v.lastMe), verified: v };
+}
+
+/* Telegram Bot API over Code Mode fetch. Returns the result payload or null;
+ * never throws, so alerting/command code can treat it as best-effort. */
+async function tgApi(method, params) {
+  if (!TG_TOKEN) return null;
+  try {
+    var r = await fetch("https://api.telegram.org/bot" + TG_TOKEN + "/" + method, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(params || {})
+    });
+    var j = await r.json();
+    return (j && j.ok) ? j.result : null;
+  } catch (e) { return null; }
+}
+async function tgSend(chatId, text) {
+  var res = await tgApi("sendMessage", { chat_id: chatId, text: String(text || "").slice(0, 4000) });
+  return !!res;
+}
+
+/* Best-effort attention alerts: Telegram chats first (fast), then SMS numbers
+ * in order. Never throws, never fires in dry mode or while alerts are off,
+ * and only while the run still has budget. Returns true when at least one
+ * recipient got a verified copy (callers mark dedupe state only then). */
+async function maybeNotify(lines) {
+  if (DRY || !lines.length) return false;
+  if (ST.alertsOff || peer.alertsOff) return false;
+  var msg = "NIIS bot needs your attention (" + ET.hhmm + " ET):\n" + lines.slice(0, 6).join("\n") + "\nDetails are in your NIIS session chat.";
+  var anyOk = false;
+  for (var ci = 0; ci < TG_CHATS.length; ci++) {
+    if (!canStart(4000)) break;
+    if (await tgSend(TG_CHATS[ci], msg)) anyOk = true;
+  }
+  for (var ni = 0; ni < NOTIFY_PHONES.length; ni++) {
+    if (!canStart(9000)) break;
+    var phone = NOTIFY_PHONES[ni];
+    try {
+      var th = await readThreadCached(gvTab, phone);
+      var res = (th.items.length === 0)
+        ? await sendNewThread(gvTab, phone, msg)
+        : await sendExistingThread(gvTab, phone, msg);
+      if (res && res.ok) anyOk = true;
+    } catch (e) { /* best-effort per recipient */ }
+  }
+  return anyOk;
+}
+
+async function logAttempt(niisTab, id) {
+  await nav(niisTab, NIIS_BASE + "/calendar/logAttempt.cfm?oid=" + id);
+  await w(niisTab, 1000);
+  try { await ev(niisTab, "(" + p_setLog.toString() + ")()"); } catch (e) {}
+  await w(niisTab, 1900);
+  await acceptDialogs(niisTab, 1);
+  /* the form may close itself; make sure we still have a usable NIIS tab */
+  var alive = true;
+  try { await ev(niisTab, "1"); } catch (e) { alive = false; }
+  if (alive) return { ok: true, tab: niisTab };
+  try {
+    var nt = await tools.browser.tabs.open({ url: NIIS_BASE + "/calendar/schedAppts.cfm", focus: false });
+    await w(nt.id, 1400);
+    return { ok: true, tab: nt.id, reopened: true };
+  } catch (e) {
+    return { ok: true, tab: niisTab };
+  }
+}
+
+async function readRecordLog(niisTab, id) {
+  await nav(niisTab, NIIS_BASE + "/recordlog/index.cfm?id=" + id + "&appt=0");
+  await w(niisTab, 1300);
+  var txt = "";
+  try { txt = await ev(niisTab, "document.body.innerText"); } catch (e) { return { ok: false }; }
+  var rows = [];
+  var re = /(\d{2}\/\d{2}\/\d{4}\s+\d{1,2}:\d{2}\s*[AP]M)\s+([^\t\n]+?)\s+\((\d+)\)/g;
+  var m;
+  while ((m = re.exec(txt)) !== null) {
+    rows.push({ date: m[1], user: m[2].trim(), code: parseInt(m[3], 10) });
+  }
+  var codes = rows.map(function (r) { return r.code; });
+  var total106 = 0, last63 = -1, i;
+  for (i = 0; i < codes.length; i++) {
+    if (codes[i] === 106) total106++;
+    if (codes[i] === 63) last63 = i;
+  }
+  var after63 = 0;
+  if (last63 >= 0) {
+    for (i = last63 + 1; i < codes.length; i++) if (codes[i] === 106) after63++;
+  }
+  return {
+    ok: rows.length > 0,
+    total106: total106,
+    after63: last63 < 0 ? total106 : after63,
+    last63: last63 < 0 ? null : rows[last63].date
+  };
+}
+
+async function closeOrder(niisTab, id) {
+  await nav(niisTab, NIIS_BASE + "/forms/index.cfm?pk=" + id);
+  await w(niisTab, 2600);
+  var fr = await tools.browser.frames({ tabID: niisTab });
+  var frames = fr.frames || [];
+  var main = null, cm = null;
+  for (var i = 0; i < frames.length; i++) {
+    if (frames[i].name === "main") main = frames[i];
+    if (frames[i].name === "comments") cm = frames[i];
+  }
+  if (!main) return { ok: false, err: "no-main-frame" };
+  var comment = "Unable to schedule after 3+ contact attempts (text messages sent, no response). Closing out per client policy.";
+  if (cm) {
+    try { await evF(niisTab, cm.id, "(" + p_setComment.toString() + ")(" + JSON.stringify(comment) + ")"); } catch (e) {}
+  }
+  try {
+    await evF(niisTab, main.id, "(" + p_setClose.toString() + ")(" + JSON.stringify(ET.mmddyyyy) + ")");
+  } catch (e) {}
+  await w(niisTab, 900);
+  var seen = await acceptDialogs(niisTab, 3);
+  var url = "";
+  try { url = await ev(niisTab, "location.href"); } catch (e) {}
+  return { ok: /inspector\.cfm/i.test(String(url)), url: String(url).slice(-40), dialogs: seen };
+}
+
+async function readThread(gvTab, digits) {
+  await nav(gvTab, "https://voice.google.com/u/0/messages?itemId=t.%2B1" + digits);
+  await w(gvTab, 3200);
+  var th = await ev(gvTab, "(" + p_readThread.toString() + ")()");
+  return th && th.items ? th : { n: 0, items: [] };
+}
+
+var threadCache = {};
+async function readThreadCached(gvTab, digits) {
+  if (!Object.prototype.hasOwnProperty.call(threadCache, digits)) {
+    threadCache[digits] = await readThread(gvTab, digits);
+  }
+  return threadCache[digits];
+}
+
+function latestInbound(th) {
+  var lastOut = -1, i;
+  for (i = 0; i < th.items.length; i++) if (th.items[i].fromMe) lastOut = i;
+  var inbound = false;
+  for (i = lastOut + 1; i < th.items.length; i++) {
+    if (!th.items[i].fromMe) { inbound = true; break; }
+  }
+  return { lastOut: lastOut, inbound: inbound };
+}
+
+function findAltNumber(items, ownDigits) {
+  for (var i = 0; i < items.length; i++) {
+    if (items[i].fromMe) continue;
+    var t = items[i].text || "";
+    var re = /\(?\b(\d{3})\)?[-.\s]?(\d{3})[-.\s]?(\d{4})\b/g;
+    var m;
+    while ((m = re.exec(t)) !== null) {
+      var d = m[1] + m[2] + m[3];
+      if (d !== ownDigits && !/^(\d)\1{9}$/.test(d)) return d;
+    }
+  }
+  return "";
+}
+
+/* ---------- Google Calendar + customer reply handling ---------- */
+
+var DOW_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+var MONTH_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+var DAY_NAMES = ["sunday", "monday", "tuesday", "wednesday", "thursday", "friday", "saturday"];
+var MONTH_INDEX = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12 };
+
+function monthIndex(s) { return MONTH_INDEX[String(s || "").slice(0, 3).toLowerCase()] || 0; }
+
+/* Build an instant from Eastern wall-clock parts. */
+function etMs(y, mo, d, hh, mi) {
+  var guess = Date.UTC(y, mo - 1, d, hh, mi);
+  return guess - easternOffsetHours(guess) * 3600000;
+}
+
+function etClock(ms) {
+  var off = easternOffsetHours(ms);
+  var d = new Date(ms + off * 3600000);
+  return {
+    y: d.getUTCFullYear(), m: d.getUTCMonth() + 1, d: d.getUTCDate(),
+    hh: d.getUTCHours(), mi: d.getUTCMinutes(), dow: d.getUTCDay()
+  };
+}
+
+function isoEt(ms) {
+  var c = etClock(ms);
+  var off = easternOffsetHours(ms);
+  var abs = Math.abs(off);
+  return c.y + "-" + pad2(c.m) + "-" + pad2(c.d) + "T" + pad2(c.hh) + ":" + pad2(c.mi) +
+    ":00" + (off < 0 ? "-" : "+") + pad2(abs) + ":00";
+}
+
+function fmtDay(ms) { var c = etClock(ms); return DOW_SHORT[c.dow] + ", " + MONTH_SHORT[c.m - 1] + " " + c.d; }
+function fmtTime(ms) {
+  var c = etClock(ms);
+  var h = c.hh % 12; if (h === 0) h = 12;
+  return h + ":" + pad2(c.mi) + " " + (c.hh < 12 ? "AM" : "PM");
+}
+function addrShort(o) { return String(o.address || "").trim() + (o.city ? ", " + String(o.city).trim() : ""); }
+
+/* A message's metadata date ("December 14 2026, 11:00 AM"). */
+function fullDateMs(full) {
+  var m = String(full || "").match(/\b(January|February|March|April|May|June|July|August|September|October|November|December)\s+(\d{1,2})\s+(\d{4})/);
+  if (!m) return 0;
+  return etMs(parseInt(m[3], 10), monthIndex(m[1]), parseInt(m[2], 10), 0, 0);
+}
+function isTodayEt(ms) {
+  if (!ms) return false;
+  var c = etClock(ms);
+  return c.y === ET.y && c.m === ET.m && c.d === ET.d;
+}
+
+function formBody(obj) {
+  var parts = [];
+  Object.keys(obj).forEach(function (k) { parts.push(encodeURIComponent(k) + "=" + encodeURIComponent(obj[k])); });
+  return parts.join("&");
+}
+
+function reqSignal() {
+  try {
+    if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) return AbortSignal.timeout(6000);
+  } catch (e) {}
+  return undefined;
+}
+
+var gcalTok = null;
+var busyCache = null;
+
+async function gcalToken() {
+  if (gcalTok) return gcalTok;
+  if (!GCAL.clientId || !GCAL.secret || !GCAL.refresh) return null;
+  try {
+    var r = await fetch("https://oauth2.googleapis.com/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: formBody({ client_id: GCAL.clientId, client_secret: GCAL.secret, refresh_token: GCAL.refresh, grant_type: "refresh_token" }),
+      signal: reqSignal()
+    });
+    var j = await r.json();
+    if (r.ok && j.access_token) { gcalTok = j.access_token; return gcalTok; }
+    STATS.errors.push("calendar-auth:" + (j.error || r.status));
+  } catch (e) {
+    STATS.errors.push("calendar-auth:" + String(e && e.message ? e.message : e).slice(0, 40));
+  }
+  return null;
+}
+
+/* Busy intervals, cached for the run. */
+async function gcalBusy(fromMs, toMs) {
+  if (busyCache && busyCache.from <= fromMs && busyCache.to >= toMs) return busyCache.busy;
+  var tok = await gcalToken();
+  if (!tok) return null;
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/freeBusy", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        timeMin: isoEt(fromMs),
+        timeMax: isoEt(toMs),
+        timeZone: "America/New_York",
+        items: [{ id: GCAL.calendar }]
+      }),
+      signal: reqSignal()
+    });
+    var j = await r.json();
+    if (!r.ok) { STATS.errors.push("calendar-busy:" + ((j.error && j.error.status) || r.status)); return null; }
+    var cal = j.calendars && j.calendars[GCAL.calendar];
+    var busy = (cal && cal.busy) ? cal.busy : [];
+    busyCache = { from: fromMs, to: toMs, busy: busy };
+    return busy;
+  } catch (e) {
+    STATS.errors.push("calendar-busy:" + String(e && e.message ? e.message : e).slice(0, 40));
+    return null;
+  }
+}
+
+async function gcalBook(o, startMs) {
+  var tok = await gcalToken();
+  if (!tok) return { ok: false, err: "auth" };
+  var endMs = startMs + VISIT_MIN * 60000;
+  var loc = addrShort(o) + (o.zip ? " " + o.zip : "");
+  var body = {
+    summary: "USAA Inspection - " + (o.address || o.id),
+    location: loc,
+    description: "Order " + o.id + ". Booked from the customer's text reply by the NIIS automation. Phone " + digitsOf(o.phone) + ".",
+    start: { dateTime: isoEt(startMs), timeZone: "America/New_York" },
+    end: { dateTime: isoEt(endMs), timeZone: "America/New_York" }
+  };
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events?sendUpdates=none", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      signal: reqSignal()
+    });
+    var j = await r.json();
+    if (!r.ok) return { ok: false, err: (j.error && j.error.message) || ("http " + r.status) };
+    return { ok: true, id: j.id };
+  } catch (e) {
+    return { ok: false, err: String(e && e.message ? e.message : e).slice(0, 60) };
+  }
+}
+
+/* Orders that already have a booking on the calendar (used by the cold job so
+ * it never re-texts a customer whose reply job booked them). */
+var bookedIdsCache = null;
+async function gcalBookedIds() {
+  if (bookedIdsCache) return bookedIdsCache;
+  var tok = await gcalToken();
+  if (!tok) return null;
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events?singleEvents=true&maxResults=250&fields=" + encodeURIComponent("items(description,status)") +
+      "&timeMin=" + encodeURIComponent(isoEt(NOW - 86400000)) +
+      "&timeMax=" + encodeURIComponent(isoEt(NOW + 120 * 86400000)), {
+      headers: { Authorization: "Bearer " + tok },
+      signal: reqSignal()
+    });
+    var j = await r.json();
+    if (!r.ok) return null;
+    var ids = {};
+    (j.items || []).forEach(function (it) {
+      if (it.status === "cancelled") return;
+      var m = String(it.description || "").match(/\bOrder\s+(\d{5,})/i);
+      if (m) ids[m[1]] = true;
+    });
+    bookedIdsCache = ids;
+    return ids;
+  } catch (e) {
+    return null;
+  }
+}
+
+/* Appointments on the calendar for today (ET), parsed from the event fields
+ * gcalBook stores: summary "USAA Inspection - <address>", location = address,
+ * description contains "Order <id>" and "Phone <digits>". */
+async function gcalTodayAppointments() {
+  var tok = await gcalToken();
+  if (!tok) return null;
+  var dayStart = etMs(ET.y, ET.m, ET.d, 0, 0);
+  var dayEnd = etMs(ET.y, ET.m, ET.d + 1, 0, 0);
+  try {
+    var r = await fetch("https://www.googleapis.com/calendar/v3/calendars/" + encodeURIComponent(GCAL.calendar) +
+      "/events?singleEvents=true&orderBy=startTime&maxResults=50&fields=" +
+      encodeURIComponent("items(id,summary,location,description,start,end,status)") +
+      "&timeMin=" + encodeURIComponent(isoEt(dayStart)) +
+      "&timeMax=" + encodeURIComponent(isoEt(dayEnd)), {
+        headers: { Authorization: "Bearer " + tok },
+        signal: reqSignal()
+      });
+    var j = await r.json();
+    if (!r.ok) {
+      STATS.reminderErrors.push("list:" + ((j.error && j.error.status) || r.status));
+      return null;
+    }
+    var out = [];
+    (j.items || []).forEach(function (it) {
+      if (it.status === "cancelled") return;
+      if (!/^USAA Inspection/i.test(String(it.summary || ""))) return;
+      var om = String(it.description || "").match(/\bOrder\s+(\d{5,})/i);
+      if (!om) return;
+      var pm = String(it.description || "").match(/\bPhone\s+(\d{10})\b/i);
+      var st = it.start && (it.start.dateTime || it.start.date);
+      var ms = st ? Date.parse(st) : NaN;
+      if (!it.id || isNaN(ms)) return;
+      out.push({
+        eventId: it.id,
+        orderId: om[1],
+        phone: pm ? pm[1] : "",
+        start: ms,
+        location: String(it.location || ""),
+        summary: String(it.summary || "")
+      });
+    });
+    return out;
+  } catch (e) {
+    STATS.reminderErrors.push("list:" + String(e && e.message ? e.message : e).slice(0, 40));
+    return null;
+  }
+}
+
+/* Text a day-of reminder once per appointment (state keyed by calendar event id). */
+async function sendAppointmentReminders() {
+  if (DRY || ST.paused) return;
+  var appts = await gcalTodayAppointments();
+  if (!appts || !appts.length) return;
+  for (var i = 0; i < appts.length; i++) {
+    var a = appts[i];
+    var seen = ST.reminders[a.eventId];
+    if (seen && seen.date === ET.today) continue;
+    if (a.start < NOW - 30 * 60000) continue; /* already well past */
+    if (!canStart(12000)) { STATS.reminderErrors.push(a.orderId + ":deferred"); break; }
+    var d = digitsOf(a.phone);
+    if (!d) { STATS.reminderErrors.push(a.orderId + ":no-phone"); continue; }
+    if (ST.optOut[d] || ST.optOut[a.orderId]) continue;
+    if (ST.replies[a.orderId] && ST.replies[a.orderId].action === "optout") continue;
+    var msg = "Reminder: your USAA inspection is today at " + fmtTime(a.start) +
+      (a.location ? " at " + a.location : "") + ". It takes 5-10 minutes. " +
+      "I'll text when I'm on the way. Thanks, Matt Leavitt.";
+    var th = await readThread(gvTab, d);
+    var sres = (th && th.items && th.items.length)
+      ? await sendExistingThread(gvTab, d, msg)
+      : await sendNewThread(gvTab, d, msg);
+    if (!sres || !sres.ok) {
+      STATS.reminderErrors.push(a.orderId + ":text:" + ((sres && sres.err) || "unverified"));
+      continue;
+    }
+    ST.reminders[a.eventId] = {
+      date: ET.today,
+      ts: new Date(NOW).toISOString(),
+      orderId: a.orderId,
+      phone: d,
+      time: fmtTime(a.start)
+    };
+    STATS.reminders.push(a.orderId + " (" + fmtTime(a.start) + ")");
+  }
+}
+
+function busyConflict(busy, s, e) {
+  var pad = TRAVEL_MIN * 60000;
+  for (var i = 0; i < (busy || []).length; i++) {
+    var bs = Date.parse(busy[i].start) - pad;
+    var be = Date.parse(busy[i].end) + pad;
+    if (isNaN(bs) || isNaN(be)) continue;
+    if (s < be && e > bs) return true;
+  }
+  return false;
+}
+
+function validSlot(ms) {
+  if (!ms || isNaN(ms)) return false;
+  if (ms < NOW + LEAD_MIN * 60000) return false;
+  var c = etClock(ms);
+  if (c.dow !== 2 && c.dow !== 4) return false;
+  if (c.mi !== 0 && c.mi !== 30) return false;
+  var mins = c.hh * 60 + c.mi;
+  return mins >= 9 * 60 && mins + VISIT_MIN <= 17 * 60;
+}
+
+/* Up to `limit` open Tue/Thu slots inside [fromMs, toMs]. */
+function openSlots(busy, fromMs, toMs, limit, perDay) {
+  var maxPerDay = perDay || 1;
+  var out = [];
+  var start = etClock(fromMs);
+  var base = Date.UTC(start.y, start.m - 1, start.d);
+  for (var i = 0; i <= SLOT_HORIZON_DAYS && out.length < limit; i++) {
+    var cd = new Date(base + i * 86400000);
+    var y = cd.getUTCFullYear(), mo = cd.getUTCMonth() + 1, dd = cd.getUTCDate(), dow = cd.getUTCDay();
+    if (dow !== 2 && dow !== 4) continue;
+    var picks = 0;
+    for (var block = 9 * 60; block + VISIT_MIN <= 17 * 60; block += 30) {
+      var s = etMs(y, mo, dd, Math.floor(block / 60), block % 60);
+      if (s < fromMs) continue;
+      if (s > toMs) return out;
+      if (s < NOW + LEAD_MIN * 60000) continue;
+      var tooClose = false;
+      for (var k = 0; k < out.length; k++) {
+        if (Math.abs(out[k] - s) < 3600000) { tooClose = true; break; }
+      }
+      if (tooClose) continue;
+      if (busyConflict(busy || [], s, s + VISIT_MIN * 60000)) continue;
+      out.push(s);
+      picks++;
+      if (out.length >= limit) return out;
+      if (picks >= maxPerDay) break;
+    }
+  }
+  return out;
+}
+
+function proposalText(o, slots) {
+  var lines = [];
+  for (var i = 0; i < slots.length; i++) {
+    lines.push((i + 1) + ") " + fmtDay(slots[i]) + " at " + fmtTime(slots[i]));
+  }
+  return "This is Matt Leavitt with USAA. I can stop by " + addrShort(o) + " on:\n" +
+    lines.join("\n") +
+    "\nReply with the number or another time that works and I'll confirm. It takes 5-10 minutes.";
+}
+
+function confirmText(o, ms) {
+  return "You're confirmed for " + fmtDay(ms) + " at " + fmtTime(ms) + " at " + addrShort(o) + ". " +
+    "It takes 5-10 minutes. I'll text when I'm on the way. Thanks, Matt Leavitt.";
+}
+
+function cleanInboundText(item) {
+  var t = String(item.text || "");
+  t = t.replace(/^Message from you,\s*/i, "");
+  t = t.replace(/^.*?Message from\s+[^,]{1,40},\s*/i, "");
+  if (item.full) {
+    var i = t.indexOf(item.full);
+    if (i > 0) {
+      /* The rendered text repeats the weekday right before the full date. */
+      var head = t.slice(0, i);
+      var m = head.match(/^(.*?)[,.]?\s*((?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday)[a-z]*)\s*,?\s*$/i);
+      if (m && m[1].trim()) head = m[1];
+      t = head;
+    }
+  }
+  return t.replace(/\s*more_vert\s*$/i, "").replace(/[\s,.;:]+$/, "").replace(/\s+/g, " ").trim();
+}
+
+/* Best-effort read of what day/time the customer asked for. */
+function parseWhen(raw, nowMs) {
+  var now = etClock(nowMs);
+  var t = " " + String(raw || "").toLowerCase()
+    .replace(/[\u202a-\u202e\u2066-\u2069]/g, " ")
+    .replace(/[^a-z0-9:/. ]+/g, " ")
+    .replace(/\s+/g, " ") + " ";
+  var out = { earliest: 0, latest: 0, date: null, time: null, dayName: null, ordinal: null };
+
+  /* "after the first of the year" and friends mean not before January. */
+  if (/\b(first of the year|new year|new years|next year|after the holidays|after the holidays|after christmas|after december|beginning of the year|in january|for january)\b/.test(t)) {
+    out.earliest = etMs(now.y + 1, 1, 1, 0, 0);
+  }
+
+  var mon = "(january|february|march|april|may|june|july|august|september|october|november|december|jan|feb|mar|apr|jun|jul|aug|sep|sept|oct|nov|dec)";
+
+  var md = t.match(new RegExp("\\b" + mon + "\\s+(\\d{1,2})(?:st|nd|rd|th)?\\b"));
+  if (md) {
+    var mi = monthIndex(md[1]), dd = parseInt(md[2], 10);
+    if (mi >= 1 && dd >= 1 && dd <= 31) {
+      var yy = now.y + ((mi < now.m || (mi === now.m && dd < now.d)) ? 1 : 0);
+      out.date = { y: yy, m: mi, d: dd };
+      out.earliest = etMs(yy, mi, dd, 0, 0);
+      out.latest = out.earliest + 86400000;
+    }
+  } else {
+    var nd = t.match(/\b(\d{1,2})\/(\d{1,2})(?:\/(\d{2,4}))?\b/);
+    if (nd) {
+      var mm = parseInt(nd[1], 10), d2 = parseInt(nd[2], 10);
+      var y2 = nd[3] ? parseInt(nd[3], 10) : now.y;
+      if (y2 < 100) y2 += 2000;
+      if (mm >= 1 && mm <= 12 && d2 >= 1 && d2 <= 31) {
+        if (!nd[3] && (mm < now.m || (mm === now.m && d2 < now.d))) y2 = now.y + 1;
+        out.date = { y: y2, m: mm, d: d2 };
+        out.earliest = etMs(y2, mm, d2, 0, 0);
+        out.latest = out.earliest + 86400000;
+      }
+    }
+    if (!out.date) {
+      var mo = t.match(new RegExp("\\b(?:in|during|for)\\s+" + mon + "\\b"));
+      if (mo) {
+        var mi2 = monthIndex(mo[1]);
+        var y3 = now.y + (mi2 < now.m ? 1 : 0);
+        out.earliest = etMs(y3, mi2, 1, 0, 0);
+        out.latest = etMs(y3, mi2 + 1, 1, 0, 0);
+      }
+    }
+  }
+
+  var dm = t.match(/\b(?:next |this |coming )?(sunday|monday|tuesday|wednesday|thursday|friday|saturday)\b/);
+  if (dm) out.dayName = DAY_NAMES.indexOf(dm[1]);
+
+  var tm = t.match(/\b(\d{1,2})(?::(\d{2}))?\s*(am|pm)\b/);
+  if (tm) {
+    var hh = parseInt(tm[1], 10) % 12;
+    if (tm[3] === "pm") hh += 12;
+    out.time = { hh: hh, mi: tm[2] ? parseInt(tm[2], 10) : 0 };
+  } else if (/\bnoon\b/.test(t)) {
+    out.time = { hh: 12, mi: 0 };
+  } else {
+    var at = t.match(/\bat\s+(\d{1,2})(?::(\d{2}))?\b/);
+    if (at) {
+      var h2 = parseInt(at[1], 10);
+      if (h2 >= 1 && h2 <= 7) h2 += 12;
+      out.time = { hh: h2, mi: at[2] ? parseInt(at[2], 10) : 0 };
+    }
+  }
+
+  if (!out.date && out.dayName != null) {
+    var todayMid = etMs(now.y, now.m, now.d, 0, 0);
+    var delta = (out.dayName - now.dow + 7) % 7;
+    if (delta === 0) delta = 7;
+    var c = etClock(todayMid + delta * 86400000);
+    out.date = { y: c.y, m: c.m, d: c.d };
+    out.earliest = etMs(c.y, c.m, c.d, 0, 0);
+    out.latest = out.earliest + 86400000;
+  }
+
+  if (!out.date && !out.earliest && /\bnext week\b/.test(t)) {
+    var toMon = ((1 - now.dow + 7) % 7) || 7;
+    out.earliest = etMs(now.y, now.m, now.d, 0, 0) + toMon * 86400000;
+    out.latest = out.earliest + 7 * 86400000;
+  }
+
+  var bareChoice = String(raw || "").trim().match(/^(?:option\s*|number\s*|#\s*)?([123])(?:\s*(?:works|please|is fine|good|ok|okay))?\s*[.!?]*$/i);
+  if (bareChoice) out.ordinal = parseInt(bareChoice[1], 10) - 1;
+  else if (/\b(first one|option 1|number 1)\b/.test(t)) out.ordinal = 0;
+  else if (/\b(second one|option 2|number 2)\b/.test(t)) out.ordinal = 1;
+  else if (/\b(third one|option 3|number 3)\b/.test(t)) out.ordinal = 2;
+
+  return out;
+}
+
+/* If we already offered times, prefer a choice from that list. */
+function pickProposed(rec, norm, parsed) {
+  var slots = (rec && rec.slots) ? rec.slots.map(function (s) { return Date.parse(s); }) : [];
+  slots = slots.filter(function (ms) { return !isNaN(ms); });
+  if (!slots.length) return null;
+
+  if (parsed.ordinal != null && slots[parsed.ordinal] != null) return slots[parsed.ordinal];
+
+  if (parsed.dayName != null && parsed.time) {
+    var matches = slots.filter(function (ms) {
+      var c = etClock(ms);
+      return c.dow === parsed.dayName && c.hh === parsed.time.hh && c.mi === parsed.time.mi;
+    });
+    if (matches.length === 1) return matches[0];
+  }
+  if (parsed.date && parsed.time) {
+    for (var i = 0; i < slots.length; i++) {
+      var c2 = etClock(slots[i]);
+      if (c2.y === parsed.date.y && c2.m === parsed.date.m && c2.d === parsed.date.d) return slots[i];
+    }
+  }
+  if (parsed.dayName != null) {
+    var dm = slots.filter(function (ms) { return etClock(ms).dow === parsed.dayName; });
+    if (dm.length && etClock(dm[0]).d === etClock(dm[dm.length - 1]).d) return dm[0];
+  }
+  if (/\b(yes|works|work for me|sounds good|perfect|that works|ok|okay|sure|book it|let's do it)\b/.test(norm) && slots.length === 1) {
+    return slots[0];
+  }
+  return null;
+}
+
+/* Answer one unanswered customer message: book a named free time, otherwise
+ * offer real open slots. Returns an action the caller turns into a report line. */
+async function handleReply(o, th, stt) {
+  var inbox = th.items.slice(stt.lastOut + 1).filter(function (x) { return !x.fromMe; });
+  var last = inbox[inbox.length - 1];
+  if (!last) return { action: "skip" };
+
+  var raw = cleanInboundText(last);
+  if (!raw) return { action: "skip" };
+  var key = String(last.full || "") + "|" + raw.slice(0, 60);
+  var rec = ST.replies[o.id] || {};
+  if (rec.key === key) return { action: "already", rec: rec };
+
+  var norm = " " + raw.toLowerCase().replace(/[^a-z0-9:. ]+/g, " ").replace(/\s+/g, " ") + " ";
+
+  function remember(action, extra) {
+    rec.key = key;
+    rec.action = action;
+    rec.at = new Date(NOW).toISOString();
+    rec.text = raw.slice(0, 200);
+    if (extra) Object.keys(extra).forEach(function (k) { rec[k] = extra[k]; });
+    ST.replies[o.id] = rec;
+  }
+
+  if (/\b(unsubscribe|remove me|do not text|don t text|no more texts|no more messages|stop texting|stop text|stop messaging|stop sending (me )?(texts|messages))\b/.test(norm) ||
+      /(^|\s)(please\s+)?stop(\s+please)?\s*[.!]*\s*$/.test(norm)) {
+    ST.optOut[digitsOf(o.phone) || o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    remember("optout");
+    return { action: "optout", raw: raw };
+  }
+
+  /* Already on the calendar - a new message is a change request, so leave it to Matt. */
+  if (rec.booked) {
+    remember("booked-manual");
+    return { action: "manual", raw: raw };
+  }
+
+  var choiceReply = !!(rec && rec.slots && rec.slots.length) &&
+    /^(?:option\s*|number\s*|#\s*)?[123](?:\s*(?:works|please|is fine|good|ok|okay))?\s*[.!?]*$/i.test(String(raw || "").trim());
+  var wants = choiceReply || /\b(schedul|appointment|appt|available|availability|come by|come out|come over|stop by|visit|inspect|photos?|morning|afternoon|noon|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december)\b/.test(norm) ||
+    /\b\d{1,2}(:\d{2})?\s*(am|pm)\b/.test(norm);
+  var negative = /\b(not interested|no thanks|no thank you|sold|already (booked|scheduled|done|completed|handled)|cancel|wrong number)\b/.test(norm);
+  if (!wants || negative) {
+    remember("manual");
+    return { action: "manual", raw: raw };
+  }
+
+  var parsed = parseWhen(raw, NOW);
+  var startMs = pickProposed(rec, norm, parsed);
+  if (startMs == null && parsed.date && parsed.time) {
+    startMs = etMs(parsed.date.y, parsed.date.m, parsed.date.d, parsed.time.hh, parsed.time.mi);
+  }
+
+  if (startMs != null && validSlot(startMs)) {
+    var busy = await gcalBusy(startMs - 3600000, startMs + 3600000);
+    if (busy == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
+    if (!busyConflict(busy, startMs, startMs + VISIT_MIN * 60000)) {
+      if (DRY) { remember("dry-book", { slots: [isoEt(startMs)] }); return { action: "dry-book", start: startMs, raw: raw }; }
+      var bk = await gcalBook(o, startMs);
+      if (!bk.ok) { remember("error", { err: "book:" + bk.err }); return { action: "error", note: "book:" + bk.err, raw: raw }; }
+      var sr = await sendExistingThread(gvTab, digitsOf(o.phone), confirmText(o, startMs));
+      remember("booked", { booked: { id: bk.id, start: isoEt(startMs) }, slots: [isoEt(startMs)], textOk: !!(sr && sr.ok) });
+      return { action: "booked", start: startMs, textOk: !!(sr && sr.ok), eventId: bk.id, raw: raw };
+    }
+    /* named time is taken - offer fresh options instead */
+  }
+
+  var fromMs = Math.max(parsed.earliest || 0, NOW + LEAD_MIN * 60000);
+  var toMs = parsed.latest && parsed.latest > fromMs ? parsed.latest : fromMs + 21 * 86400000;
+  var perDay = 1;
+  if (parsed.date && !parsed.time) { perDay = 2; if (toMs < fromMs + 86400000) toMs = fromMs + 86400000; }
+
+  var busy2 = await gcalBusy(fromMs, toMs + 86400000);
+  if (busy2 == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
+  var want = /\bmorning\b/.test(norm) ? "am" : (/\bafternoon\b/.test(norm) ? "pm" : "");
+  var rawSlots = openSlots(busy2, fromMs, toMs, want ? 8 : 3, perDay);
+  var slots = rawSlots;
+  if (want) {
+    slots = rawSlots.filter(function (ms) {
+      var c = etClock(ms);
+      return want === "am" ? c.hh < 12 : c.hh >= 12;
+    }).slice(0, 3);
+    if (!slots.length) slots = rawSlots.slice(0, 3);
+  }
+
+  if (!slots.length) {
+    var f2 = Math.max(toMs, NOW + LEAD_MIN * 60000);
+    var t2 = f2 + 21 * 86400000;
+    var busy3 = await gcalBusy(f2, t2 + 86400000);
+    if (busy3 != null) slots = openSlots(busy3, f2, t2, 3, 1);
+  }
+  if (!slots.length) { remember("error", { err: "no-open-slots" }); return { action: "error", note: "no-open-slots", raw: raw }; }
+
+  if (DRY) { remember("dry-propose", { slots: slots.map(isoEt) }); return { action: "dry-propose", slots: slots, raw: raw }; }
+
+  var pr = await sendExistingThread(gvTab, digitsOf(o.phone), proposalText(o, slots));
+  if (!pr || !pr.ok) {
+    /* Keep the same message eligible so the next run can try the text again. */
+    remember("propose-failed");
+    return { action: "error", note: "text:" + ((pr && pr.err) || "unverified"), raw: raw };
+  }
+  remember("proposed", { slots: slots.map(isoEt), textOk: true });
+  return { action: "proposed", slots: slots, textOk: true, raw: raw };
+}
+
+/* The GV conversation list is cheap to read and puts new replies on top, so it
+ * catches fresh replies without opening all 47 threads. */
+async function replyScan(byPhone, maxReads) {
+  var items = [];
+  for (var i = 0; i < 8; i++) {
+    try { items = await ev(gvTab, "(" + p_threadList.toString() + ")()") || []; } catch (e) { items = []; }
+    if (items.length) break;
+    if (!canStart(18000)) break;
+    await w(gvTab, 800);
+  }
+  var reads = 0;
+  for (var k = 0; k < items.length && reads < maxReads; k++) {
+    var it = items[k];
+    if (!it || !it.phone || it.outbound) continue;
+    var o = byPhone[it.phone];
+    if (!o) continue;
+    var sig = String(it.when || "") + "|" + String(it.body || "");
+    var known = ST.replies[o.id];
+    if (known && known.listSig === sig) continue; /* already handled (manual / opt-out) */
+    if (!canStart(IS_REPLY ? 9000 : 16000)) break;
+    reads++;
+    var th = await readThread(gvTab, it.phone);
+    var stt = latestInbound(th);
+    if (!stt.inbound) continue;
+    await recordReply(o, th, stt);
+    var rr = ST.replies[o.id];
+    if (rr && rr.action !== "error" && rr.action !== "propose-failed") rr.listSig = sig;
+  }
+  return reads;
+}
+
+/* One place that answers a reply, records the outcome and logs the NIIS attempt. */
+async function recordReply(o, th, stt) {
+  repliedSet.add(o.id);
+  var r = await handleReply(o, th, stt);
+  var alt = findAltNumber(th.items, digitsOf(o.phone));
+  var suf = alt ? " alt " + alt : "";
+
+  if (r.action === "booked") {
+    STATS.replyBooked.push(o.id + " -> " + fmtDay(r.start) + " " + fmtTime(r.start) + suf + (r.textOk ? "" : " [confirm text failed]"));
+  } else if (r.action === "dry-book") {
+    STATS.replyBooked.push(o.id + " -> " + fmtDay(r.start) + " " + fmtTime(r.start) + " (dry)");
+  } else if (r.action === "proposed") {
+    STATS.replyProposed.push(o.id + suf + " (" + r.slots.length + (r.textOk ? "" : ", text failed") + ")");
+  } else if (r.action === "dry-propose") {
+    STATS.replyProposed.push(o.id + " (" + r.slots.length + " times (dry))");
+  } else if (r.action === "manual") {
+    STATS.replyManual.push(o.id + suf);
+    var msig = o.id + "|" + (r.raw || "").slice(0, 120);
+    if (!ST.notifiedManual[msig]) {
+      notifyManualSigs.push(msig);
+      notifyLines.push("Manual reply needs you: order " + o.id + (alt ? " (alt " + alt + ")" : ""));
+    }
+  } else if (r.action === "optout") {
+    STATS.optedOut.push(o.id + (r.raw ? ' "' + r.raw.slice(0, 50) + '"' : ""));
+  } else if (r.action === "error") {
+    STATS.replyErrors.push(o.id + ":" + r.note);
+  }
+
+  if ((r.action === "booked" || r.action === "proposed") && !DRY) {
+    if (canStart(9000)) {
+      var lr = await logAttempt(niisTab, o.id);
+      niisTab = lr.tab || niisTab;
+      STATS.replyLogged.push(o.id);
+      replyLogIds.push(o.id);
+    } else {
+      ST.pendingLog[o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    }
+  }
+  return r;
+}
+
+const TG_HELP = "NIIS bot commands:\n" +
+  "/status - queue, texts today, pending logs, held replies\n" +
+  "/text <orderId> - send the standard text to that order now\n" +
+  "/pause - pause all automation work (replies included)\n" +
+  "/resume - resume work\n" +
+  "/alerts on|off - toggle attention alerts\n" +
+  "/help - this list";
+
+/* /text handler: mirrors the cold loop's guards so a forced text can never
+ * double-text, hit an opt-out/DNT, or fight the reply flow. On success the
+ * order is marked manual in reply state, which makes the cold job hold it. */
+async function tgForceText(byId, id) {
+  if (!id) return "Usage: /text <orderId>";
+  var o = byId[id];
+  if (!o) return "Order " + id + " is not in the unscheduled queue.";
+  var d = digitsOf(o.phone);
+  if (!d) return "Order " + id + " has no phone number.";
+  if (o.dnt) return "Order " + id + " is DO NOT TEXT - not sending.";
+  if (isOptOut(o, d)) return "That number asked not to be texted - not sending.";
+  var rec = replyRec(id);
+  if (rec && rec.booked) return "Order " + id + " is already booked.";
+  if (replyHold(rec)) return "Order " + id + " is held by the reply flow right now.";
+  var th = await readThreadCached(gvTab, d);
+  var stt = latestInbound(th);
+  if (stt.inbound) return "Customer on order " + id + " already replied - the reply flow owns that thread.";
+  if (stt.lastOut >= 0) {
+    var lo = th.items[stt.lastOut];
+    if (!lo.full || isTodayEt(fullDateMs(lo.full))) return "Order " + id + " was already texted today.";
+  }
+  var sres = (th.items.length === 0)
+    ? await sendNewThread(gvTab, d, msgFor(o))
+    : await sendExistingThread(gvTab, d, msgFor(o));
+  if (!sres || !sres.ok) return "Send failed for order " + id + ": " + ((sres && sres.err) || "unverified") + ".";
+  ST.replies[id] = { action: "manual", at: new Date(NOW).toISOString(), key: "tg-text|" + id, text: "Manual text sent via Telegram /text" };
+  if (canStart(9000)) {
+    var lr2 = await logAttempt(niisTab, id);
+    niisTab = lr2.tab || niisTab;
+    return "Texted order " + id + " (" + d + ") and logged the attempt.";
+  }
+  ST.pendingLog[id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+  return "Texted order " + id + " (" + d + "); attempt log queued for next run.";
+}
+
+/* Poll Telegram for commands from whitelisted chats and act on up to two per
+ * run. The offset advances only past handled/ignored updates, so a command
+ * that arrives when the run is out of budget is retried next run. /pause is a
+ * state flag (not automation.pause) so /resume is always reachable. */
+async function pollTelegramCommands(queue) {
+  var updates = await tgApi("getUpdates", { offset: ST.tgOffset || 0, timeout: 0, limit: 50, allowed_updates: ["message"] });
+  if (!updates || !updates.length) return;
+  var byId = {};
+  for (var qi = 0; qi < (queue || []).length; qi++) byId[queue[qi].id] = queue[qi];
+  var handled = 0;
+  for (var ui = 0; ui < updates.length; ui++) {
+    var u = updates[ui];
+    var m = u.message || {};
+    var chatId = (m.chat && m.chat.id != null) ? String(m.chat.id) : "";
+    var text = String(m.text || "").trim();
+    if (!chatId || TG_CHATS.indexOf(chatId) < 0 || !text) { ST.tgOffset = (u.update_id || 0) + 1; continue; }
+    if (handled >= 2 || !canStart(12000)) break; /* defer: offset stays before this update */
+    var parts = text.split(/\s+/);
+    var cmd = parts[0].toLowerCase().replace(/@\S+$/, "");
+    var arg = parts.slice(1).join(" ").trim();
+    var reply = "";
+    try {
+      if (cmd === "/help" || cmd === "/start") {
+        reply = TG_HELP;
+      } else if (cmd === "/status") {
+        var manualIds = Object.keys(ST.replies || {}).filter(function (k) { return ST.replies[k] && ST.replies[k].action === "manual"; });
+        var proposedIds = Object.keys(ST.replies || {}).filter(function (k) { return ST.replies[k] && ST.replies[k].action === "proposed"; });
+        var coldLine = "";
+        try {
+          var lres = await tools.automation.list();
+          var cl = null;
+          var al = (lres && lres.automations) || [];
+          for (var ai = 0; ai < al.length; ai++) { if (al[ai].name === "NIIS Cold Texting") { cl = al[ai]; break; } }
+          if (cl && cl.state) {
+            var cs = cl.state;
+            var tc = Object.keys(cs.texted || {}).filter(function (k) { return cs.texted[k] && cs.texted[k].date === ET.today; }).length;
+            coldLine = "\nCold today: " + tc + " texted, pending logs: " + Object.keys(cs.pendingLog || {}).length + ", closed total: " + Object.keys(cs.closed || {}).length;
+          }
+        } catch (e) { coldLine = "\nCold status unavailable."; }
+        reply = "NIIS status " + ET.hhmm + " ET\n" +
+          "Queue: " + (queue || []).length + " unscheduled\n" +
+          "Paused: " + (ST.paused ? "YES" : "no") + " | Alerts: " + (ST.alertsOff ? "off" : "on") + "\n" +
+          "Held replies: " + Object.keys(ST.replies || {}).length + " (manual: " + (manualIds.join(", ") || "none") + "; proposed: " + (proposedIds.join(", ") || "none") + ")\n" +
+          "Opt-out numbers: " + Object.keys(ST.optOut || {}).length + "\n" +
+          "Pending attempt logs (reply job): " + Object.keys(ST.pendingLog || {}).length + coldLine;
+      } else if (cmd === "/pause") {
+        ST.paused = true;
+        reply = "Paused. No texts, replies, or logs until you send /resume.";
+      } else if (cmd === "/resume") {
+        ST.paused = false;
+        reply = "Resumed. Work continues on the normal schedule.";
+      } else if (cmd === "/alerts") {
+        if (arg === "off") { ST.alertsOff = true; reply = "Alerts off. (Note: this very reply is the last one until /alerts on.)"; }
+        else if (arg === "on") { ST.alertsOff = false; reply = "Alerts on."; }
+        else reply = "Usage: /alerts on|off (currently " + (ST.alertsOff ? "off" : "on") + ")";
+      } else if (cmd === "/text") {
+        reply = await tgForceText(byId, arg);
+      } else if (cmd.charAt(0) === "/") {
+        reply = "Unknown command. /help lists what's available.";
+      } else {
+        reply = "I take slash commands like /status and /text <orderId>. Try /help.";
+      }
+    } catch (e) {
+      reply = "Error handling that command: " + String(e && e.message ? e.message : e).slice(0, 140);
+    }
+    await tgSend(chatId, reply);
+    ST.tgOffset = (u.update_id || 0) + 1;
+    handled++;
+  }
+}
+
+
+
+
+/* ---------- main ---------- */
+
+const STATS = {
+  queued: 0,
+  queueAfter: null,
+  relogged: false,
+  sent: [],
+  logged: [],
+  already: [],
+  replied: [],
+  replyBooked: [],
+  reminders: [],
+  reminderErrors: [],
+  replyProposed: [],
+  replyManual: [],
+  optedOut: [],
+  replyErrors: [],
+  replyLogged: [],
+  awaitingReply: [],
+  peerWarn: "",
+  noPhone: [],
+  dnt: [],
+  deferred: [],
+  closed: [],
+  closeSkipped: [],
+  closeDeferred: [],
+  errors: []
+};
+const repliedSet = new Set();
+var replyLogIds = [];
+var niisTab = null, gvTab = null;
+
+try {
+  var tl = null;
+  try { tl = await tools.browser.tabs.list(); } catch (e) { fatal("Browser unavailable: " + (e && e.message ? e.message : e)); }
+  if (tl && tl.connected === false) fatal("Browser is not connected");
+
+  niisTab = (await tools.browser.tabs.open({ url: NIIS_BASE + "/calendar/schedAppts.cfm", focus: false })).id;
+  gvTab = (await tools.browser.tabs.open({ url: "https://voice.google.com/u/0/messages", focus: false })).id;
+
+  /* Poll Google Voice in the background while NIIS loads/logs in. */
+  var gvReadyP = waitForGv(gvTab, clampWait(9000, 8000));
+  var niisState = await waitForQueue(niisTab, clampWait(11000, 9000));
+  if (niisState.login) {
+    var lg = await loginNiis(niisTab);
+    if (!lg.ok) {
+      fatal("NIIS login failed (" + (lg.stage || "unknown") + ")" +
+        (lg.stage === "rejected" ? " - credentials rejected" : ""));
+    }
+    STATS.relogged = true;
+    niisState = await waitForQueue(niisTab, clampWait(6000, 6000));
+    if (niisState.login) fatal("NIIS login did not take");
+  }
+  if (!niisState.loaded) {
+    fatal("NIIS queue did not load (" + (niisState.href || "unknown") + ")");
+  }
+  if (!(await gvReadyP)) fatal("Google Voice is not logged in");
+
+  var rows = await ev(niisTab, "(" + p_queueRows.toString() + ")()");
+  var queue = (rows || []).map(parseRow).filter(function (o) { return o.id; });
+  if (ONLY.length) queue = queue.filter(function (o) { return ONLY.indexOf(o.id) >= 0; });
+  STATS.queued = queue.length;
+
+  var attemptsBefore = {};
+  for (var bi = 0; bi < queue.length; bi++) attemptsBefore[queue[bi].id] = queue[bi].attempts;
+
+  if (IS_COLD) {
+    await loadPeerState();
+    if (peerWarn) STATS.peerWarn = peerWarn;
+  }
+
+  /* Paused via Telegram (/pause): the cold job idles silently; the reply job
+   * keeps polling so /resume is always reachable. */
+  if (IS_COLD && peer.paused) {
+    try { await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
+    try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
+    return { state: ST };
+  }
+
+  /* Telegram commands (reply job owns the bot; polled before reply work so
+   * /pause takes effect this run). Never let command handling break a run. */
+  if (IS_REPLY && TG_TOKEN && TG_CHATS.length) {
+    try { await pollTelegramCommands(queue); } catch (e) { STATS.errors.push("telegram:" + String(e && e.message ? e.message : e).slice(0, 40)); }
+  }
+
+  /* Day-of appointment reminder texts (reply job, once per event per day). */
+  if (IS_REPLY && !ST.paused) {
+    try { await sendAppointmentReminders(); } catch (e) {
+      STATS.reminderErrors.push("reminder:" + String(e && e.message ? e.message : e).slice(0, 40));
+    }
+  }
+
+  /* ---- Phase 0: answer customers who texted back, before cold outreach ---- */
+  var byPhone = {};
+  if (!IS_COLD) {
+    for (var bp = 0; bp < queue.length; bp++) {
+      var pd = digitsOf(queue[bp].phone);
+      if (pd && !byPhone[pd] && !ST.optOut[pd]) byPhone[pd] = queue[bp];
+    }
+    if (!ST.paused) {
+      try {
+        await replyScan(byPhone, MAX_REPLY_READS);
+      } catch (e) {
+        STATS.replyErrors.push("scan:" + String(e && e.message ? e.message : e).slice(0, 40));
+      }
+    }
+  }
+
+  /* Retry attempt logs that did not get recorded in an earlier run */
+  var pendingLogged = [];
+  if (!DRY && !ST.paused) {
+    var pend = Object.keys(ST.pendingLog);
+    for (var pi = 0; pi < pend.length && pi < 20; pi++) {
+      if (!canStart(15000)) break;
+      var pid = pend[pi];
+      var pr = await logAttempt(niisTab, pid);
+      niisTab = pr.tab || niisTab;
+      pendingLogged.push(pid);
+    }
+  }
+
+  /* ---- Phase 1: close-outs, before texting, so we never text an order we are closing ---- */
+  var closeAttempts = [];
+  var closeSet = new Set();
+  var closeCount = 0;
+
+  var bookedIds = null;
+  if (IS_COLD && !peerLoaded) bookedIds = await gcalBookedIds();
+
+  /* Close-outs need ~20 s, so they run on the top-of-hour job only; the other
+   * runs spend their whole budget on texting. */
+  var doCloses = !IS_REPLY && (!IS_COLD || ET.hhmm.slice(3, 5) === "00");
+
+  if (doCloses) for (var ci = 0; ci < queue.length; ci++) {
+    var q = queue[ci];
+    if (q.attempts < 3) continue;
+    if (q.dnt) continue;
+    if (closeCount >= MAX_CLOSES) { STATS.closeDeferred.push(q.id + "(cap)"); continue; }
+    var qt = ST.texted[q.id];
+    if (qt && qt.date === ET.today) { STATS.closeDeferred.push(q.id + "(texted today)"); continue; }
+    if (repliedSet.has(q.id)) continue;
+    var qrec = replyRec(q.id);
+    if (qrec && qrec.booked) { STATS.closeDeferred.push(q.id + "(booked)"); continue; }
+    if (qrec && qrec.action === "proposed") { STATS.closeDeferred.push(q.id + "(awaiting reply)"); continue; }
+    if (IS_COLD && replyHold(qrec)) { STATS.closeDeferred.push(q.id + "(reply hold)"); continue; }
+    if (IS_COLD && isOptOut(q, digitsOf(q.phone))) { STATS.closeDeferred.push(q.id + "(opt-out)"); continue; }
+    if (IS_COLD && bookedIds && bookedIds[q.id]) { STATS.closeDeferred.push(q.id + "(on calendar)"); continue; }
+
+    if (!canStart(17000)) { STATS.closeDeferred.push(q.id + "(time)"); break; }
+
+    /* Check the attempt history first: opening the GV thread costs ~4 s and is
+     * only worth it for orders that actually pass the 3-attempt / 63 rule. */
+    var rl = await readRecordLog(niisTab, q.id);
+    if (!rl.ok) { STATS.errors.push(q.id + ":recordlog"); continue; }
+    if (rl.total106 < 3 || (rl.last63 !== null && rl.after63 < 3)) {
+      STATS.closeSkipped.push(q.id + "[" + rl.total106 + ";" + (rl.last63 ? rl.after63 + "after63" : "no63") + "]");
+      continue;
+    }
+
+    var qd = digitsOf(q.phone);
+    if (qd) {
+      var t2 = await readThreadCached(gvTab, qd);
+      var st2 = latestInbound(t2);
+      if (st2.inbound) {
+        if (IS_COLD) { STATS.awaitingReply.push(q.id); STATS.closeDeferred.push(q.id + "(customer replied)"); continue; }
+        var fresh2 = await readThread(gvTab, qd);
+        await recordReply(q, fresh2, latestInbound(fresh2));
+        continue;
+      }
+    }
+    if (DRY) { STATS.closeSkipped.push(q.id + "(dry)"); continue; }
+
+    var cr = await closeOrder(niisTab, q.id);
+    closeAttempts.push(q.id);
+    closeSet.add(q.id);
+    closeCount++;
+    ST.closed[q.id] = { date: ET.today, ts: new Date(NOW).toISOString(), url: cr.url || "" };
+  }
+
+  if (closeAttempts.length) {
+    await nav(niisTab, NIIS_BASE + "/calendar/schedAppts.cfm");
+    await w(niisTab, 1500);
+  }
+
+  /* ---- Phase 2: texts ---- */
+  /* Work least-recently-contacted first: a run only reaches 1-2 orders, so
+   * without this the top of the queue would be re-texted every day while the
+   * back of the queue never got a first text. */
+  var textOrder = queue.slice();
+  function lastTextMs(id) {
+    var v = ST.texted[id];
+    if (!v) return 0;
+    var t = v.ts ? Date.parse(v.ts) : Date.parse(String(v.date || "") + "T00:00:00Z");
+    return isNaN(t) ? 0 : t;
+  }
+  textOrder.sort(function (a, b) { return lastTextMs(a.id) - lastTextMs(b.id); });
+
+  var textTries = 0;
+  var logQueued = [];
+  if (!IS_REPLY) for (var qi = 0; qi < textOrder.length; qi++) {
+    var o = textOrder[qi];
+    if (closeSet.has(o.id)) continue;
+    if (repliedSet.has(o.id)) continue;
+    var d = digitsOf(o.phone);
+    if (!d) { STATS.noPhone.push(o.id); continue; }
+    if (o.dnt) { STATS.dnt.push(o.id); continue; }
+    if (isOptOut(o, d)) { STATS.dnt.push(o.id + "(opt-out)"); continue; }
+    var rb = replyRec(o.id);
+    if (rb && rb.booked) continue; /* already on the calendar */
+    if (IS_COLD && replyHold(rb)) { STATS.awaitingReply.push(o.id); continue; }
+    if (IS_COLD && bookedIds && bookedIds[o.id]) continue;
+    var prev = ST.texted[o.id];
+    if (prev && prev.date === ET.today) { STATS.already.push(o.id); continue; }
+    if (textTries >= MAX_TEXTS) { STATS.deferred.push(o.id); continue; }
+    textTries++;
+
+    if (!canStart(11000)) { STATS.deferred.push(o.id + "(time)"); break; }
+
+    var th = await readThreadCached(gvTab, d);
+    var stt = latestInbound(th);
+
+    if (stt.inbound) {
+      if (IS_COLD) { STATS.awaitingReply.push(o.id); continue; }
+      var fresh = await readThread(gvTab, d);
+      await recordReply(o, fresh, latestInbound(fresh));
+      continue;
+    }
+    /* Skip if we already sent anything today - including a calendar proposal
+     * or confirmation, whose message date the old "no date yet" check missed. */
+    if (stt.lastOut >= 0) {
+      var lo = th.items[stt.lastOut];
+      if (!lo.full || isTodayEt(fullDateMs(lo.full))) {
+        ST.texted[o.id] = { date: ET.today, phone: d, ts: new Date(NOW).toISOString() };
+        STATS.already.push(o.id);
+        continue;
+      }
+    }
+
+    var message = msgFor(o);
+    if (DRY) { STATS.sent.push(o.id + "(dry)"); continue; }
+
+    var sres = (th.items.length === 0)
+      ? await sendNewThread(gvTab, d, message)
+      : await sendExistingThread(gvTab, d, message);
+
+    if (!sres.ok) {
+      STATS.errors.push(o.id + ":text:" + (sres.err || "unverified"));
+      continue;
+    }
+    ST.texted[o.id] = { date: ET.today, phone: d, ts: new Date(NOW).toISOString() };
+    STATS.sent.push(o.id);
+    if (canStart(9000)) {
+      var lr = await logAttempt(niisTab, o.id);
+      niisTab = lr.tab || niisTab;
+      logQueued.push(o.id);
+    } else {
+      /* Log on the next run rather than risk the 30 s kill losing the state. */
+      ST.pendingLog[o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    }
+  }
+
+  /* ---- verify texts / attempt logs / close-outs against the live queue ---- */
+  STATS.queueAfter = null;
+  if (canStart(6000)) {
+    await nav(niisTab, NIIS_BASE + "/calendar/schedAppts.cfm");
+    await waitForQueue(niisTab, clampWait(4000, 2500));
+  }
+  rows = await ev(niisTab, "(" + p_queueRows.toString() + ")()");
+  var queueAfter = (rows || []).map(parseRow).filter(function (o) { return o.id; });
+  var afterById = {};
+  for (var ai = 0; ai < queueAfter.length; ai++) afterById[queueAfter[ai].id] = queueAfter[ai].attempts;
+  STATS.queueAfter = queueAfter.length;
+
+  var toVerify = logQueued.concat(pendingLogged, replyLogIds);
+  for (var vi = 0; vi < toVerify.length; vi++) {
+    var vid = toVerify[vi];
+    var beforeN = attemptsBefore[vid];
+    if (beforeN == null) beforeN = 0;
+    var afterN = afterById[vid];
+    if (afterN != null && afterN > beforeN) {
+      if (STATS.logged.indexOf(vid) < 0) STATS.logged.push(vid);
+      delete ST.pendingLog[vid];
+    } else if (afterN == null && ST.closed[vid]) {
+      delete ST.pendingLog[vid];
+    } else {
+      STATS.errors.push(vid + ":log-not-recorded");
+      ST.pendingLog[vid] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    }
+  }
+
+  for (var xi = 0; xi < closeAttempts.length; xi++) {
+    var cid = closeAttempts[xi];
+    if (afterById[cid] != null) {
+      delete ST.closed[cid];
+      STATS.errors.push(cid + ":close-still-open");
+    } else {
+      STATS.closed.push(cid);
+    }
+  }
+  for (var yi = 0; yi < queueAfter.length; yi++) delete ST.closed[queueAfter[yi].id];
+
+  /* prune state */
+  var cutoff = NOW - 90 * 24 * 3600 * 1000;
+  Object.keys(ST.texted).forEach(function (k) {
+    var v = ST.texted[k];
+    if (v && v.ts && Date.parse(v.ts) < cutoff) delete ST.texted[k];
+  });
+  var closedKeys = Object.keys(ST.closed);
+  if (closedKeys.length > 300) {
+    closedKeys.sort(function (a, b) { return (ST.closed[a].ts || "") < (ST.closed[b].ts || "") ? 1 : -1; });
+    closedKeys.slice(300).forEach(function (k) { delete ST.closed[k]; });
+  }
+  Object.keys(ST.replies).forEach(function (k) {
+    var v = ST.replies[k];
+    var when = v && v.at ? Date.parse(v.at) : 0;
+    if (!when || when < cutoff) delete ST.replies[k];
+  });
+  Object.keys(ST.optOut).forEach(function (k) {
+    var v = ST.optOut[k];
+    var when = v && v.ts ? Date.parse(v.ts) : 0;
+    if (!when || when < cutoff) delete ST.optOut[k];
+  });
+  Object.keys(ST.reminders).forEach(function (k) {
+    var v = ST.reminders[k];
+    var when = v && v.ts ? Date.parse(v.ts) : 0;
+    if (!when || when < cutoff) delete ST.reminders[k];
+  });
+
+  var awaiting = [];
+  for (var ari = 0; ari < STATS.awaitingReply.length; ari++) {
+    if (awaiting.indexOf(STATS.awaitingReply[ari]) < 0) awaiting.push(STATS.awaitingReply[ari]);
+  }
+
+  var P = [];
+  var label = IS_REPLY ? "NIIS reply handling" : (IS_COLD ? "NIIS cold texting" : "NIIS automation");
+  P.push(label + " - " + ET.today + " " + ET.hhmm + " ET" + (DRY ? " [DRY RUN]" : ""));
+  P.push("Queue: " + STATS.queued + " at start" + (STATS.queueAfter != null ? ", " + STATS.queueAfter + " now" : ""));
+  P.push("Run time: " + Math.round(elapsedMs() / 1000) + "s");
+  if (STATS.relogged) P.push("NIIS session had expired - signed in automatically.");
+  if (!IS_REPLY) {
+    P.push("Texts sent: " + STATS.sent.length + (STATS.sent.length ? " (" + STATS.sent.slice(0, 40).join(", ") + ")" : ""));
+    P.push("Attempts logged: " + STATS.logged.length);
+    P.push("Close-outs: " + STATS.closed.length + (STATS.closed.length ? " (" + STATS.closed.join(", ") + ")" : ""));
+  } else {
+    P.push("Attempts logged: " + STATS.logged.length);
+  }
+  if (!IS_COLD) {
+    if (STATS.reminders.length) P.push("Appointment reminders sent: " + STATS.reminders.slice(0, 10).join(", "));
+    if (STATS.reminderErrors.length) P.push("Reminder issues: " + STATS.reminderErrors.slice(0, 5).join(" | "));
+    if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
+    if (STATS.replyProposed.length) P.push("Times proposed: " + STATS.replyProposed.slice(0, 10).join(", "));
+    if (STATS.replyManual.length) P.push("Replies left for manual: " + STATS.replyManual.slice(0, 10).join(", "));
+    if (STATS.optedOut.length) P.push("Asked not to text: " + STATS.optedOut.slice(0, 10).join(", "));
+    if (STATS.replyErrors.length) P.push("Reply errors: " + STATS.replyErrors.slice(0, 6).join(" | "));
+  }
+  if (!IS_REPLY) {
+    if (awaiting.length) P.push("Customer replies (handled by reply job): " + awaiting.length + (awaiting.length <= 10 ? " (" + awaiting.join(", ") + ")" : ""));
+    if (STATS.already.length) P.push("Already texted today: " + STATS.already.length);
+    if (STATS.noPhone.length) P.push("No phone: " + STATS.noPhone.join(", "));
+    if (STATS.dnt.length) P.push("DO NOT TEXT: " + STATS.dnt.join(", "));
+    if (STATS.deferred.length) P.push("Text deferred to next run: " + STATS.deferred.length);
+    if (STATS.closeSkipped.length) P.push("Not closed (attempts/63 rule): " + STATS.closeSkipped.slice(0, 20).join(", "));
+    if (STATS.closeDeferred.length) P.push("Close-outs deferred: " + STATS.closeDeferred.length);
+    if (STATS.peerWarn) P.push("Shared state: " + STATS.peerWarn);
+  }
+  var pendingLeft = Object.keys(ST.pendingLog).length;
+  if (pendingLeft) P.push("Attempt logs awaiting retry: " + pendingLeft);
+  if (STATS.errors.length) P.push("ERRORS: " + STATS.errors.slice(0, 10).join(" | "));
+  P.push("Informational only - no action needed.");
+
+  /* Text the owner when something needs eyes: fresh errors (1 h cooldown per
+   * signature), new manual replies (deduped in ST.notifiedManual), or an
+   * auto-recovered NIIS session. Marked only after a verified send, so a
+   * skipped (no-budget) alert simply retries on the next run. */
+  var errSig = STATS.errors.join("|").slice(0, 300);
+  var errCooldown = !!(ST.lastErrNotify && ST.lastErrNotify.sig === errSig && (NOW - (ST.lastErrNotify.ts || 0)) < 3600000);
+  if (STATS.relogged) notifyLines.push("NIIS session had expired; auto-login recovered it.");
+  if (STATS.errors.length && !errCooldown) notifyLines.push("Errors: " + STATS.errors.slice(0, 3).join(" | "));
+  if (notifyLines.length) {
+    var sentOk = await maybeNotify(notifyLines);
+    if (sentOk) {
+      for (var nsi = 0; nsi < notifyManualSigs.length; nsi++) ST.notifiedManual[notifyManualSigs[nsi]] = new Date(NOW).toISOString();
+      if (Object.keys(ST.notifiedManual).length > 500) ST.notifiedManual = {}; /* cap; worst case one re-alert */
+      if (STATS.errors.length) ST.lastErrNotify = { sig: errSig, ts: NOW };
+    }
+  }
+
+  try { await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
+  try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
+
+  var didWork = STATS.sent.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyManual.length || STATS.optedOut.length || STATS.reminders.length;
+  var sinceReport = NOW - (ST.lastReportTs || 0);
+  var shouldReport = DRY || STATS.errors.length || STATS.relogged;
+  if (IS_REPLY) {
+    shouldReport = shouldReport || handledReply || STATS.replyErrors.length;
+  } else {
+    shouldReport = shouldReport || (didWork && sinceReport >= 3600000);
+  }
+  if (shouldReport) {
+    ST.lastReportTs = NOW;
+    return { state: ST, send: { prompt: P.join("\n") } };
+  }
+  return { state: ST };
+} catch (err) {
+  var emsg = (err && err.message) ? err.message : String(err);
+  try { if (gvTab) await maybeNotify(["Automation run FAILED: " + emsg.slice(0, 300)]); } catch (e) {}
+  try { if (gvTab) await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
+  try { if (niisTab) await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
+  return {
+    state: ST,
+    send: { prompt: "NIIS automation FAILED at " + ET.today + " " + ET.hhmm + " ET: " + emsg + ". Nothing else was touched. Please check the browser session." }
+  };
+}

@@ -1,0 +1,34 @@
+services:
+  niis-automation:
+    build: .
+    container_name: niis-automation
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=America/New_York
+      # HEADLESS=1 (default): normal scheduled operation
+      # VNC=1 HEADLESS=0: first-time Google Voice login via noVNC on :6080
+    volumes:
+      - ./data:/app/data
+      - ./state:/app/state
+      - ./logs:/app/logs
+    # Uncomment for first-time login (`MODE=login VNC=1 docker compose up`) or debugging:
+    # ports:
+    #   - "6080:6080"
+    #   - "5900:5900"
+
+  niis-web:
+    build: .
+    container_name: niis-web
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - TZ=America/New_York
+    entrypoint: ["node", "web.js"]
+    volumes:
+      - ./state:/app/state
+      - ./logs:/app/logs
+    ports:
+      - "8787:8787"

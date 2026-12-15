@@ -1,0 +1,105 @@
+# NIIS Scheduling Automation
+
+Standalone Docker app that handles the NIIS → Google Voice outreach and customer
+scheduling replies, with a password-protected web dashboard and day-of appointment
+reminder texts.
+
+## What it does
+
+- **Cold texting** — every 10 minutes at `:00/:10/:20/:30/:40/:50`, 7:00 AM–6:00 PM ET,
+  weekdays only. Pulls unscheduled orders from NIIS, sends the standard Google Voice
+  scheduling text (per-county booking link), logs `Left message.` in NIIS, and closes
+  out orders that pass the 3-attempt / `(63)` rule (top-of-hour runs only).
+- **Reply handling** — every 10 minutes at `:05/:15/:25/:35/:45/:55`, 7:00 AM–6:00 PM ET,
+  weekdays only. Scans Google Voice threads, answers customer replies, proposes open
+  Tuesday/Thursday slots, books a named or numbered valid slot on Google Calendar, sends
+  the confirmation text, and logs the attempt.
+- **Appointment reminders** — the reply job checks today's `USAA Inspection` calendar
+  events and sends one reminder text per appointment on the day of the visit (state keyed
+  by calendar event id + date, so it never repeats).
+- **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
+  Telegram only); `/status`, `/text <id>`, `/pause`, `/resume`, `/alerts on|off` are
+  handled by the reply job. Telegram polling and commands only run inside this app.
+- **Web dashboard** — port **8787**, HTTP Basic auth. Shows queue/last run reports,
+  today's texts, replies, offered/booked times, upcoming calendar appointments with
+  addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/
+  resume the automation and toggle alerts.
+
+## Appointment rules
+
+Tuesday/Thursday only, 9:00 AM–5:00 PM ET, 30-minute visit, 30-minute travel gap,
+2-hour lead time. The booking calendar event includes the order address as its location,
+order id and phone in the description.
+
+## Files
+
+- `app.js` — standalone scheduler/runner (cold on `:00`, reply on `:05`, 7–18 ET weekdays;
+  modes `run`, `once`, `login`). Writes `state/runtime.json` for the dashboard.
+- `automation_source.js` — shared automation source with credential placeholders; `app.js`
+  substitutes `.env` values in memory only.
+- `shim.js` — Playwright-backed implementation of the `tools.browser.*` API used by the
+  automation source.
+- `web.js` + `web_ui.html` — password-protected dashboard server and UI.
+- `entrypoint.sh`, `Dockerfile`, `docker-compose.yml` — Chromium + Playwright image,
+  optional Xvfb/x11vnc/noVNC for first-time Google Voice login.
+- `.env.example` — placeholders only. The real `.env` lives only on the Docker host.
+
+## Setup
+
+1. On the Docker host (e.g. Proxmox Docker VM), copy this project to `~/niis-automation`.
+2. Create `.env` from `.env.example` with real values and `chmod 600 .env`:
+
+   - `NIIS_USER`, `NIIS_PASS`
+   - `GCAL_CLIENT_ID`, `GCAL_CLIENT_SECRET`, `GCAL_REFRESH`, `GCAL_CALENDAR`
+   - `NOTIFY_PHONE` (comma-separated; first is primary, rest backup copies)
+   - `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` (optional)
+   - `WEB_USER`, `WEB_PASSWORD` (required for the dashboard; use a strong password)
+
+3. Build and start:
+
+   ```bash
+   docker compose up -d --build
+   ```
+
+4. **First-time Google Voice login** (persistent Chromium profile in `./data/browser`;
+   normally one-time, repeat if the session expires):
+
+   ```bash
+   docker compose stop niis-automation
+   rm -f data/browser/SingletonLock data/browser/SingletonCookie data/browser/SingletonSocket
+   docker run --rm --name niis-login --env-file .env -e VNC=1 -e MODE=login -e HEADLESS=0 \
+     -p 127.0.0.1:6080:6080 \
+     -v $PWD/data:/app/data -v $PWD/state:/app/state -v $PWD/logs:/app/logs \
+     niis-automation-niis-automation
+   ```
+
+   Forward port 6080 (`ssh -L 6080:localhost:6080 docker`), open
+   `http://localhost:6080/vnc.html`, click **Connect** (no password), sign in to Google
+   Voice (and NIIS if prompted), then stop `niis-login`, clear `Singleton*`, and
+   `docker compose up -d`.
+
+5. Open the dashboard at `http://<docker-host>:8787` and sign in with `WEB_USER` /
+   `WEB_PASSWORD`.
+
+## Operations
+
+```bash
+cd ~/niis-automation
+docker compose ps
+docker logs --tail 50 niis-automation
+docker logs --tail 50 niis-web
+docker compose restart niis-automation   # after changing .env or code (or up -d --build)
+docker compose stop                      # pause everything
+docker compose up -d                     # start everything
+```
+
+Dry run (no texts/logs, throwaway state):
+
+```bash
+docker compose run --rm -e MODE=once -e ROLE=cold -e DRY_RUN=1 -e STATE_DIR=/tmp/dry-state niis-automation
+docker compose run --rm -e MODE=once -e ROLE=reply -e DRY_RUN=1 -e STATE_DIR=/tmp/dry-state niis-automation
+```
+
+State is in `state/cold.json` and `state/reply.json` (plus `state/runtime.json`);
+logs are in `logs/automation.log`. Never run a second scheduler against the same state
+or browser profile — that would double-text customers.

@@ -1,0 +1,246 @@
+/* Standalone Docker runner for the NIIS scheduling automation.
+ * - Persistent Chromium profile (Google Voice + NIIS sessions) on /app/data
+ * - Per-role JSON state on /app/state
+ * - Weekday schedule in America/New_York matching the desktop jobs:
+ *     cold  : every 10 min, minutes 0/10/20/30/40/50, hours 7-18
+ *     reply : every 10 min, minutes 5/15/25/35/45/55, hours 7-18
+ * - Modes:
+ *     default        scheduler loop
+ *     MODE=once      run one role once (ROLE=cold|reply|all, DRY_RUN=1 optional) and exit
+ *     MODE=login     open persistent browser for interactive Google Voice login (use VNC=1)
+ */
+
+const fs = require('fs');
+const path = require('path');
+const { chromium } = require('playwright');
+const { createTools, sleep } = require('./shim');
+
+const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+const STATE_DIR = process.env.STATE_DIR || path.join(__dirname, 'state');
+const LOG_DIR = process.env.LOG_DIR || path.join(__dirname, 'logs');
+const LOG_FILE = path.join(LOG_DIR, 'automation.log');
+const PROFILE_DIR = path.join(DATA_DIR, 'browser');
+
+function ensureDir(d) { fs.mkdirSync(d, { recursive: true }); }
+function log(msg) {
+  const line = '[' + new Date().toISOString() + '] ' + msg;
+  try { console.log(line); } catch (e) {}
+  try { ensureDir(LOG_DIR); fs.appendFileSync(LOG_FILE, line + '\n'); } catch (e) {}
+}
+
+function stateFile(role) { return path.join(STATE_DIR, role + '.json'); }
+function readState(role) {
+  try {
+    const raw = fs.readFileSync(stateFile(role), 'utf8');
+    const obj = JSON.parse(raw || '{}');
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (e) { return {}; }
+}
+function writeState(role, st) {
+  ensureDir(STATE_DIR);
+  const tmp = stateFile(role) + '.tmp';
+  fs.writeFileSync(tmp, JSON.stringify(st, null, 1), { mode: 0o600 });
+  try { fs.chmodSync(tmp, 0o600); } catch (e) {}
+  fs.renameSync(tmp, stateFile(role));
+}
+
+/* Runtime metadata for the web dashboard (last run per role + latest report). */
+const RUNTIME_FILE = path.join(STATE_DIR, 'runtime.json');
+function readRuntime() {
+  try {
+    const obj = JSON.parse(fs.readFileSync(RUNTIME_FILE, 'utf8') || '{}');
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (e) { return {}; }
+}
+function writeRuntime(role, patch) {
+  try {
+    const rt = readRuntime();
+    if (!rt.roles || typeof rt.roles !== 'object') rt.roles = {};
+    rt.roles[role] = Object.assign({}, rt.roles[role] || {}, patch);
+    rt.updatedAt = new Date().toISOString();
+    ensureDir(STATE_DIR);
+    const tmp = RUNTIME_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(rt, null, 1), { mode: 0o600 });
+    try { fs.chmodSync(tmp, 0o600); } catch (e) {}
+    fs.renameSync(tmp, RUNTIME_FILE);
+  } catch (e) {}
+}
+
+function automationList() {
+  return {
+    now: new Date().toISOString(),
+    automations: [
+      { id: 'cold', name: 'NIIS Cold Texting', state: readState('cold') },
+      { id: 'reply', name: 'NIIS Reply Handling', state: readState('reply') }
+    ]
+  };
+}
+
+/* Build the automation function from the shared source, replacing credential
+ * placeholders with env values only in memory (never written to disk). */
+function loadAutomationSource() {
+  let src = fs.readFileSync(path.join(__dirname, 'automation_source.js'), 'utf8');
+  function put(placeholder, value) { src = src.split(placeholder).join(String(value == null ? '' : value)); }
+  put('__NIIS_USER__', process.env.NIIS_USER || '');
+  put('__NIIS_PASS__', process.env.NIIS_PASS || '');
+  put('__GCAL_CLIENT_ID__', process.env.GCAL_CLIENT_ID || '');
+  put('__GCAL_SECRET__', process.env.GCAL_CLIENT_SECRET || '');
+  put('__GCAL_REFRESH__', process.env.GCAL_REFRESH || '');
+  if (process.env.GCAL_CALENDAR) {
+    src = src.replace(/calendar:\s*"matt@leavittunited\.com"/, 'calendar: ' + JSON.stringify(process.env.GCAL_CALENDAR));
+  }
+  const budget = Number(process.env.BUDGET_MS);
+  if (budget && budget >= 5000) {
+    src = src.replace(/const BUDGET_MS = 27000;/, 'const BUDGET_MS = ' + Math.floor(budget) + ';');
+  } else {
+    src = src.replace(/const BUDGET_MS = 27000;/, 'const BUDGET_MS = 90000;');
+  }
+  return src;
+}
+
+let browserContext = null;
+
+async function getContext() {
+  if (browserContext) return browserContext;
+  ensureDir(PROFILE_DIR);
+  const headless = process.env.HEADLESS !== '0';
+  const ctx = await chromium.launchPersistentContext(PROFILE_DIR, {
+    headless: headless,
+    viewport: { width: 1280, height: 900 },
+    timezoneId: 'America/New_York',
+    locale: 'en-US',
+    args: ['--no-sandbox', '--disable-dev-shm-usage', '--disable-blink-features=AutomationControlled']
+  });
+  ctx.on('close', function () { browserContext = null; });
+  browserContext = ctx;
+  return ctx;
+}
+
+let busy = false;
+
+async function runRole(role, options) {
+  options = options || {};
+  if (busy) { log('skip role=' + role + ' (another run is active)'); return; }
+  busy = true;
+  const started = Date.now();
+  const startedIso = new Date(started).toISOString();
+  try {
+    const ctx = await getContext();
+    const tools = createTools(ctx, { automation: { list: automationList } });
+    const state = readState(role);
+    const args = {
+      role: role,
+      notifyPhone: process.env.NOTIFY_PHONE || '',
+      telegramToken: process.env.TELEGRAM_TOKEN || '',
+      telegramChats: process.env.TELEGRAM_CHATS || ''
+    };
+    if (options.dry) args.dryRun = true;
+    if (process.env.ONLY) args.only = process.env.ONLY;
+    const input = { state: state, now: Date.now(), runs: state.__runs || 0, args: args };
+    const source = loadAutomationSource();
+    const factory = new Function('input', 'tools', 'return (async () => {\n' + source + '\n})();');
+    const res = await factory(input, tools);
+    if (res && res.state && typeof res.state === 'object') {
+      res.state.__runs = (res.state.__runs || 0) + 1;
+      writeState(role, res.state);
+    }
+    const secs = ((Date.now() - started) / 1000).toFixed(1);
+    const report = res && res.send && res.send.prompt ? String(res.send.prompt) : '';
+    if (report) {
+      log('REPORT role=' + role + ' (' + secs + 's)\n' + report);
+    } else {
+      log('run done role=' + role + ' (' + secs + 's)');
+    }
+    const rtPatch = {
+      lastRunAt: startedIso,
+      endedAt: new Date().toISOString(),
+      durationSec: Number(secs),
+      ok: true,
+      error: ''
+    };
+    if (report) { rtPatch.report = report; rtPatch.reportAt = new Date().toISOString(); }
+    writeRuntime(role, rtPatch);
+  } catch (e) {
+    log('run ERROR role=' + role + ': ' + (e && e.stack ? e.stack : e));
+    writeRuntime(role, {
+      lastRunAt: startedIso,
+      endedAt: new Date().toISOString(),
+      durationSec: Number(((Date.now() - started) / 1000).toFixed(1)),
+      ok: false,
+      error: String(e && e.message ? e.message : e).slice(0, 500)
+    });
+  } finally {
+    busy = false;
+  }
+}
+
+function etNow() {
+  const fmt = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', weekday: 'short', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+  });
+  const p = {};
+  fmt.formatToParts(new Date()).forEach(function (x) { p[x.type] = x.value; });
+  const days = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+  const hh = Number(p.hour) % 24;
+  const mm = Number(p.minute);
+  return {
+    dow: days.indexOf(p.weekday), hh: hh, mm: mm,
+    today: p.year + '-' + p.month + '-' + p.day,
+    hhmm: String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0')
+  };
+}
+
+async function loginMode() {
+  const ctx = await getContext();
+  const page = await ctx.newPage();
+  try { await page.goto('https://voice.google.com/u/0/messages', { waitUntil: 'domcontentloaded', timeout: 30000 }); } catch (e) {}
+  try {
+    const p2 = await ctx.newPage();
+    await p2.goto('https://nationalis.com/login.cfm', { waitUntil: 'domcontentloaded', timeout: 30000 }).catch(function () {});
+  } catch (e) {}
+  log('LOGIN MODE: browser open. Connect via noVNC on port 6080 and sign into Google Voice (and NIIS if needed). Leave this running.');
+  setInterval(function () {}, 3600000);
+}
+
+async function main() {
+  const mode = String(process.env.MODE || 'run').toLowerCase();
+  const argCmd = (process.argv[2] || '').toLowerCase();
+  if (mode === 'login' || argCmd === 'login') {
+    await loginMode();
+    return;
+  }
+  if (mode === 'once' || argCmd === 'once') {
+    const role = String(process.env.ROLE || 'cold').toLowerCase();
+    log('once mode role=' + role + (process.env.DRY_RUN === '1' ? ' DRY_RUN' : ''));
+    await runRole(role, { dry: process.env.DRY_RUN === '1' });
+    try { if (browserContext) await browserContext.close(); } catch (e) {}
+    process.exit(0);
+  }
+
+  log('Scheduler starting (weekdays 7:00-18:59 ET; cold on :00/:10/...; reply on :05/:15/...)');
+  let lastFired = { cold: '', reply: '' };
+  async function tick() {
+    const t = etNow();
+    if (t.dow < 1 || t.dow > 5) return;
+    if (t.hh < 7 || t.hh > 18) return;
+    const slots = [];
+    if (t.mm % 10 === 0) slots.push('cold');
+    if (t.mm % 10 === 5) slots.push('reply');
+    for (const role of slots) {
+      const key = t.today + '|' + t.hhmm + '|' + role;
+      if (lastFired[role] === key) continue;
+      lastFired[role] = key;
+      log('tick ' + role + ' at ' + t.hhmm + ' ET');
+      runRole(role, {}).catch(function (e) { log('tick error ' + role + ': ' + e); });
+    }
+  }
+  setInterval(function () { tick().catch(function (e) { log('tick loop error: ' + e); }); }, 10000);
+  tick().catch(function (e) { log('initial tick error: ' + e); });
+  setInterval(function () {}, 3600000);
+}
+
+main().catch(function (e) {
+  log('FATAL ' + (e && e.stack ? e.stack : e));
+  process.exit(1);
+});
