@@ -2,8 +2,8 @@
  * - Persistent Chromium profile (Google Voice + NIIS sessions) on /app/data
  * - Per-role JSON state on /app/state
  * - Weekday schedule in America/New_York matching the desktop jobs:
- *     cold  : every 10 min, minutes 0/10/20/30/40/50, hours 7-18
- *     reply : every 10 min, minutes 5/15/25/35/45/55, hours 7-18
+ *     cold  : every 10 min, minutes 0/10/20/30/40/50, hours 7-18 only
+ *     reply : every 10 min, minutes 5/15/25/35/45/55, all hours (all day)
  * - Modes:
  *     default        scheduler loop
  *     MODE=once      run one role once (ROLE=cold|reply|all, DRY_RUN=1 optional) and exit
@@ -227,15 +227,16 @@ async function main() {
     process.exit(0);
   }
 
-  log('Scheduler starting (weekdays 7:00-18:59 ET; cold on :00/:10/...; reply on :05/:15/...)');
+  log('Scheduler starting (weekdays all day; cold 7:00-18:00 ET, reply all day; :00/:10/.../:5/:15/...)');
   let lastFired = { cold: '', reply: '' };
   async function tick() {
     const t = etNow();
     if (t.dow < 1 || t.dow > 5) return;
-    if (t.hh < 7 || t.hh > 18) return;
     const slots = [];
     if (t.mm % 10 === 0) slots.push('cold');
     if (t.mm % 10 === 5) slots.push('reply');
+    // cold only runs within 7-18 ET; reply runs all day on weekdays
+    if (t.hh < 7 || t.hh > 18) slots = slots.filter(r => r === 'reply');
     for (const role of slots) {
       const key = t.today + '|' + t.hhmm + '|' + role;
       if (lastFired[role] === key) continue;
