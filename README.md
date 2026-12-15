@@ -10,8 +10,9 @@ reminder texts.
   weekdays only. Pulls unscheduled orders from NIIS, sends the standard Google Voice
   scheduling text (per-county booking link), logs `Left message.` in NIIS, and closes
   out orders that pass the 3-attempt / `(63)` rule (top-of-hour runs only).
-- **Reply handling** — every 10 minutes at `:05/:15/:25/:35/:45/:55`, 7:00 AM–6:00 PM ET,
-  weekdays only. Scans Google Voice threads, answers customer replies, proposes open
+- **Reply handling** — every 10 minutes at `:05/:15/:25/:35/:45/:55`, all day on
+  weekdays (cold texting stays 7:00 AM–6:00 PM ET; day-of reminders keep that window).
+  Scans Google Voice threads, answers customer replies, proposes open
   Tuesday/Thursday slots, books a named or numbered valid slot on Google Calendar, sends
   the confirmation text, and logs the attempt. Also mirrors calendar inspection
   appointments into NIIS (`setAppt.cfm`): self-booked Google Calendar link events are
