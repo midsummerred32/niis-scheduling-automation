@@ -73,6 +73,9 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
   (`STATS.conflictRescheduled`, owner alert), flagging self-booked conflicts for manual
   reschedule (`STATS.conflictsManual`). `busyWithoutOwn(..., eventId)` excludes the event
   being moved from its own conflict check. Never weaken this by trusting time gaps alone.
+  `CONFLICT_EXEMPT_ORDERS` (host-only env, comma-separated order/event ids) makes the
+  scanner skip those existing appointments and their alerts; it does not disable
+  prevention checks for new bookings.
 - When offering times, **cluster** near existing calendar appointments (closest gap
   respecting travel buffer, then busier day, then earliest).
 - Self-booked Google Calendar link appointments are matched to the NIIS queue by

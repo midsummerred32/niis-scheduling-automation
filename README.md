@@ -99,7 +99,10 @@ slots that would violate this. A reply-job scan (throttled to 15 minutes) also c
 upcoming inspection appointments: if an automation-booked appointment conflicts with the
 next one, it is automatically moved to the nearest feasible slot (calendar + NIIS +
 customer text + owner alert); conflicts between self-booked/immovable appointments are
-flagged to Trevor/Matt for manual rescheduling.
+flagged to Trevor/Matt for manual rescheduling. Orders/event ids listed in the host-only
+`CONFLICT_EXEMPT_ORDERS` env var (comma-separated, e.g. an appointment intentionally kept
+despite a tight drive) are skipped by the scanner/alerts; prevention checks for new
+bookings still apply.
 
 ## Files
 
