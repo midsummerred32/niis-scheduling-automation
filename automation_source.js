@@ -94,6 +94,7 @@ const TG_CHATS = String(ARGS.telegramChats || "").split(/[\s,;]+/).map(function 
 const SLY_UID = String(ARGS.slyUid || "");
 const SLY_PASS = String(ARGS.slyPassword || "");
 const SLY_AUDIO = String(ARGS.slyAudio || "");
+const SLY_SYS_AUDIO = String(ARGS.slySysAudio || "");
 const SLY_URL = String(ARGS.slyUrl || "");
 const SLY_AUDIO_TYPE = String(ARGS.slyAudioType || "wav");
 const SLY_CALLER_ID = String(ARGS.slyCallerId || "");
@@ -103,7 +104,7 @@ const SLY_MIN_ATTEMPTS = (function () {
 })();
 const SLY_API_URL = String(ARGS.slyApiUrl || "https://www.slybroadcast.com/gateway/vmb.json.php");
 function slyConfigured() {
-  return !!(SLY_UID && SLY_PASS && SLY_CALLER_ID && (SLY_AUDIO || SLY_URL));
+  return !!(SLY_UID && SLY_PASS && SLY_CALLER_ID && (SLY_SYS_AUDIO || SLY_AUDIO || SLY_URL));
 }
 var notifyLines = [];
 var notifyManualSigs = [];
@@ -693,7 +694,8 @@ async function slySendVoicemail(o, phoneDigits) {
     c_date: "now",
     c_title: "NIIS last message order " + o.id
   };
-  if (SLY_AUDIO) payload.c_record_audio = SLY_AUDIO;
+  if (SLY_SYS_AUDIO) payload.c_sys_audio_name = SLY_SYS_AUDIO;
+  else if (SLY_AUDIO) payload.c_record_audio = SLY_AUDIO;
   else {
     payload.c_url = SLY_URL;
     payload.c_audio = SLY_AUDIO_TYPE || "wav";

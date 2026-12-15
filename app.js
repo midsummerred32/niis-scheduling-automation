@@ -136,6 +136,7 @@ async function runRole(role, options) {
       slyUid: process.env.SLYBROADCAST_UID || '',
       slyPassword: process.env.SLYBROADCAST_PASSWORD || '',
       slyAudio: process.env.SLYBROADCAST_AUDIO || '',
+      slySysAudio: process.env.SLYBROADCAST_SYS_AUDIO || '',
       slyUrl: process.env.SLYBROADCAST_AUDIO_URL || '',
       slyAudioType: process.env.SLYBROADCAST_AUDIO_TYPE || 'wav',
       slyCallerId: process.env.SLYBROADCAST_CALLER_ID || '',
