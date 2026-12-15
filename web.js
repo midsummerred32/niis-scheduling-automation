@@ -635,6 +635,15 @@ async function buildSummary(user) {
     optOut: optOut,
     reminders: Object.keys(reminders).map(function (k) { return Object.assign({ eventId: k }, reminders[k]); }),
     appointments: appointments,
+    rescheduleRequests: (Array.isArray(reply.webRescheduleRequests) ? reply.webRescheduleRequests : [])
+      .map(function (r) {
+        return {
+          id: r.id || '', orderId: r.orderId || '', startIso: r.startIso || '',
+          requestedAt: r.requestedAt || '', finishedAt: r.finishedAt || '',
+          status: r.status || '', message: r.message || '',
+          source: r.source || 'single', by: r.by || ''
+        };
+      }).slice(-12).reverse(),
     calendar: { configured: cal.configured, error: cal.error },
     logs: tailLog(120)
   };
@@ -651,6 +660,178 @@ function setControl(action) {
   writeJsonAtomic(file, st);
   appendLog('WEB UI: ' + action + ' requested');
   return { ok: true, paused: !!st.paused, alertsOff: !!st.alertsOff };
+}
+
+/* ---------- web reschedule queue (consumed by the reply job) ----------
+ * Requests are queued in reply state (webRescheduleRequests) like the
+ * pause/alerts flags; the reply automation drains pending entries through
+ * executeReschedule() on its next tick (weekdays, every 10 min) and stamps
+ * status done/error + message, which the dashboard summary surfaces. */
+function etOffsetMs(ms) {
+  const parts = new Intl.DateTimeFormat('en-US', {
+    timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit',
+    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+  }).formatToParts(new Date(ms));
+  const p = {};
+  parts.forEach(function (x) { p[x.type] = x.value; });
+  const wallAsUtc = Date.UTC(Number(p.year), Number(p.month) - 1, Number(p.day),
+    Number(p.hour) % 24, Number(p.minute), Number(p.second));
+  return wallAsUtc - Math.floor(ms / 1000) * 1000;
+}
+function etWallToMs(y, mo, d, hh, mi) {
+  const guess = Date.UTC(y, mo - 1, d, hh, mi);
+  let ms = guess - etOffsetMs(guess);
+  const off2 = etOffsetMs(ms);
+  if (guess - off2 !== ms) ms = guess - off2;
+  return ms;
+}
+function etDateStrOf(ms) {
+  const wall = new Date(ms + etOffsetMs(ms));
+  const p2 = function (n) { return String(n).padStart(2, '0'); };
+  return wall.getUTCFullYear() + '-' + p2(wall.getUTCMonth() + 1) + '-' + p2(wall.getUTCDate());
+}
+function etIsoOf(ms) {
+  const offH = etOffsetMs(ms) / 3600000;
+  const wall = new Date(ms + etOffsetMs(ms));
+  const p2 = function (n) { return String(n).padStart(2, '0'); };
+  return wall.getUTCFullYear() + '-' + p2(wall.getUTCMonth() + 1) + '-' + p2(wall.getUTCDate()) +
+    'T' + p2(wall.getUTCHours()) + ':' + p2(wall.getUTCMinutes()) + ':00' +
+    (offH < 0 ? '-' : '+') + p2(Math.abs(Math.round(offH))) + ':00';
+}
+/* Mirror of automation validSlot(): returns '' when bookable, else a
+ * user-facing reason. The automation re-validates (incl. calendar busy +
+ * travel-drive conflicts) at execution time. */
+function validateSlotEt(ms) {
+  const now = Date.now();
+  if (!ms || isNaN(ms)) return 'Invalid date/time.';
+  if (ms < now + 2 * 3600000) return 'Pick a time at least 2 hours ahead.';
+  if (etDateStrOf(ms) === etDateStrOf(now)) return 'Same-day appointments are not allowed - pick a future Tuesday or Thursday.';
+  const wall = new Date(ms + etOffsetMs(ms));
+  const dow = wall.getUTCDay();
+  const mins = wall.getUTCHours() * 60 + wall.getUTCMinutes();
+  if (dow !== 2 && dow !== 4) return 'Appointments are Tuesday/Thursday only.';
+  if (wall.getUTCMinutes() !== 0 && wall.getUTCMinutes() !== 30) return 'Pick a time on the hour or half hour.';
+  if (mins < 540 || mins + 30 > 1020) return 'Appointments run 9:00 AM-5:00 PM (30-minute visit).';
+  return '';
+}
+function parseWallDate(s) {
+  const m = String(s || '').match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return null;
+  const y = Number(m[1]), mo = Number(m[2]), d = Number(m[3]);
+  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
+  return { y: y, mo: mo, d: d };
+}
+function parseWallTime(s) {
+  const m = String(s || '').match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const hh = Number(m[1]), mi = Number(m[2]);
+  if (hh < 0 || hh > 23 || mi < 0 || mi > 59) return null;
+  return { hh: hh, mi: mi, mins: hh * 60 + mi };
+}
+function queueReschedule(orderId, startMs, meta) {
+  const file = path.join(STATE_DIR, 'reply.json');
+  const st = readJson(file);
+  const list = Array.isArray(st.webRescheduleRequests) ? st.webRescheduleRequests : [];
+  const pending = list.filter(function (r) { return r && r.status === 'pending'; });
+  if (pending.length >= 24 && !pending.some(function (r) { return r.orderId === orderId; })) {
+    return { ok: false, error: 'Too many pending reschedule requests - wait for them to run (next reply check, within ~10 min).' };
+  }
+  const entry = {
+    id: 'wr_' + Date.now().toString(36) + '_' + crypto.randomBytes(3).toString('hex'),
+    orderId: orderId,
+    startMs: startMs,
+    startIso: etIsoOf(startMs),
+    requestedAt: new Date().toISOString(),
+    status: 'pending',
+    source: (meta && meta.source) || 'single',
+    batchId: (meta && meta.batchId) || '',
+    by: (meta && meta.by) || ''
+  };
+  const existingIdx = list.findIndex(function (r) { return r && r.status === 'pending' && r.orderId === orderId; });
+  let stored = entry;
+  if (existingIdx >= 0) {
+    stored = list[existingIdx];
+    stored.startMs = entry.startMs;
+    stored.startIso = entry.startIso;
+    stored.requestedAt = entry.requestedAt;
+    stored.source = entry.source;
+    stored.batchId = entry.batchId;
+    stored.by = entry.by;
+  } else {
+    list.push(entry);
+  }
+  st.webRescheduleRequests = list.slice(-40);
+  writeJsonAtomic(file, st);
+  appendLog('WEB UI: reschedule queued order ' + orderId + ' -> ' + entry.startIso + ' (' + entry.source + ')');
+  return { ok: true, request: stored };
+}
+function handleReschedule(body, user) {
+  const orderId = String(body.orderId || '').trim();
+  if (!/^\d{5,}$/.test(orderId)) return { ok: false, error: 'Invalid order id.' };
+  const wall = String(body.start || '').match(/^(\d{4})-(\d{2})-(\d{2})[T ](\d{1,2}):(\d{2})/);
+  if (!wall) return { ok: false, error: 'Pick a date and time.' };
+  const ms = etWallToMs(Number(wall[1]), Number(wall[2]), Number(wall[3]), Number(wall[4]), Number(wall[5]));
+  const err = validateSlotEt(ms);
+  if (err) return { ok: false, error: err };
+  const by = user && user.type === 'google' ? user.email : (user && user.username) || 'web';
+  return queueReschedule(orderId, ms, { source: 'single', by: by });
+}
+async function handleRescheduleBatch(body, user) {
+  const date = parseWallDate(body.date);
+  const fromT = parseWallTime(body.from);
+  const toT = parseWallTime(body.to);
+  const newDate = parseWallDate(body.newDate);
+  const newTime = parseWallTime(body.newTime);
+  if (!date || !fromT || !toT || !newDate || !newTime) {
+    return { ok: false, error: 'Pick a source date, from/to times, and a destination date/time.' };
+  }
+  if (fromT.mins >= toT.mins) return { ok: false, error: '"From" must be before "To".' };
+  if (fromT.mins < 540 || toT.mins > 1020) return { ok: false, error: 'The window must be within 9:00 AM-5:00 PM.' };
+  const srcAnchorMs = etWallToMs(date.y, date.mo, date.d, fromT.hh, fromT.mi);
+  const dstAnchorMs = etWallToMs(newDate.y, newDate.mo, newDate.d, newTime.hh, newTime.mi);
+  const deltaMs = dstAnchorMs - srcAnchorMs;
+  if (!deltaMs) return { ok: false, error: 'Destination is the same time - pick a different date/time.' };
+  const anchorErr = validateSlotEt(dstAnchorMs);
+  if (anchorErr) return { ok: false, error: 'Destination: ' + anchorErr };
+  const srcDateStr = String(body.date);
+  const cal = await getCalendarEvents();
+  const now = Date.now();
+  const matches = [];
+  (cal.items || []).forEach(function (it) {
+    if (!it.orderId) return;
+    const startMs = Date.parse(it.start || '');
+    if (isNaN(startMs) || startMs <= now) return;
+    if (etDateStrOf(startMs) !== srcDateStr) return;
+    const wall = new Date(startMs + etOffsetMs(startMs));
+    const mins = wall.getUTCHours() * 60 + wall.getUTCMinutes();
+    if (mins < fromT.mins || mins >= toT.mins) return;
+    matches.push({ orderId: it.orderId, eventId: it.id || '', fromMs: startMs, toMs: startMs + deltaMs });
+  });
+  matches.sort(function (a, b) { return a.fromMs - b.fromMs; });
+  if (!matches.length) {
+    return { ok: false, error: 'No upcoming booked appointments with an order id on ' + srcDateStr + ' in that time window.' };
+  }
+  if (matches.length > 16) {
+    return { ok: false, error: 'That matches ' + matches.length + ' appointments - narrow the window (max 16 at a time).' };
+  }
+  const preview = matches.map(function (m) {
+    return {
+      orderId: m.orderId, eventId: m.eventId,
+      fromIso: etIsoOf(m.fromMs), toIso: etIsoOf(m.toMs),
+      fromMs: m.fromMs, toMs: m.toMs
+    };
+  });
+  if (body.preview) return { ok: true, preview: true, count: preview.length, matches: preview };
+  const by = user && user.type === 'google' ? user.email : (user && user.username) || 'web';
+  const batchId = 'wb_' + Date.now().toString(36) + '_' + crypto.randomBytes(2).toString('hex');
+  const queued = [];
+  for (let i = 0; i < matches.length; i++) {
+    const r = queueReschedule(matches[i].orderId, matches[i].toMs, { source: 'batch', batchId: batchId, by: by });
+    if (!r.ok) return { ok: false, error: r.error, queued: queued };
+    queued.push({ orderId: matches[i].orderId, fromIso: etIsoOf(matches[i].fromMs), toIso: etIsoOf(matches[i].toMs) });
+  }
+  appendLog('WEB UI: batch reschedule queued ' + queued.length + ' appointment(s) ' + batchId);
+  return { ok: true, count: queued.length, batchId: batchId, queued: queued };
 }
 
 /* ---------- HTTP server ---------- */
@@ -934,6 +1115,16 @@ const server = http.createServer(async function (req, res) {
     if (req.method === 'POST' && url.pathname === '/api/control') {
       const body = await readBody(req);
       const result = setControl(String(body.action || ''));
+      return send(res, result.ok ? 200 : 400, 'application/json', JSON.stringify(result));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/reschedule') {
+      const body = await readBody(req);
+      const result = handleReschedule(body, user);
+      return send(res, result.ok ? 200 : 400, 'application/json', JSON.stringify(result));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/reschedule-batch') {
+      const body = await readBody(req);
+      const result = await handleRescheduleBatch(body, user);
       return send(res, result.ok ? 200 : 400, 'application/json', JSON.stringify(result));
     }
     if (req.method === 'GET' && url.pathname === '/api/orders') {

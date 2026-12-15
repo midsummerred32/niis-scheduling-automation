@@ -74,6 +74,12 @@ reminder texts.
   MONROEVILLE | Phone (216) … | Customer said: "…"`).
 - **Web dashboard** — port **8787**, HTTP Basic auth and/or **Sign in with Google**
   (restricted to `GOOGLE_ALLOWED_DOMAIN`, default `@leavittunited.com`; see Setup).
+  Each upcoming appointment with an order id has a **Reschedule** button (pick the new
+  date/time; same Tue/Thu/no-same-day/drive-time validation, customer texted the new
+  time via the reply job within ~10 min), plus a **batch mover**: pick a date and a
+  from–to time window and every appointment starting in that window shifts by the
+  same offset to the destination date/time (preview lists each move; per-appointment
+  results appear under “Reschedule requests”).
   Shows queue/last run reports,
   today's texts, replies, offered/booked times, upcoming calendar appointments with
   addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/

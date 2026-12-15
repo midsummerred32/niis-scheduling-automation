@@ -154,6 +154,7 @@ if (!ST.conflictResolutions) ST.conflictResolutions = {};
 if (ST.tgOffset == null) ST.tgOffset = 0;
 if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;
+if (!Array.isArray(ST.webRescheduleRequests)) ST.webRescheduleRequests = [];
 
 /* ---------- shared state between the two production jobs ---------- */
 /* The cold-text job reads the reply job's saved state (opt-outs, bookings and
@@ -3311,6 +3312,91 @@ try {
           }
         }
       } catch (e) { STATS.replyErrors.push("manual-reschedule:" + String(e && e.message ? e.message : e).slice(0, 60)); }
+    }
+    /* Web-dashboard reschedule requests (POST /api/reschedule in web.js queues
+     * into reply state): same executeReschedule path as MANUAL_RESCHEDULE and
+     * Telegram /reschedule. Processes oldest-first (web batch moves queue in
+     * chronological order), up to 8 per run while the time budget allows.
+     * Left pending while paused or in dry runs so a test run never consumes
+     * a real operator request. */
+    if (!ST.paused && !DRY && Array.isArray(ST.webRescheduleRequests)) {
+      var wrDone = 0;
+      for (var wri = 0; wri < ST.webRescheduleRequests.length && wrDone < 8 && canStart(12000); wri++) {
+        var wr = ST.webRescheduleRequests[wri];
+        if (!wr || wr.status !== "pending") continue;
+        wrDone++;
+        try {
+          var wrId = String(wr.orderId || "").trim();
+          var wrMs = Number(wr.startMs) || Date.parse(String(wr.startIso || ""));
+          var wrRec = ST.replies[wrId];
+          var wrOrder = null;
+          for (var wqi = 0; wqi < queue.length; wqi++) if (queue[wqi].id === wrId) wrOrder = queue[wqi];
+          if (!wrOrder) {
+            var wrEvs = await gcalSyncableEvents();
+            if (wrEvs) for (var wei = 0; wei < wrEvs.length; wei++) {
+              if (wrEvs[wei].orderId === wrId) {
+                wrOrder = { id: wrId, phone: wrEvs[wei].phone, address: wrEvs[wei].address || wrEvs[wei].location || "", city: "", zip: "", attempts: 0, dnt: false };
+                break;
+              }
+            }
+            if (!wrOrder && wrRec && wrRec.booked) {
+              wrOrder = { id: wrId, phone: wrRec.contactPhone || "", address: "", city: "", zip: "", attempts: 0, dnt: false };
+            }
+          }
+          if (!wrId || isNaN(wrMs) || !wrOrder || !wrRec || !wrRec.booked) {
+            wr.status = "error";
+            wr.message = "Order not found or not booked (queue/state/calendar lookup failed). Nothing changed.";
+          } else if (!validSlot(wrMs)) {
+            wr.status = "error";
+            wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today): " +
+              fmtDay(wrMs) + " " + fmtTime(wrMs) + ". Nothing changed.";
+          } else {
+            var wrDest = digitsOf(wrRec.contactPhone) || digitsOf(wrOrder.phone);
+            var wrRes = await executeReschedule(wrOrder, wrRec, wrMs, wrDest);
+            if (wrRes.ok) {
+              wrRec.action = "rescheduled";
+              wrRec.at = new Date(NOW).toISOString();
+              wrRec.textOk = wrRes.textOk; wrRec.niisOk = wrRes.niisOk; wrRec.niisErr = wrRes.niisErr || "";
+              ST.replies[wrId] = wrRec;
+              wr.status = "done";
+              wr.message = "Moved " + fmtDay(wrRes.oldStart) + " " + fmtTime(wrRes.oldStart) + " -> " +
+                fmtDay(wrRes.start) + " " + fmtTime(wrRes.start) +
+                (wrRes.textOk ? "; customer texted the new time." : "; WARNING customer confirmation text failed - please text them.") +
+                (wrRes.niisOk ? " NIIS updated." : " WARNING NIIS update failed - please correct NIIS manually.");
+              STATS.replyRescheduled.push(wrId + " web reschedule " + fmtDay(wrRes.oldStart) + " " + fmtTime(wrRes.oldStart) + " -> " +
+                fmtDay(wrRes.start) + " " + fmtTime(wrRes.start) + " (dashboard)" +
+                (wrRes.textOk ? "" : " [confirm text failed]") + (wrRes.niisOk ? "" : " [NIIS update failed]"));
+              if (!wrRes.niisOk) {
+                notifyLines.push("Appointment rescheduled on calendar but NIIS update failed: " + orderAlertContext(wrOrder, wrDest) +
+                  " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please correct NIIS manually.");
+              }
+              if (!wrRes.textOk) {
+                notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(wrOrder, wrDest) +
+                  " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please text the customer manually.");
+              }
+            } else if (wrRes.err === "already-that-time") {
+              wr.status = "done";
+              wr.message = "Already booked at " + fmtDay(wrMs) + " " + fmtTime(wrMs) + " - no change needed.";
+            } else if (wrRes.err === "conflict") {
+              wr.status = "error";
+              wr.message = "That slot (" + fmtDay(wrMs) + " " + fmtTime(wrMs) + ") conflicts with another appointment, including drive time between addresses. Nothing changed - pick another time.";
+            } else {
+              wr.status = "error";
+              wr.message = "Reschedule failed (" + wrRes.err + "). Nothing changed (or the calendar already moved - check NIIS).";
+            }
+          }
+          wr.finishedAt = new Date(NOW).toISOString();
+        } catch (e) {
+          wr.status = "error";
+          wr.message = "Error: " + String(e && e.message ? e.message : e).slice(0, 120);
+          wr.finishedAt = new Date(NOW).toISOString();
+        }
+      }
+      /* Prune finished requests older than 7 days; keep the newest 20. */
+      var wrCut = NOW - 7 * 86400000;
+      ST.webRescheduleRequests = ST.webRescheduleRequests.filter(function (r) {
+        return r && (r.status === "pending" || !r.finishedAt || Date.parse(r.finishedAt) > wrCut);
+      }).slice(-20);
     }
     if (!ST.paused) {
       try {

@@ -154,6 +154,22 @@ async function runRole(role, options) {
     const res = await factory(input, tools);
     if (res && res.state && typeof res.state === 'object') {
       res.state.__runs = (res.state.__runs || 0) + 1;
+      if (role === 'reply') {
+        /* The web dashboard may queue reschedule requests into reply.json
+         * while this run was in flight (state was loaded at run start).
+         * Merge any disk-only requests back in so they are not lost;
+         * entries this run processed keep their in-memory status. */
+        try {
+          const disk = readState('reply');
+          const diskReqs = Array.isArray(disk.webRescheduleRequests) ? disk.webRescheduleRequests : [];
+          if (diskReqs.length) {
+            const mem = Array.isArray(res.state.webRescheduleRequests) ? res.state.webRescheduleRequests : [];
+            const seen = new Set(mem.map(r => r && r.id));
+            diskReqs.forEach(r => { if (r && r.id && !seen.has(r.id)) mem.push(r); });
+            res.state.webRescheduleRequests = mem;
+          }
+        } catch (e) {}
+      }
       writeState(role, res.state);
     }
     const secs = ((Date.now() - started) / 1000).toFixed(1);
