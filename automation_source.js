@@ -692,18 +692,43 @@ function latestInbound(th) {
   return { lastOut: lastOut, inbound: inbound };
 }
 
+/* Extract phone numbers from free text (formats like 216-555-1212,
+ * (216) 555 1212, 2165551212, +1 216 555 1212). */
+function extractPhoneNumbers(text) {
+  var s = String(text || "");
+  var re = /(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})\b/g;
+  var out = [];
+  var m;
+  while ((m = re.exec(s)) !== null) {
+    var before = m.index > 0 ? s.charAt(m.index - 1) : "";
+    if (/\d/.test(before)) continue;
+    var d = m[1] + m[2] + m[3];
+    if (/^(\d)\1{9}$/.test(d)) continue;
+    out.push({ digits: d, index: m.index, raw: m[0] });
+  }
+  return out;
+}
+
+/* Most recent alternate number the customer mentioned in an inbound message
+ * (e.g. "contact my property manager at 216-555-1234"). Scans newest first. */
 function findAltNumber(items, ownDigits) {
-  for (var i = 0; i < items.length; i++) {
+  for (var i = (items || []).length - 1; i >= 0; i--) {
     if (items[i].fromMe) continue;
-    var t = items[i].text || "";
-    var re = /\(?\b(\d{3})\)?[-.\s]?(\d{3})[-.\s]?(\d{4})\b/g;
-    var m;
-    while ((m = re.exec(t)) !== null) {
-      var d = m[1] + m[2] + m[3];
-      if (d !== ownDigits && !/^(\d)\1{9}$/.test(d)) return d;
+    var nums = extractPhoneNumbers(items[i].text || "");
+    for (var k = nums.length - 1; k >= 0; k--) {
+      if (nums[k].digits !== ownDigits) return nums[k].digits;
     }
   }
   return "";
+}
+
+/* Send to an alternate contact number: open/read its thread first, then send
+ * into that thread (or start a new one if there is no thread yet). */
+async function sendToContact(gvTab, digits, message, alreadyOnThread) {
+  if (alreadyOnThread) return await sendExistingThread(gvTab, digits, message);
+  var th = await readThread(gvTab, digits);
+  if (th && th.items && th.items.length) return await sendExistingThread(gvTab, digits, message);
+  return await sendNewThread(gvTab, digits, message);
 }
 
 /* ---------- Google Calendar + customer reply handling ---------- */
@@ -822,15 +847,16 @@ async function gcalBusy(fromMs, toMs) {
   }
 }
 
-async function gcalBook(o, startMs) {
+async function gcalBook(o, startMs, contactDigits) {
   var tok = await gcalToken();
   if (!tok) return { ok: false, err: "auth" };
   var endMs = startMs + VISIT_MIN * 60000;
   var loc = addrShort(o) + (o.zip ? " " + o.zip : "");
+  var eventPhone = digitsOf(contactDigits) || digitsOf(o.phone);
   var body = {
     summary: "USAA Inspection - " + (o.address || o.id),
     location: loc,
-    description: "Order " + o.id + ". Booked from the customer's text reply by the NIIS automation. Phone " + digitsOf(o.phone) + ".",
+    description: "Order " + o.id + ". Booked from the customer's text reply by the NIIS automation. Phone " + eventPhone + ".",
     start: { dateTime: isoEt(startMs), timeZone: "America/New_York" },
     end: { dateTime: isoEt(endMs), timeZone: "America/New_York" }
   };
@@ -880,9 +906,63 @@ async function gcalBookedIds() {
   }
 }
 
-/* Appointments on the calendar for today (ET), parsed from the event fields
- * gcalBook stores: summary "USAA Inspection - <address>", location = address,
- * description contains "Order <id>" and "Phone <digits>". */
+/* Parse an inspection calendar event into { orderId, phone, location }. Handles
+ * both automation bookings (summary "USAA Inspection - <address>", location =
+ * address, description "Order <id> ... Phone <digits>") and self-bookings from
+ * the Google appointment links ("Akron/Cleveland Property Inspections (Name)",
+ * description lines: Booked by / name / email / phone / Property address / addr). */
+function parseInspectionEvent(it) {
+  if (!it || it.status === "cancelled") return null;
+  var sm = String(it.summary || "");
+  if (!(/\bUSAA\b|Property Inspections?\b/i.test(sm))) return null;
+  var descRaw = String(it.description || "");
+  var lines = descRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ")
+    .split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+  var phone = "";
+  for (var i = 0; i < lines.length; i++) {
+    var pl = lines[i].match(/\bPhone\b\s*:?\s*(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})\b/i);
+    if (pl) { phone = pl[1] + pl[2] + pl[3]; break; }
+  }
+  if (!phone) {
+    for (var k = 0; k < lines.length; k++) {
+      if (/@/.test(lines[k])) continue; /* skip email lines */
+      var dl = lines[k].replace(/\D/g, "");
+      if (dl.length === 11 && dl.charAt(0) === "1") dl = dl.slice(1);
+      if (dl.length === 10 && /^[+()\d\s.\-]+$/.test(lines[k]) && !/Property|address/i.test(lines[k])) {
+        phone = dl; break;
+      }
+    }
+  }
+  if (!phone) {
+    var gm = descRaw.replace(/<[^>]+>/g, " ").replace(/<br\s*\/?>/gi, "\n")
+      .match(/(?:^|[^\d@])(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})\b/);
+    if (gm) phone = gm[1] + gm[2] + gm[3];
+  }
+  var addr = "";
+  for (var a = 0; a < lines.length; a++) {
+    var am = lines[a].match(/^Property address\b\s*:?\s*(.*)$/i);
+    if (am) {
+      if (am[1]) addr = am[1].trim();
+      else if (lines[a + 1]) addr = lines[a + 1].trim();
+      break;
+    }
+  }
+  var om = descRaw.replace(/<[^>]+>/g, " ").match(/\bOrder\s+(\d{5,})/i);
+  var loc = String(it.location || "").trim() || addr;
+  var st = it.start && (it.start.dateTime || it.start.date);
+  var ms = st ? Date.parse(st) : NaN;
+  if (!it.id || isNaN(ms) || !phone) return null;
+  return {
+    eventId: it.id,
+    orderId: om ? om[1] : "",
+    phone: phone,
+    start: ms,
+    location: loc,
+    summary: sm
+  };
+}
+
+/* Appointments on the calendar for today (ET). */
 async function gcalTodayAppointments() {
   var tok = await gcalToken();
   if (!tok) return null;
@@ -904,22 +984,8 @@ async function gcalTodayAppointments() {
     }
     var out = [];
     (j.items || []).forEach(function (it) {
-      if (it.status === "cancelled") return;
-      if (!/^USAA Inspection/i.test(String(it.summary || ""))) return;
-      var om = String(it.description || "").match(/\bOrder\s+(\d{5,})/i);
-      if (!om) return;
-      var pm = String(it.description || "").match(/\bPhone\s+(\d{10})\b/i);
-      var st = it.start && (it.start.dateTime || it.start.date);
-      var ms = st ? Date.parse(st) : NaN;
-      if (!it.id || isNaN(ms)) return;
-      out.push({
-        eventId: it.id,
-        orderId: om[1],
-        phone: pm ? pm[1] : "",
-        start: ms,
-        location: String(it.location || ""),
-        summary: String(it.summary || "")
-      });
+      var ev = parseInspectionEvent(it);
+      if (ev) out.push(ev);
     });
     return out;
   } catch (e) {
@@ -937,13 +1003,17 @@ async function sendAppointmentReminders() {
     var a = appts[i];
     var seen = ST.reminders[a.eventId];
     if (seen && seen.date === ET.today) continue;
-    if (a.start < NOW - 30 * 60000) continue; /* already well past */
-    if (!canStart(12000)) { STATS.reminderErrors.push(a.orderId + ":deferred"); break; }
-    var d = digitsOf(a.phone);
-    if (!d) { STATS.reminderErrors.push(a.orderId + ":no-phone"); continue; }
-    if (ST.optOut[d] || ST.optOut[a.orderId]) continue;
-    if (ST.replies[a.orderId] && ST.replies[a.orderId].action === "optout") continue;
-    var msg = "Reminder: your USAA inspection is today at " + fmtTime(a.start) +
+    if (a.start <= NOW) continue; /* appointment already started or past */
+    var label = a.orderId || a.location || a.eventId.slice(0, 8);
+    if (!canStart(12000)) { STATS.reminderErrors.push(label + ":deferred"); break; }
+    var eventPhone = digitsOf(a.phone);
+    var recRem = a.orderId ? ST.replies[a.orderId] : null;
+    var d = (recRem && digitsOf(recRem.contactPhone)) || eventPhone;
+    if (!d) { STATS.reminderErrors.push(label + ":no-phone"); continue; }
+    if (ST.optOut[d] || ST.optOut[eventPhone] || ST.optOut[a.orderId]) continue;
+    if (recRem && recRem.action === "optout") continue;
+    var kind = /^USAA Inspection/i.test(a.summary) ? "USAA inspection" : "property inspection";
+    var msg = "Reminder: your " + kind + " is today at " + fmtTime(a.start) +
       (a.location ? " at " + a.location : "") + ". It takes 5-10 minutes. " +
       "I'll text when I'm on the way. Thanks, Matt Leavitt.";
     var th = await readThread(gvTab, d);
@@ -951,7 +1021,7 @@ async function sendAppointmentReminders() {
       ? await sendExistingThread(gvTab, d, msg)
       : await sendNewThread(gvTab, d, msg);
     if (!sres || !sres.ok) {
-      STATS.reminderErrors.push(a.orderId + ":text:" + ((sres && sres.err) || "unverified"));
+      STATS.reminderErrors.push(label + ":text:" + ((sres && sres.err) || "unverified"));
       continue;
     }
     ST.reminders[a.eventId] = {
@@ -959,9 +1029,10 @@ async function sendAppointmentReminders() {
       ts: new Date(NOW).toISOString(),
       orderId: a.orderId,
       phone: d,
-      time: fmtTime(a.start)
+      time: fmtTime(a.start),
+      summary: a.summary
     };
-    STATS.reminders.push(a.orderId + " (" + fmtTime(a.start) + ")");
+    STATS.reminders.push(label + " (" + fmtTime(a.start) + ")");
   }
 }
 
@@ -1186,6 +1257,17 @@ async function handleReply(o, th, stt) {
   var rec = ST.replies[o.id] || {};
   if (rec.key === key) return { action: "already", rec: rec };
 
+  var ownDigits = digitsOf(o.phone);
+  var rawAltNums = extractPhoneNumbers(raw).map(function (x) { return x.digits; })
+    .filter(function (d) { return d !== ownDigits; });
+  if (rawAltNums.length) {
+    rec.contactPhone = rawAltNums[rawAltNums.length - 1];
+  } else if (!digitsOf(rec.contactPhone)) {
+    var histAlt = findAltNumber(th.items, ownDigits);
+    if (histAlt) rec.contactPhone = histAlt;
+  }
+  var contactDigits = digitsOf(rec.contactPhone) || ownDigits;
+
   var norm = " " + raw.toLowerCase().replace(/[^a-z0-9:. ]+/g, " ").replace(/\s+/g, " ") + " ";
 
   function remember(action, extra) {
@@ -1199,7 +1281,10 @@ async function handleReply(o, th, stt) {
 
   if (/\b(unsubscribe|remove me|do not text|don t text|no more texts|no more messages|stop texting|stop text|stop messaging|stop sending (me )?(texts|messages))\b/.test(norm) ||
       /(^|\s)(please\s+)?stop(\s+please)?\s*[.!]*\s*$/.test(norm)) {
-    ST.optOut[digitsOf(o.phone) || o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    ST.optOut[ownDigits || o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    if (digitsOf(rec.contactPhone) && digitsOf(rec.contactPhone) !== ownDigits) {
+      ST.optOut[digitsOf(rec.contactPhone)] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    }
     remember("optout");
     return { action: "optout", raw: raw };
   }
@@ -1212,7 +1297,7 @@ async function handleReply(o, th, stt) {
 
   var choiceReply = !!(rec && rec.slots && rec.slots.length) &&
     /^(?:option\s*|number\s*|#\s*)?[123](?:\s*(?:works|please|is fine|good|ok|okay))?\s*[.!?]*$/i.test(String(raw || "").trim());
-  var wants = choiceReply || /\b(schedul|appointment|appt|available|availability|come by|come out|come over|stop by|visit|inspect|photos?|morning|afternoon|noon|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december)\b/.test(norm) ||
+  var wants = choiceReply || rawAltNums.length > 0 || /\b(schedul|appointment|appt|available|availability|come by|come out|come over|stop by|visit|inspect|photos?|morning|afternoon|noon|monday|tuesday|wednesday|thursday|friday|saturday|january|february|march|april|may|june|july|august|september|october|november|december)\b/.test(norm) ||
     /\b\d{1,2}(:\d{2})?\s*(am|pm)\b/.test(norm);
   var negative = /\b(not interested|no thanks|no thank you|sold|already (booked|scheduled|done|completed|handled)|cancel|wrong number)\b/.test(norm);
   if (!wants || negative) {
@@ -1231,9 +1316,9 @@ async function handleReply(o, th, stt) {
     if (busy == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
     if (!busyConflict(busy, startMs, startMs + VISIT_MIN * 60000)) {
       if (DRY) { remember("dry-book", { slots: [isoEt(startMs)] }); return { action: "dry-book", start: startMs, raw: raw }; }
-      var bk = await gcalBook(o, startMs);
+      var bk = await gcalBook(o, startMs, contactDigits);
       if (!bk.ok) { remember("error", { err: "book:" + bk.err }); return { action: "error", note: "book:" + bk.err, raw: raw }; }
-      var sr = await sendExistingThread(gvTab, digitsOf(o.phone), confirmText(o, startMs));
+      var sr = await sendToContact(gvTab, contactDigits, confirmText(o, startMs), contactDigits === ownDigits);
       remember("booked", { booked: { id: bk.id, start: isoEt(startMs) }, slots: [isoEt(startMs)], textOk: !!(sr && sr.ok) });
       return { action: "booked", start: startMs, textOk: !!(sr && sr.ok), eventId: bk.id, raw: raw };
     }
@@ -1268,7 +1353,7 @@ async function handleReply(o, th, stt) {
 
   if (DRY) { remember("dry-propose", { slots: slots.map(isoEt) }); return { action: "dry-propose", slots: slots, raw: raw }; }
 
-  var pr = await sendExistingThread(gvTab, digitsOf(o.phone), proposalText(o, slots));
+  var pr = await sendToContact(gvTab, contactDigits, proposalText(o, slots), contactDigits === ownDigits);
   if (!pr || !pr.ok) {
     /* Keep the same message eligible so the next run can try the text again. */
     remember("propose-failed");
@@ -1296,7 +1381,10 @@ async function replyScan(byPhone, maxReads) {
     if (!o) continue;
     var sig = String(it.when || "") + "|" + String(it.body || "");
     var known = ST.replies[o.id];
-    if (known && known.listSig === sig) continue; /* already handled (manual / opt-out) */
+    /* Track handled signatures per thread: the customer may move the
+     * conversation to an alternate contact number, leaving the original thread's
+     * last message unchanged. */
+    if (known && (known.listSig === sig || (known.sigs && known.sigs[sig]))) continue;
     if (!canStart(IS_REPLY ? 9000 : 16000)) break;
     reads++;
     var th = await readThread(gvTab, it.phone);
@@ -1304,7 +1392,13 @@ async function replyScan(byPhone, maxReads) {
     if (!stt.inbound) continue;
     await recordReply(o, th, stt);
     var rr = ST.replies[o.id];
-    if (rr && rr.action !== "error" && rr.action !== "propose-failed") rr.listSig = sig;
+    if (rr && rr.action !== "error" && rr.action !== "propose-failed") {
+      rr.listSig = sig;
+      if (!rr.sigs || typeof rr.sigs !== "object") rr.sigs = {};
+      rr.sigs[sig] = true;
+      var sigKeys = Object.keys(rr.sigs);
+      if (sigKeys.length > 10) sigKeys.slice(0, sigKeys.length - 10).forEach(function (sk) { delete rr.sigs[sk]; });
+    }
   }
   return reads;
 }
@@ -1313,8 +1407,9 @@ async function replyScan(byPhone, maxReads) {
 async function recordReply(o, th, stt) {
   repliedSet.add(o.id);
   var r = await handleReply(o, th, stt);
-  var alt = findAltNumber(th.items, digitsOf(o.phone));
-  var suf = alt ? " alt " + alt : "";
+  var rrec = ST.replies[o.id] || {};
+  var alt = digitsOf(rrec.contactPhone) || findAltNumber(th.items, digitsOf(o.phone));
+  var suf = alt && alt !== digitsOf(o.phone) ? " alt " + alt : "";
 
   if (r.action === "booked") {
     STATS.replyBooked.push(o.id + " -> " + fmtDay(r.start) + " " + fmtTime(r.start) + suf + (r.textOk ? "" : " [confirm text failed]"));
@@ -1565,6 +1660,11 @@ try {
     for (var bp = 0; bp < queue.length; bp++) {
       var pd = digitsOf(queue[bp].phone);
       if (pd && !byPhone[pd] && !ST.optOut[pd]) byPhone[pd] = queue[bp];
+      /* Also watch any alternate contact number the customer gave us (e.g. a
+       * property manager) so replies from that number map back to this order. */
+      var preRec = ST.replies[queue[bp].id];
+      var preAlt = preRec && digitsOf(preRec.contactPhone);
+      if (preAlt && preAlt !== pd && !byPhone[preAlt] && !ST.optOut[preAlt]) byPhone[preAlt] = queue[bp];
     }
     if (!ST.paused) {
       try {

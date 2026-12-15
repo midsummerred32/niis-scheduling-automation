@@ -14,9 +14,13 @@ reminder texts.
   weekdays only. Scans Google Voice threads, answers customer replies, proposes open
   Tuesday/Thursday slots, books a named or numbered valid slot on Google Calendar, sends
   the confirmation text, and logs the attempt.
-- **Appointment reminders** — the reply job checks today's `USAA Inspection` calendar
-  events and sends one reminder text per appointment on the day of the visit (state keyed
-  by calendar event id + date, so it never repeats).
+- **Alternate contact numbers** — if a customer provides a different number in the
+  thread (e.g. “contact my property manager at 216-555-1234”), that number is saved on
+  the order and all proposals, booking confirmations, reminders, and replies from that
+  thread are handled there.
+- **Appointment reminders** — the reply job checks today's `USAA Inspection` and
+  `Property Inspections` calendar events and sends one reminder text per appointment on
+  the day of the visit (state keyed by calendar event id + date, so it never repeats).
 - **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
   Telegram only); `/status`, `/text <id>`, `/pause`, `/resume`, `/alerts on|off` are
   handled by the reply job. Telegram polling and commands only run inside this app.

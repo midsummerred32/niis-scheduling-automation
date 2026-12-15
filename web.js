@@ -124,25 +124,57 @@ async function getCalendarEvents() {
     });
     const j = await r.json();
     if (!r.ok) return { configured: true, items: [], error: (j.error && j.error.message) || ('http ' + r.status) };
-    const items = (j.items || [])
-      .filter(function (it) { return it.status !== 'cancelled' && /^USAA Inspection/i.test(String(it.summary || '')); })
-      .map(function (it) {
-        const desc = String(it.description || '');
-        const om = desc.match(/\bOrder\s+(\d{5,})/i);
-        const pm = desc.match(/\bPhone\s+(\d{10})\b/i);
-        const start = it.start && (it.start.dateTime || it.start.date);
-        return {
-          id: it.id,
-          summary: it.summary,
-          location: it.location || '',
-          orderId: om ? om[1] : '',
-          phone: pm ? pm[1] : '',
-          start: start || '',
-          description: desc,
-          htmlLink: it.htmlLink || ''
-        };
-      })
-      .filter(function (x) { return x.start; });
+    const items = [];
+    (j.items || []).forEach(function (it) {
+      if (it.status === 'cancelled') return;
+      const sm = String(it.summary || '');
+      if (!(/\bUSAA\b|Property Inspections?\b/i.test(sm))) return;
+      const descRaw = String(it.description || '');
+      const lines = descRaw.replace(/<br\s*\/?>/gi, '\n').replace(/<[^>]+>/g, ' ')
+        .split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
+      let phone = '';
+      for (let i = 0; i < lines.length; i++) {
+        const pl = lines[i].match(/\bPhone\b\s*:?\s*(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})\b/i);
+        if (pl) { phone = pl[1] + pl[2] + pl[3]; break; }
+      }
+      if (!phone) {
+        for (let k = 0; k < lines.length; k++) {
+          if (/@/.test(lines[k])) continue;
+          const dl = lines[k].replace(/\D/g, '');
+          const d10 = (dl.length === 11 && dl.charAt(0) === '1') ? dl.slice(1) : dl;
+          if (d10.length === 10 && /^[+()\d\s.\-]+$/.test(lines[k]) && !/Property|address/i.test(lines[k])) {
+            phone = d10; break;
+          }
+        }
+      }
+      if (!phone) {
+        const gm = descRaw.replace(/<[^>]+>/g, ' ').replace(/<br\s*\/?>/gi, '\n')
+          .match(/(?:^|[^\d@])(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})\b/);
+        if (gm) phone = gm[1] + gm[2] + gm[3];
+      }
+      let addr = '';
+      for (let a = 0; a < lines.length; a++) {
+        const am = lines[a].match(/^Property address\b\s*:?\s*(.*)$/i);
+        if (am) {
+          if (am[1]) addr = am[1].trim();
+          else if (lines[a + 1]) addr = lines[a + 1].trim();
+          break;
+        }
+      }
+      const om = descRaw.replace(/<[^>]+>/g, ' ').match(/\bOrder\s+(\d{5,})/i);
+      const start = it.start && (it.start.dateTime || it.start.date);
+      if (!start) return;
+      items.push({
+        id: it.id,
+        summary: sm,
+        location: String(it.location || '').trim() || addr,
+        orderId: om ? om[1] : '',
+        phone: phone,
+        start: start,
+        description: descRaw,
+        htmlLink: it.htmlLink || ''
+      });
+    });
     return { configured: true, items: items, error: '' };
   } catch (e) {
     return { configured: true, items: [], error: String(e && e.message ? e.message : e).slice(0, 200) };
@@ -224,6 +256,7 @@ async function buildSummary() {
       slots: Array.isArray(r.slots) ? r.slots : [],
       booked: r.booked || null,
       textOk: r.textOk,
+      contactPhone: r.contactPhone || '',
       err: r.err || ''
     };
   }).sort(function (a, b) { return String(b.at).localeCompare(String(a.at)); });
