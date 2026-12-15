@@ -41,6 +41,12 @@ reminder texts.
 - **Appointment reminders** — the reply job checks today's `USAA Inspection` and
   `Property Inspections` calendar events and sends one reminder text per appointment on
   the day of the visit (state keyed by calendar event id + date, so it never repeats).
+- **Morning agenda for Matt** — on weekday mornings, the reply job sends one agenda
+  text to the number(s) in `AGENDA_PHONE` listing today's inspections in time order
+  (time, address/location, contact phone, and order id when known). It normally goes
+  out on the first reply run at or after 7:00 AM ET, is recorded once per day in
+  `agendaSent`, retries after a failed send until 10:00 AM ET, and stays silent when
+  there are no inspections that day.
 - **Slybroadcast ringless voicemail (optional)** — when configured via
   `SLYBROADCAST_*` env vars, orders reaching the final attempt before close-out
   (`SLYBROADCAST_MIN_ATTEMPTS`, default `2` prior attempts) get a ringless voicemail
@@ -94,6 +100,7 @@ address as its location, order id and phone in the description.
    - `NIIS_USER`, `NIIS_PASS`
    - `GCAL_CLIENT_ID`, `GCAL_CLIENT_SECRET`, `GCAL_REFRESH`, `GCAL_CALENDAR`
    - `NOTIFY_PHONE` (comma-separated; first is primary, rest backup copies)
+   - `AGENDA_PHONE` (comma-separated morning-agenda recipients; e.g. Matt only)
    - `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` (optional)
    - `WEB_USER`, `WEB_PASSWORD` (required for the dashboard; use a strong password)
    - `SLYBROADCAST_UID`, `SLYBROADCAST_PASSWORD`, `SLYBROADCAST_CALLER_ID`, and

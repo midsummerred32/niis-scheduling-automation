@@ -131,6 +131,7 @@ async function runRole(role, options) {
     const args = {
       role: role,
       notifyPhone: process.env.NOTIFY_PHONE || '',
+      agendaPhone: process.env.AGENDA_PHONE || '',
       telegramToken: process.env.TELEGRAM_TOKEN || '',
       telegramChats: process.env.TELEGRAM_CHATS || '',
       slyUid: process.env.SLYBROADCAST_UID || '',

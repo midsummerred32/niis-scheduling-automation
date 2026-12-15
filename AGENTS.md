@@ -17,8 +17,8 @@ NIIS, sends day-of reminders, and serves a password-protected web dashboard.
   paused while this Docker scheduler runs. Check before resuming anything desktop.
 - **Do not weaken browser security** or find another way around a denied permission.
 - **Do not send a test text to Matt (4407240536).** He is the backup alert recipient
-  only. Test to Trevor (2165092893) or a customer-approved number instead, and only
-  with the user's OK.
+  and the dedicated morning-agenda recipient — never use him for tests. Test to Trevor
+  (2165092893) or a customer-approved number instead, and only with the user's OK.
 - **Weekdays only** (ET). Cold texting runs 7:00 AM–6:00 PM ET; the reply role runs
   all day on weekdays; day-of reminders keep the 7 AM–6 PM ET window.
 
@@ -31,10 +31,12 @@ every 10 seconds:
 | Role | Minutes | Window (ET, weekdays) | Job |
 |---|---|---|---|
 | `cold` | :00/:10/:20/:30/:40/:50 | 7:00–18:59 (hours 7–18) | Close-outs + cold texts (+ Slybroadcast voicemail at final attempt) |
-| `reply` | :05/:15/:25/:35/:45/:55 | all day (weekdays) | Customer replies, calendar booking, calendar→NIIS sync, day-of reminders*, Telegram commands |
+| `reply` | :05/:15/:25/:35/:45/:55 | all day (weekdays) | Customer replies, calendar booking, calendar→NIIS sync, day-of reminders*, morning agenda†, Telegram commands |
 
 *Reminders are dispatched from the reply job but gated to 7 AM–6 PM ET inside
 `sendAppointmentReminders()` in `automation_source.js`.
+†The morning agenda is dispatched from the reply job, normally on the first run at
+or after 7 AM ET and only when today has inspections; see Alerts below.
 
 The Docker scheduler is the production owner. State is per-role JSON on disk
 (`state/cold.json`, `state/reply.json`); `daily` / `all` is only for manual runs.
@@ -92,6 +94,10 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
   `@NIIS1738Bot`, chat `5376514131` via `NOTIFY_PHONE` / `TELEGRAM_*`.
 - Order-related alert texts include order id + property address + phone +
   the customer's exact message (`orderAlertContext()` in `automation_source.js`).
+- **Morning agenda:** the reply job texts `AGENDA_PHONE` once per weekday morning
+  (first run at/after 7 AM ET; retries until 10 AM) with today's inspection times,
+  addresses/locations, phones, and order ids. Silent when there are no inspections;
+  `ST.agendaSent` prevents duplicates. This is separate from `NOTIFY_PHONE` alerts.
 
 ## Developing & testing
 

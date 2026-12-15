@@ -82,6 +82,10 @@ const MAX_REPLY_READS = (ARGS.maxReplyReads == null) ? (IS_REPLY ? 5 : 2) : Numb
  * Set per job via args.notifyPhone (comma-separated; first = primary, rest are
  * backup copies). Empty disables alerts. */
 const NOTIFY_PHONES = String(ARGS.notifyPhone || "").split(/[\s,;]+/).map(function (s) { return s.replace(/\D/g, ""); }).filter(function (s) { return s.length >= 10; });
+/* Morning agenda recipients (comma-separated, via args.agendaPhone): the reply
+ * job texts these numbers once per weekday morning with today's inspection
+ * appointments. Separate from NOTIFY_PHONES so the agenda goes only to Matt. */
+const AGENDA_PHONES = String(ARGS.agendaPhone || "").split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 /* Telegram command bot (optional): args.telegramToken + args.telegramChats
  * (comma-separated chat ids allowed to issue commands / receive alerts).
  * The reply job polls commands each run; both jobs mirror attention alerts
@@ -134,6 +138,7 @@ if (!ST.reminders) ST.reminders = {};
 if (!ST.voicemails) ST.voicemails = {};
 if (!ST.selfBookedSync) ST.selfBookedSync = {};
 if (!ST.deferredUntil) ST.deferredUntil = {};
+if (!ST.agendaSent) ST.agendaSent = {};
 if (ST.tgOffset == null) ST.tgOffset = 0;
 if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;
@@ -1421,6 +1426,76 @@ async function sendAppointmentReminders() {
   }
 }
 
+/* Morning agenda text for Matt: today's inspections, earliest first. */
+function morningAgendaText(appts, nowMs) {
+  var sorted = (appts || []).slice().sort(function (a, b) { return a.start - b.start; });
+  var lines = ["Morning agenda - " + fmtDay(nowMs || NOW)];
+  if (!sorted.length) {
+    lines.push("No inspections scheduled today.");
+    return lines.join("\n");
+  }
+  var seen = {};
+  var unique = [];
+  for (var ui = 0; ui < sorted.length; ui++) {
+    if (sorted[ui].eventId) {
+      if (seen[sorted[ui].eventId]) continue;
+      seen[sorted[ui].eventId] = true;
+    }
+    unique.push(sorted[ui]);
+  }
+  lines.push(unique.length === 1 ? "1 inspection today:" : unique.length + " inspections today:");
+  var shown = 0;
+  for (var i = 0; i < unique.length; i++) {
+    var a = unique[i];
+    if (shown >= 12) {
+      lines.push("+ " + (unique.length - shown) + " more (see calendar)");
+      break;
+    }
+    var where = a.location || a.address || "";
+    lines.push(fmtTime(a.start) + (where ? " - " + where : "") + (a.phone ? " - " + fmtPhone(a.phone) : "") + (a.orderId ? " - Order " + a.orderId : ""));
+    shown++;
+  }
+  return lines.join("\n").slice(0, 1500);
+}
+
+/* Send the morning agenda once per weekday (first reply run at/after 7 AM ET,
+ * retries until 10 AM on failure). Silent on days with no inspections. Marked
+ * sent only after a verified delivery to at least one agenda recipient. */
+async function maybeSendMorningAgenda() {
+  if (DRY || ST.paused || !AGENDA_PHONES.length) return;
+  if (ST.agendaSent && ST.agendaSent.date === ET.today) return;
+  var clk = etClock(NOW);
+  if (clk.dow < 1 || clk.dow > 5 || clk.hh < 7 || clk.hh >= 10) return;
+  if (!canStart(15000)) return;
+  var appts = await gcalTodayAppointments();
+  if (appts == null || !appts.length) return;
+  var enriched = appts.map(function (a) {
+    var recA = a.orderId ? ST.replies[a.orderId] : null;
+    var ph = (recA && digitsOf(recA.contactPhone)) || a.phone;
+    return { start: a.start, eventId: a.eventId, location: a.location, address: a.address, phone: ph, orderId: a.orderId };
+  });
+  var msg = morningAgendaText(enriched, NOW);
+  var anyOk = false;
+  for (var i = 0; i < AGENDA_PHONES.length; i++) {
+    if (!canStart(9000)) break;
+    var phone = AGENDA_PHONES[i];
+    try {
+      var th = await readThreadCached(gvTab, phone);
+      var res = (th.items.length === 0)
+        ? await sendNewThread(gvTab, phone, msg)
+        : await sendExistingThread(gvTab, phone, msg);
+      if (res && res.ok) anyOk = true;
+      else STATS.agendaErrors.push(phone + ":text:" + ((res && res.err) || "unverified"));
+    } catch (e) {
+      STATS.agendaErrors.push(phone + ":text:" + String(e && e.message ? e.message : e).slice(0, 40));
+    }
+  }
+  if (anyOk) {
+    ST.agendaSent = { date: ET.today, ts: new Date(NOW).toISOString(), count: appts.length };
+    STATS.agendaSent.push(appts.length + (appts.length === 1 ? " appointment" : " appointments"));
+  }
+}
+
 function busyConflict(busy, s, e) {
   var pad = TRAVEL_MIN * 60000;
   for (var i = 0; i < (busy || []).length; i++) {
@@ -2244,6 +2319,8 @@ const STATS = {
   replyBooked: [],
   reminders: [],
   reminderErrors: [],
+  agendaSent: [],
+  agendaErrors: [],
   replyProposed: [],
   replyManual: [],
   replyDeferred: [],
@@ -2322,8 +2399,12 @@ try {
     try { await pollTelegramCommands(queue); } catch (e) { STATS.errors.push("telegram:" + String(e && e.message ? e.message : e).slice(0, 40)); }
   }
 
-  /* Day-of appointment reminder texts (reply job, once per event per day). */
+  /* Morning agenda to Matt (reply job, once per weekday morning when he has
+   * inspections today), then day-of appointment reminder texts. */
   if (IS_REPLY && !ST.paused) {
+    try { await maybeSendMorningAgenda(); } catch (e) {
+      STATS.agendaErrors.push("agenda:" + String(e && e.message ? e.message : e).slice(0, 40));
+    }
     try { await sendAppointmentReminders(); } catch (e) {
       STATS.reminderErrors.push("reminder:" + String(e && e.message ? e.message : e).slice(0, 40));
     }
@@ -2670,6 +2751,8 @@ try {
     if (STATS.selfBookedManual.length) P.push("Self-booked today needing manual NIIS entry: " + STATS.selfBookedManual.slice(0, 10).join(", "));
     if (STATS.reminders.length) P.push("Appointment reminders sent: " + STATS.reminders.slice(0, 10).join(", "));
     if (STATS.reminderErrors.length) P.push("Reminder issues: " + STATS.reminderErrors.slice(0, 5).join(" | "));
+    if (STATS.agendaSent.length) P.push("Morning agenda sent to Matt: " + STATS.agendaSent.join(", "));
+    if (STATS.agendaErrors.length) P.push("Agenda issues: " + STATS.agendaErrors.slice(0, 5).join(" | "));
     if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
     if (STATS.replyProposed.length) P.push("Times proposed: " + STATS.replyProposed.slice(0, 10).join(", "));
     if (STATS.replyDeferred.length) P.push("Customer-requested deferrals: " + STATS.replyDeferred.slice(0, 10).join(", "));
