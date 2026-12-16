@@ -34,6 +34,11 @@ reminder texts.
   Telegram `/text` for that order until that date. A clear “now works / go ahead” lifts
   the hold. A dated “don't text me until <date>” is treated as a deferral, not a
   permanent opt-out (permanent words like “unsubscribe” still opt out).
+  **Manual deferral:** an operator can set a defer date anytime with
+  Telegram `/defer <orderId> YYYY-MM-DD` (e.g. `/defer 7480446 2026-12-25`) or via
+  the web dashboard order search — click the **Defer** button next to an order and
+  enter a date. Use `/undefer <orderId>` (or click **Undo**) to clear a deferral so
+  normal contact resumes on the next run.
 - **Rescheduling booked appointments** — booked customers stay watched even after
   their order leaves the unscheduled queue (synthetic orders are built from their
   calendar events). If they text “move it to Thursday 11am”, give a concrete new time,
@@ -66,7 +71,8 @@ reminder texts.
   `Left message (Automated Slybroadcast).`. If Slybroadcast fails, the run falls back
   to the normal Google Voice text; when unconfigured, cold texting is unchanged.
 - **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
-  Telegram only); `/status`, `/text <id>`, `/reschedule <id> <date time>`, `/pause`,
+  Telegram only); `/status`, `/text <id>`, `/defer <id> YYYY-MM-DD`,
+  `/undefer <id>`, `/reschedule <id> <date time>`, `/pause`,
   `/resume`, `/alerts on|off` are handled by the reply job. Telegram polling and
   commands only run inside this app.
   Order-related alerts include the order id, property address, phone number, and the
