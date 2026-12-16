@@ -215,6 +215,10 @@ To apply new code to the production VM (Proxmox VM 102 `niis-automation` on `too
 # 1. Push your changes (CI builds ghcr.io/midsummerred32/niis-scheduling-automation:latest)
 git add -A && git commit -m "Your message" && git push origin main
 
+# 1a. Wait for the GitHub Actions build to finish before pulling (it takes ~1-2 min):
+gh run list -L 1          # confirm the run is completed / success
+#    (pulling before CI finishes grabs the OLD image because pull_policy is `missing`)
+
 # 2. On the production VM: pull the fresh image and restart
 ssh niis "cd ~/niis-automation && docker compose pull && docker compose up -d"
 
