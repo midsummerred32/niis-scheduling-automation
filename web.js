@@ -670,15 +670,17 @@ async function buildSummary(user) {
     })(),
     customerReplies: (function () {
       const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      const resolvedManual = reply.resolvedManual || {};
       const needsHuman = [];
       Object.keys(reply.replies || {}).forEach(function (key) {
         const r = reply.replies[key] || {};
-        if (r.action === 'manual' && !(r.human || r.key?.includes('human'))) {
+        if (r.action === 'manual' && !r.human) {
           needsHuman.push({
             id: key,
-            orderId: r.orderId || 'unknown',
+            orderId: key,
             text: r.text || '',
-            status: 'Needs handling'
+            status: 'Needs handling',
+            resolved: !!resolvedManual[key]
           });
         }
       });
@@ -1280,16 +1282,18 @@ const server = http.createServer(async function (req, res) {
     }
     if (req.method === 'GET' && url.pathname === '/api/customer-replies') {
       const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      const resolvedManual = reply.resolvedManual || {};
       // Items that need a human to step in: manual actions where the automation did NOT mark `human`.
       const needsHuman = [];
       Object.keys(reply.replies || {}).forEach(function (key) {
         const r = reply.replies[key] || {};
-        if (r.action === 'manual' && !(r.human || (r.key && String(r.key).indexOf('human') >= 0))) {
+        if (r.action === 'manual' && !r.human) {
           needsHuman.push({
             id: key,
-            orderId: r.orderId || 'unknown',
+            orderId: key,
             text: r.text || '',
-            status: 'Needs handling'
+            status: 'Needs handling',
+            resolved: !!resolvedManual[key]
           });
         }
       });
@@ -1333,7 +1337,8 @@ const server = http.createServer(async function (req, res) {
       const issueId = String(body.issueId || '').trim();
       if (!issueId) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Missing issue id.' }));
       const reply = readJson(path.join(STATE_DIR, 'reply.json'));
-      if (!reply.resolvedManual) reply.resolvedManual[issueId] = new Date().toISOString();
+      if (!reply.resolvedManual) reply.resolvedManual = {};
+      reply.resolvedManual[issueId] = new Date().toISOString();
       writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply);
       appendLog('WEB UI: customer reply ' + issueId + ' resolved');
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));

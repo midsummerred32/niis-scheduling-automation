@@ -376,12 +376,11 @@
       $('reschedCard').style.display = 'none';
     }
     /* Human interventions */
-    var hreq = (s.humanIssues || []).slice();
+    var hreq = (s.humanIssues || []).filter(function (h) { return !h.resolved; });
     if (hreq.length) {
       $('humanIssuesCard').style.display = '';
       $('humanIssues').innerHTML = '<table><thead><tr><th>Order</th><th>Human message</th><th>Status</th><th></th></tr></thead><tbody>' +
         hreq.map(function (h) {
-          if (h.resolved) return '';
           return '<tr><td class="mono">' + esc(h.orderId || 'unknown') + '</td><td>' + esc(h.text) + '</td>' +
             '<td><span class="badge warn">Needs handling</span></td>' +
             '<td><button type="button" class="btn small ok" data-issue="' + esc(h.id) + '">Mark resolved</button></td></tr>';
@@ -391,12 +390,11 @@
     }
      
     /* Customer replies & tapbacks needing human review */
-    var creq = (s.customerReplies || []).slice();
+    var creq = (s.customerReplies || []).filter(function (c) { return !c.resolved; });
     if (creq.length) {
       $('customerRepliesCard').style.display = '';
       $('customerReplies').innerHTML = '<table><thead><tr><th>Order</th><th>Customer message</th><th>Status</th><th></th></tr></thead><tbody>' +
         creq.map(function (c) {
-          if (c.resolved) return '';
           return '<tr><td class="mono">' + esc(c.orderId || 'unknown') + '</td><td>' + esc(c.text) + '</td>' +
             '<td><span class="badge warn">Needs handling</span></td>' +
             '<td><button type="button" class="btn small ok" data-issue="' + esc(c.id) + '">Mark resolved</button></td></tr>';
