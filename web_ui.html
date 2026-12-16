@@ -153,6 +153,11 @@
     <div class="small muted" style="margin-bottom:8px">Threads where a human (Matt/Trevor) already replied — the automation does not answer over them. Mark each as resolved once you've handled it.</div>
     <div id="humanIssues"></div>
   </section>
+  <section class="card" id="customerRepliesCard" style="display:none">
+    <h2>Customer replies &amp; tapbacks needing human review</h2>
+    <div class="small muted">Threads where the automation could not parse the reply automatically and needs a human to step in. Mark each as resolved once handled.</div>
+    <div id="customerReplies"></div>
+  </section>
   <section class="card">
     <h2>NIIS order search</h2>
     <form id="orderSearchForm" class="searchbar">
@@ -384,6 +389,22 @@
     } else {
       $('humanIssuesCard').style.display = 'none';
     }
+     
+    /* Customer replies & tapbacks needing human review */
+    var creq = (s.customerReplies || []).slice();
+    if (creq.length) {
+      $('customerRepliesCard').style.display = '';
+      $('customerReplies').innerHTML = '<table><thead><tr><th>Order</th><th>Customer message</th><th>Status</th><th></th></tr></thead><tbody>' +
+        creq.map(function (c) {
+          if (c.resolved) return '';
+          return '<tr><td class="mono">' + esc(c.orderId || 'unknown') + '</td><td>' + esc(c.text) + '</td>' +
+            '<td><span class="badge warn">Needs handling</span></td>' +
+            '<td><button type="button" class="btn small ok" data-issue="' + esc(c.id) + '">Mark resolved</button></td></tr>';
+        }).join('') + '</tbody></table>';
+    } else {
+      $('customerRepliesCard').style.display = 'none';
+    }
+    
     updateBatchPreview();
 
     /* Replies */
@@ -654,6 +675,7 @@
   async function resolveIssue(issueId) {
     try {
       await postJson('/api/human-issues/resolve', { issueId: issueId });
+      await postJson('/api/customer-replies/resolve', { issueId: issueId });
       await load();
       showBanner('Marked issue ' + issueId + ' resolved.', true);
     } catch (e) {

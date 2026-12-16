@@ -2289,6 +2289,17 @@ function cleanInboundText(item) {
   return t.replace(/\s*more_vert\s*$/i, "").replace(/[\s,.;:]+$/, "").replace(/\s+/g, " ").trim();
 }
 
+/* Detect whether a cleaned inbound text is ONLY a tapback/reaction emoji.
+ * Returns true if the text, after stripping all emoji, is empty/whitespace. */
+function isTapbackText(txt) {
+  var s = String(txt || "");
+  // Strip any emoji characters (broad BMP + astral ranges)
+  var cleaned = s.replace(/[\u{1F300}-\u{1F5FF}\u{1F600}-\u{1F64F}\u{1F680}-\u{1F6FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/gu, " ").trim();
+  // Remove common non-emoji words/phrases that sometimes appear alongside reactions
+  cleaned = cleaned.replace(/\b(thanks|thx|thank|sure|ok|okay|great|nice|cool|lol|haha|wow)\b/gi, "").trim();
+  return cleaned.length === 0;
+}
+
 /* Outbound messages the automation itself sends all start with one of these
  * templates; anything else outbound in a customer thread was typed by a human
  * (Matt/Trevor), so the automation must not answer over it. */
@@ -2680,6 +2691,11 @@ async function handleReply(o, th, stt) {
   if (humanOut) {
     remember("manual", { humanThread: true, humanText: humanOut.text });
     return { action: "manual", raw: raw, human: true };
+  }
+  // Tapbacks/reactions (emoji like 👍, ❤️, 😊…) are customer responses, not human handovers —
+  // a message that is only a reaction is skipped instead of being handed off for human review.
+  if (isTapbackText(raw)) {
+    return { action: "skip" };
   }
 
   /* Already on the calendar. A reschedule request ("move it to Thursday
