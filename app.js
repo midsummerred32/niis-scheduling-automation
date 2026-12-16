@@ -264,7 +264,7 @@ async function main() {
       runRole(role, {}).catch(function (e) { log('tick error ' + role + ': ' + e); });
     }
   }
-  setInterval(function () { tick().catch(function (e) { log('tick loop error: ' + e); }); }, 10000);
+  setInterval(function () { tick().catch(function (e) { log('tick loop error: ' + e); }); }, 2000);
   tick().catch(function (e) { log('initial tick error: ' + e); });
   setInterval(function () {}, 3600000);
 }
