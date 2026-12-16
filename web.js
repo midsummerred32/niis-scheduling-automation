@@ -398,12 +398,16 @@ async function searchNiisOrders(query, type, fresh) {
       parsed.orders.forEach(function (o) {
         const tx = cold.texted && cold.texted[o.id];
         const rp = reply.replies && reply.replies[o.id];
+        let du = null;
+        if (reply.deferredUntil && reply.deferredUntil[o.id]) du = reply.deferredUntil[o.id];
+        if (cold.deferredUntil && cold.deferredUntil[o.id]) du = du || cold.deferredUntil[o.id];
         o.automation = {
           textedToday: !!(tx && tx.date === today),
           lastTextDate: tx ? (tx.date || '') : '',
           replyAction: rp ? (rp.action || '') : '',
           bookedStart: rp && rp.booked ? (rp.booked.start || '') : '',
-          replyText: rp && rp.text ? String(rp.text).slice(0, 120) : ''
+          replyText: rp && rp.text ? String(rp.text).slice(0, 120) : '',
+          deferredUntil: du ? { until: du.until || du.date || null, date: du.date || (du.until ? String(du.until).slice(0, 10) : '') } : { until: null, date: '' }
         };
       });
       result = {
@@ -1291,6 +1295,38 @@ const server = http.createServer(async function (req, res) {
       });
       needsHuman.sort(function (a, b) { return (a.id < b.id ? 1 : (a.id > b.id ? -1 : 0)); });
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, customerReplies: needsHuman }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/defer') {
+      const body = await readBody(req);
+      const orderId = String(body.orderId || '').trim();
+      const dateStr = String(body.date || '').trim();
+      if (!orderId) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Missing orderId.' }));
+      if (!dateStr) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Missing date (YYYY-MM-DD).' }));
+      // Validate YYYY-MM-DD format
+      var m = dateStr.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+      if (!m) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Invalid date format. Use YYYY-MM-DD.' }));
+      var y = parseInt(m[1], 10), mo = parseInt(m[2], 10), d = parseInt(m[3], 10);
+      if (mo < 1 || mo > 12 || d < 1 || d > 31) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Invalid date values.' }));
+      var targetMs = etWallToMs(y, mo, d, 0, 0);
+      const reply2 = readJson(path.join(STATE_DIR, 'reply.json'));
+      if (!reply2.deferredUntil) reply2.deferredUntil = {};
+      reply2.deferredUntil[orderId] = { until: targetMs, date: dateStr, ts: new Date().toISOString(), text: 'Manual defer via web UI', assumed: true };
+      writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply2);
+      appendLog('WEB UI: order ' + orderId + ' deferred until ' + dateStr);
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/undefer') {
+      const body = await readBody(req);
+      const orderId = String(body.orderId || '').trim();
+      if (!orderId) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Missing orderId.' }));
+      const reply3 = readJson(path.join(STATE_DIR, 'reply.json'));
+      if (reply3.deferredUntil && reply3.deferredUntil[orderId]) {
+        delete reply3.deferredUntil[orderId];
+        writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply3);
+        appendLog('WEB UI: order ' + orderId + ' deferral cleared');
+        return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
+      }
+      return send(res, 404, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Order has no active deferral.' }));
     }
     if (req.method === 'POST' && url.pathname === '/api/customer-replies/resolve') {
       const body = await readBody(req);

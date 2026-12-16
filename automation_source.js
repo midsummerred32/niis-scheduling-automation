@@ -3020,6 +3020,8 @@ async function recordReply(o, th, stt) {
 const TG_HELP = "NIIS bot commands:\n" +
   "/status - queue, texts today, pending logs, held replies\n" +
   "/text <orderId> - send the standard text to that order now\n" +
+  "/defer <orderId> <YYYY-MM-DD> - stop contacting an order until that date (e.g. /defer 7480446 2026-12-25)\n" +
+  "/undefer <orderId> - clear a deferral so the order resumes normal contact\n" +
   "/reschedule <orderId> <date time> - move a booked appointment (e.g. /reschedule 7480446 2026-12-17 11:00)\n" +
   "/pause - pause all automation work (replies included)\n" +
   "/resume - resume work\n" +
@@ -3178,6 +3180,50 @@ async function pollTelegramCommands(queue) {
         else reply = "Usage: /alerts on|off (currently " + (ST.alertsOff ? "off" : "on") + ")";
       } else if (cmd === "/text") {
         reply = await tgForceText(byId, arg);
+      } else if (cmd === "/defer") {
+        // /defer <orderId> [YYYY-MM-DD] - manually set a defer date for an order
+        // e.g. /defer 7480446 2026-12-25  (stops cold texts until that date)
+        var parts = arg ? arg.split(/\s+/) : [];
+        var deferId = parts.shift() || "";
+        var dateSpec = parts.join(" ").trim() || "";
+        if (!deferId) return reply = "Usage: /defer <orderId> [YYYY-MM-DD]";
+        // Resolve the date: if none given, ask for one; if given, parse it
+        var targetMs = 0;
+        if (dateSpec) {
+          // Try YYYY-MM-DD first
+          var m = dateSpec.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+          if (m) {
+            targetMs = etMs(parseInt(m[1], 10), parseInt(m[2], 10) || 1, parseInt(m[3], 10) || 1, 0, 0);
+          } else {
+            // Try parseDeferUntil-style relative date
+            var parsed = parseDeferUntil(dateSpec, NOW);
+            if (parsed && parsed.ms && parsed.ms > NOW) {
+              targetMs = parsed.ms;
+            } else {
+              return reply = "Could not parse date: " + dateSpec + ". Use YYYY-MM-DD or a relative phrase like 'next month'.";
+            }
+          }
+        } else {
+          return reply = "Usage: /defer <orderId> YYYY-MM-DD\nExample: /defer 7480446 2026-12-25";
+        }
+        if (targetMs > 0) {
+          if (!ST.deferredUntil) ST.deferredUntil = {};
+          ST.deferredUntil[deferId] = { until: isoEt(targetMs), date: fmtDay(targetMs), ts: new Date(NOW).toISOString(), text: "Manual defer via /defer", assumed: true };
+          remember("deferred", { deferredUntil: fmtEtMs(targetMs), deferText: "Manual defer via /defer", slots: undefined });
+          reply = "Order " + deferId + " deferred until " + fmtDay(targetMs) + ". No cold texts, close-outs, or voicemails until then.";
+        }
+      } else if (cmd === "/undefer") {
+        // /undefer <orderId> - clear a manual defer date
+        var parts = arg ? arg.split(/\s+/) : [];
+        var undefId = (parts.shift() || "").trim();
+        if (!undefId) return reply = "Usage: /undefer <orderId>";
+        if (ST.deferredUntil && ST.deferredUntil[undefId]) {
+          delete ST.deferredUntil[undefId];
+          if (remember) remember("deferred", { deferredUntil: undefined, deferText: undefined, slots: undefined });
+          reply = "Order " + undefId + " deferral cleared. Automation will contact it on the next run.";
+        } else {
+          reply = "Order " + undefId + " has no active deferral.";
+        }
       } else if (cmd === "/reschedule") {
         reply = await tgReschedule(arg);
       } else if (cmd.charAt(0) === "/") {

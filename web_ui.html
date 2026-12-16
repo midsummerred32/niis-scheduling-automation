@@ -493,14 +493,21 @@
         else if (o.automation.lastTextDate) auto.push('<span class="small">Last text ' + esc(o.automation.lastTextDate) + '</span>');
         if (o.automation.replyText) auto.push('<div class="small">“' + esc(o.automation.replyText) + '”</div>');
       }
+      var deferred = o.automation && o.automation.deferredUntil ? (o.automation.deferredUntil.until ? (o.automation.deferredUntil.date || '') : null) : null;
       return '<tr><td class="mono">' + esc(o.id) + '</td><td>' + esc(o.name || '—') +
         '<div class="small">' + esc(o.policy || '') + '</div></td><td>' + esc(o.address || '—') +
         '<div class="small">' + esc(o.city || '') + '</div></td><td>' + esc(o.dueDate || '—') +
         '<div class="small">' + esc(o.daysActive ? o.daysActive + ' days' : '') + (o.report ? ' ' + esc(o.report) : '') + '</div></td><td>' +
-        status + '</td><td>' + (auto.length ? auto.join(' ') : '<span class="small">—</span>') + '</td></tr>';
+        status + '</td><td>' + (auto.length ? auto.join(' ') : '<span class="small">—</span>') + '</td>' +
+        (deferred ? '<td><span class="badge warn">Deferred</span> ' + esc(deferred) + '</td>' :
+         '<td></td>') +
+        '<td>' + (deferred
+          ? ''
+          : '<button class="btn tiny ok" data-order="' + esc(o.id) + '" data-action="defer">Defer</button>') + '</td>' +
+        '</tr>';
     }).join('');
     $('orderSearchMeta').textContent = j.total + ' result' + (j.total === 1 ? '' : 's') + (j.cached ? ' · cached' : '') + ' · ' + fmtTs(j.searchedAt);
-    $('orderSearchResults').innerHTML = '<table><thead><tr><th>Order</th><th>Name / Policy</th><th>Address</th><th>Due</th><th>NIIS status</th><th>Automation</th></tr></thead><tbody>' + rows + '</tbody></table>';
+    $('orderSearchResults').innerHTML = '<table><thead><tr><th>Order</th><th>Name / Policy</th><th>Address</th><th>Due</th><th>NIIS status</th><th>Automation</th><th>Deferred</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
   }
 
   async function runOrderSearch(fresh) {
@@ -578,6 +585,27 @@
     if (b) resolveIssue(b.getAttribute('data-issue'));
   });
   $('orderSearchForm').addEventListener('submit', function (ev) { ev.preventDefault(); runOrderSearch(true); });
+  document.addEventListener('click', function (ev) {
+    var b = ev.target && ev.target.closest ? ev.target.closest('[data-order][data-action]') : null;
+    if (!b) return;
+    var orderId = b.getAttribute('data-order');
+    var action = b.getAttribute('data-action');
+    if (action === 'defer') {
+      var datePrompt = prompt('Enter defer date (YYYY-MM-DD, e.g. 2026-12-25):');
+      if (!datePrompt) return;
+      postJson('/api/defer', { orderId: orderId, date: datePrompt }).then(function (j) {
+        if (j.ok) showBanner('Order ' + orderId + ' deferred until ' + datePrompt + '.', true);
+        else showBanner('Failed: ' + (j.error || ''), false);
+        load();
+      }).catch(function (e) { showBanner('Error: ' + (e && e.message ? e.message : e), false); });
+    } else if (action === 'undefer') {
+      postJson('/api/undefer', { orderId: orderId }).then(function (j) {
+        if (j.ok) showBanner('Order ' + orderId + ' deferral cleared.', true);
+        else showBanner('Failed: ' + (j.error || ''), false);
+        load();
+      }).catch(function (e) { showBanner('Error: ' + (e && e.message ? e.message : e), false); });
+    }
+  });
   $('btnOrderClear').addEventListener('click', function () {
     $('orderSearchQ').value = '';
     $('orderSearchMeta').textContent = '';
