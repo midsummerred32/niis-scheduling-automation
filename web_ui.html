@@ -702,14 +702,8 @@
 
   async function resolveIssue(issueId) {
     try {
-      // Determine which API to use based on issueId format:
-      // - humanHold keys contain "|" (e.g., "orderId|text")
-      // - reply keys are plain strings
-      if (issueId && issueId.includes('|')) {
-        await postJson('/api/human-issues/resolve', { issueId: issueId });
-      } else {
-        await postJson('/api/customer-replies/resolve', { issueId: issueId });
-      }
+      await postJson('/api/human-issues/resolve', { issueId: issueId });
+      await postJson('/api/customer-replies/resolve', { issueId: issueId });
       await load();
       showBanner('Marked issue ' + issueId + ' resolved.', true);
     } catch (e) {
