@@ -200,6 +200,35 @@ docker compose stop                      # pause everything
 docker compose up -d                     # start everything
 ```
 
+### Updating the production VM from GitHub
+
+The Docker scheduler is built/pushed by GitHub Actions on every push to `main`.  
+To apply new code to the production VM (Proxmox VM 102 `niis-automation` on `tootsieroll`, `ssh niis`, 192.168.7.213):
+
+```bash
+# 1. Push your changes (CI builds ghcr.io/midsummerred32/niis-scheduling-automation:latest)
+git add -A && git commit -m "Your message" && git push origin main
+
+# 2. On the production VM: pull the fresh image and restart
+ssh niis "cd ~/niis-automation && docker compose pull && docker compose up -d"
+
+# 3. Verify both services are up and the scheduler is ticking
+ssh niis "cd ~/niis-automation && docker compose ps"
+ssh niis "docker logs --tail 50 niis-automation"
+```
+
+> **Gotcha:** `docker compose pull` sometimes stalls on the large Chromium layer on this host.  
+> Fast workaround — rebuild a thin layer that only copies the changed JS/HTML files:
+>
+> ```dockerfile
+> FROM ghcr.io/midsummerred32/niis-scheduling-automation:latest
+> COPY --chown=node:node app.js automation_source.js web.js web_ui.html ./
+> ```
+> ```bash
+> ssh niis "cd ~/niis-automation && docker build -t ghcr.io/midsummerred32/niis-scheduling-automation:latest -f Dockerfile.thin . && docker compose up -d --no-build"
+> ```
+> (`docker compose up -d` alone keeps the old image — always pull or rebuild.)
+
 Dry run (no texts/logs, throwaway state):
 
 ```bash
