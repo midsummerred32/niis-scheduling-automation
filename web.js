@@ -646,6 +646,24 @@ async function buildSummary(user) {
           source: r.source || 'single', by: r.by || ''
         };
       }).slice(-12).reverse(),
+    humanIssues: (function () {
+      var reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      var humanHold = reply.humanHold || {};
+      var resolvedManual = reply.resolvedManual || {};
+      var out = [];
+      Object.keys(humanHold).forEach(function (key) {
+        var parts = key.split('|');
+        out.push({
+          id: key,
+          orderId: parts[0] || 'unknown',
+          text: parts.slice(1).join('|') || '',
+          resolved: !!resolvedManual[key],
+          raisedAt: typeof humanHold[key] === 'object' && humanHold[key] ? humanHold[key] : ''
+        });
+      });
+      out.sort(function (a, b) { return (a.id < b.id ? 1 : (a.id > b.id ? -1 : 0)); });
+      return out;
+    })(),
     calendar: { configured: cal.configured, error: cal.error },
     logs: tailLog(120)
   };
@@ -1219,6 +1237,36 @@ const server = http.createServer(async function (req, res) {
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({
         ok: true, request: rq, notified: notified, githubIssueUrl: githubIssueUrl(rq)
       }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/human-issues') {
+      const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      const humanHold = reply.humanHold || {};
+      const resolvedManual = reply.resolvedManual || {};
+      const issues = [];
+      Object.keys(humanHold).forEach(function (key) {
+        const parts = key.split('|');
+        const oid = parts[0] || 'unknown';
+        const raw = parts.slice(1).join('|') || '';
+        issues.push({
+          id: key,
+          orderId: oid,
+          text: raw,
+          resolved: !!resolvedManual[key]
+        });
+      });
+      issues.sort(function (a, b) { return (a.id < b.id ? 1 : (a.id > b.id ? -1 : 0)); });
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, issues: issues }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/human-issues/resolve') {
+      const body = await readBody(req);
+      const issueId = String(body.issueId || '').trim();
+      if (!issueId) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Missing issue id.' }));
+      const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      if (!reply.resolvedManual) reply.resolvedManual = {};
+      reply.resolvedManual[issueId] = new Date().toISOString();
+      writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply);
+      appendLog('WEB UI: human issue ' + issueId + ' resolved');
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
     }
     return send(res, 404, 'text/plain', 'Not found');
   } catch (e) {

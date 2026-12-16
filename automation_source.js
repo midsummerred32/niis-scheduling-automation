@@ -151,6 +151,7 @@ if (!ST.agendaSent) ST.agendaSent = {};
 if (!ST.travelCache) ST.travelCache = {};
 if (!ST.travelGeo) ST.travelGeo = {};
 if (!ST.conflictResolutions) ST.conflictResolutions = {};
+if (!ST.resolvedManual) ST.resolvedManual = {};
 if (ST.tgOffset == null) ST.tgOffset = 0;
 if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;

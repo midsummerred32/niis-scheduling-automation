@@ -148,6 +148,11 @@
     <h2>Reschedule requests</h2>
     <div id="reschedRequests"></div>
   </section>
+  <section class="card" id="humanIssuesCard" style="display:none">
+    <h2>Human interventions</h2>
+    <div class="small muted" style="margin-bottom:8px">Threads where a human (Matt/Trevor) already replied — the automation does not answer over them. Mark each as resolved once you've handled it.</div>
+    <div id="humanIssues"></div>
+  </section>
   <section class="card">
     <h2>NIIS order search</h2>
     <form id="orderSearchForm" class="searchbar">
@@ -365,6 +370,20 @@
     } else {
       $('reschedCard').style.display = 'none';
     }
+    /* Human interventions */
+    var hreq = (s.humanIssues || []).slice();
+    if (hreq.length) {
+      $('humanIssuesCard').style.display = '';
+      $('humanIssues').innerHTML = '<table><thead><tr><th>Order</th><th>Human message</th><th>Status</th><th></th></tr></thead><tbody>' +
+        hreq.map(function (h) {
+          if (h.resolved) return '';
+          return '<tr><td class="mono">' + esc(h.orderId || 'unknown') + '</td><td>' + esc(h.text) + '</td>' +
+            '<td><span class="badge warn">Needs handling</span></td>' +
+            '<td><button type="button" class="btn small ok" data-issue="' + esc(h.id) + '">Mark resolved</button></td></tr>';
+        }).join('') + '</tbody></table>';
+    } else {
+      $('humanIssuesCard').style.display = 'none';
+    }
     updateBatchPreview();
 
     /* Replies */
@@ -533,6 +552,10 @@
   $('btnAlertsOff').addEventListener('click', function () { control('alerts-off'); });
   $('btnRefresh').addEventListener('click', load);
   $('btnLogout').addEventListener('click', function () { window.location.href = '/auth/logout'; });
+  document.addEventListener('click', function (ev) {
+    var b = ev.target && ev.target.closest ? ev.target.closest('[data-issue]') : null;
+    if (b) resolveIssue(b.getAttribute('data-issue'));
+  });
   $('orderSearchForm').addEventListener('submit', function (ev) { ev.preventDefault(); runOrderSearch(true); });
   $('btnOrderClear').addEventListener('click', function () {
     $('orderSearchQ').value = '';
@@ -626,6 +649,16 @@
   function closeReschedule() {
     $('rsModal').classList.remove('show');
     currentRs = null;
+  }
+
+  async function resolveIssue(issueId) {
+    try {
+      await postJson('/api/human-issues/resolve', { issueId: issueId });
+      await load();
+      showBanner('Marked issue ' + issueId + ' resolved.', true);
+    } catch (e) {
+      $('humanIssuesError').textContent = String(e && e.message ? e.message : e);
+    }
   }
   async function postJson(url, body) {
     var r = await fetch(url, {
