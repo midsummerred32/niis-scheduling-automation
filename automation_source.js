@@ -706,7 +706,7 @@ async function tgSend(chatId, text) {
 async function maybeNotify(lines) {
   if (DRY || !lines.length) return false;
   if (ST.alertsOff || peer.alertsOff) return false;
-  var msg = "NIIS bot needs your attention (" + ET.hhmm + " ET):\n" + lines.slice(0, 6).join("\n") + "\nDetails are in your NIIS session chat.";
+  var msg = "NIIS bot needs your attention (" + ET.hhmm + " ET):\n" + lines.slice(0, 6).join("\n") + "\nDetails are in the NIIS dashboard (Last run report).";
   var anyOk = false;
   for (var ci = 0; ci < TG_CHATS.length; ci++) {
     if (!canStart(4000)) break;
@@ -1480,7 +1480,11 @@ function bookedOnCalendar(bookedIds, id, phone) {
 /* Calendar-link self-bookings and automation reply-bookings that should be
  * mirrored into NIIS's appointment form. Only inspection events with a usable
  * phone/order id are considered; plain-calendar events are ignored. */
+var _gcalEvsTried = false;
+var _gcalEvsCache = null;
 async function gcalSyncableEvents() {
+  if (_gcalEvsTried) return _gcalEvsCache;
+  _gcalEvsTried = true;
   var tok = await gcalToken();
   if (!tok) return null;
   try {
@@ -1509,6 +1513,7 @@ async function gcalSyncableEvents() {
       ev.name = nm ? nm[1].trim() : "";
       out.push(ev);
     });
+    _gcalEvsCache = out;
     return out;
   } catch (e) {
     STATS.errors.push("calendar-sync:list:" + String(e && e.message ? e.message : e).slice(0, 40));
@@ -1551,6 +1556,10 @@ function matchOrderForEvent(ev, queue) {
  * events (no order id) are matched to the unscheduled queue by phone/address. */
 async function syncCalendarAppointmentsToNiis(queue) {
   if (DRY || ST.paused) return;
+  /* Heavy calendar sync does not need to run on every 2s reply tick; keep it
+   * to once every 2 minutes so an API slowdown cannot stall reply handling. */
+  if (ST.calendarSyncAt && (NOW - ST.calendarSyncAt) < 2 * 60000) return;
+  ST.calendarSyncAt = NOW;
   var evs = await gcalSyncableEvents();
   if (!evs || !evs.length) return;
   var maxSync = 2;
@@ -1852,7 +1861,11 @@ async function resolveScheduleConflicts() {
 }
 
 /* Appointments on the calendar for today (ET). */
+var _todayApptsTried = false;
+var _todayApptsCache = null;
 async function gcalTodayAppointments() {
+  if (_todayApptsTried) return _todayApptsCache;
+  _todayApptsTried = true;
   var tok = await gcalToken();
   if (!tok) return null;
   var dayStart = etMs(ET.y, ET.m, ET.d, 0, 0);
@@ -1876,6 +1889,7 @@ async function gcalTodayAppointments() {
       var ev = parseInspectionEvent(it);
       if (ev) out.push(ev);
     });
+    _todayApptsCache = out;
     return out;
   } catch (e) {
     STATS.reminderErrors.push("list:" + String(e && e.message ? e.message : e).slice(0, 40));
@@ -1892,6 +1906,8 @@ async function sendAppointmentReminders() {
   if (DRY || ST.paused) return;
   var remClock = etClock(NOW);
   if (remClock.hh < 7 || remClock.hh > 18) return;
+  if (ST.reminderCheckAt && (NOW - ST.reminderCheckAt) < 60000) return;
+  ST.reminderCheckAt = NOW;
   var appts = await gcalTodayAppointments();
   if (!appts || !appts.length) return;
   for (var i = 0; i < appts.length; i++) {
