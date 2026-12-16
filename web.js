@@ -626,6 +626,7 @@ async function buildSummary(user) {
       bookedReplies: replies.filter(function (r) { return r.action === 'booked' && r.booked; }).length,
       appointmentsUpcoming: appointments.filter(function (a) { return !a.isPast; }).length,
       appointmentsToday: appointments.filter(function (a) { return a.isToday; }).length,
+      appointmentsTotal: appointments.length,
       remindersToday: appointments.filter(function (a) { return a.isToday && a.reminderSent; }).length,
       voicemailsToday: voicemails.filter(function (v) { return v.date === et.today; }).length
     },

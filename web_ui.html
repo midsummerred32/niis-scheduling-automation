@@ -300,6 +300,7 @@
       ['Queue', queue == null ? '—' : queue, 'unscheduled orders'],
       ['Texts today', c.textedToday, 'cold outreach' + (c.voicemailsToday ? ' · ' + c.voicemailsToday + ' voicemail' : '')],
       ['Appointments', c.appointmentsUpcoming, c.appointmentsToday + ' today'],
+      ['Appointments scheduled', c.appointmentsUpcoming / (c.appointmentsTotal || 1) * 100 + '%', 'of total upcoming appointments'],
       ['Reminders today', c.remindersToday + ' / ' + c.appointmentsToday, 'day-of texts sent'],
       ['Needs attention', c.manualReplies, 'held replies'],
       ['Booked via replies', c.bookedReplies, 'all time in state'],
