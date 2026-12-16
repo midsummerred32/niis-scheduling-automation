@@ -418,12 +418,13 @@
           detail = r.slots.map(function (x, i) { return '<div class="small">' + (i + 1) + ') ' + esc(fmtSlot(x)) + '</div>'; }).join('');
         }
         if (r.contactPhone) detail += '<div class="small">Alt contact: ' + fmtPhone(r.contactPhone) + '</div>';
+        if (r.contactEmail) detail += '<div class="small">Email: ' + esc(r.contactEmail) + '</div>';
         if (r.err) detail += '<div class="err small">' + esc(r.err) + '</div>';
         return '<tr><td class="mono">' + esc(r.id) + '</td><td>' + actionBadge(r.action) + '</td><td>' +
           (r.text ? '“' + esc(r.text) + '”' : '<span class="small">—</span>') + '</td><td>' +
           fmtTs(r.at) + '</td><td>' + (detail || '<span class="small">—</span>') + '</td></tr>';
       }).join('');
-      $('replies').innerHTML = '<table><thead><tr><th>Order</th><th>Status</th><th>Customer message</th><th>Handled</th><th>Times / booking</th></tr></thead><tbody>' + rrows + '</tbody></table>';
+      $('replies').innerHTML = '<table><thead><tr><th>Order</th><th>Status</th><th>Customer message</th><th>Handled</th><th>Times / booking</th><th>Email</th></tr></thead><tbody>' + rrows + '</tbody></table>';
     }
 
     /* Texts today */

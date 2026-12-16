@@ -67,6 +67,13 @@ const ARGS = IN.args || {};
 const DRY = !!ARGS.dryRun;
 const MAX_TEXTS = (ARGS.maxTexts == null) ? 40 : Number(ARGS.maxTexts);
 const MAX_CLOSES = (ARGS.maxCloses == null) ? 1 : Number(ARGS.maxCloses);
+/* Email config for sending outreach to insured customers. Uses Gmail API via OAuth.
+ * If credentials are provided, enable email outreach. */
+const EMAIL_FROM = String(ARGS.emailFrom || "");
+const EMAIL_GMAIL_CLIENT_ID = String(ARGS.emailGmailClientId || "");
+const EMAIL_GMAIL_CLIENT_SECRET = String(ARGS.emailGmailClientSecret || "");
+const EMAIL_GMAIL_REFRESH = String(ARGS.emailGmailRefresh || "");
+
 /* Debug helper: args.only="7480270,7479540" limits the run to those orders. */
 const ONLY = String(ARGS.only || "").split(",").map(function (s) { return s.trim(); }).filter(Boolean);
 /* Orders/event ids the travel-conflict scanner must leave alone (e.g. an
@@ -149,6 +156,7 @@ if (!ST.voicemails) ST.voicemails = {};
 if (!ST.selfBookedSync) ST.selfBookedSync = {};
 if (!ST.deferredUntil) ST.deferredUntil = {};
 if (!ST.agendaSent) ST.agendaSent = {};
+if (!ST.emailsSent) ST.emailsSent = {};
 if (!ST.travelCache) ST.travelCache = {};
 if (!ST.travelGeo) ST.travelGeo = {};
 if (!ST.conflictResolutions) ST.conflictResolutions = {};
@@ -1125,6 +1133,34 @@ function findAltNumber(items, ownDigits) {
   return "";
 }
 
+/* Extract e-mail addresses from free text (e.g., "keary@pmirem.com", "trevorleavitt08@gmail.com"). */
+function extractEmails(text) {
+  var s = String(text || "");
+  var re = /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g;
+  var out = [];
+  var m;
+  while ((m = re.exec(s)) !== null) {
+    out.push(m[0].trim());
+  }
+  return out;
+}
+
+/* Most recent e-mail the customer mentioned in an inbound message
+ * (e.g. "you can email my property manager at joe@pmco.com"). Scans newest
+ * first and skips our own outreach addresses. */
+function findAltEmail(items, skipAddrs) {
+  var skip = String(skipAddrs || "").toLowerCase().split(/[\s,;]+/).filter(Boolean);
+  for (var i = (items || []).length - 1; i >= 0; i--) {
+    if (items[i].fromMe) continue;
+    var ems = extractEmails(items[i].text || "");
+    for (var k = ems.length - 1; k >= 0; k--) {
+      var e = ems[k].toLowerCase();
+      if (skip.indexOf(e) === -1) return ems[k];
+    }
+  }
+  return "";
+}
+
 /* Send to an alternate contact number: open/read its thread first, then send
  * into that thread (or start a new one if there is no thread yet). */
 async function sendToContact(gvTab, digits, message, alreadyOnThread) {
@@ -1133,6 +1169,62 @@ async function sendToContact(gvTab, digits, message, alreadyOnThread) {
   if (th && th.items && th.items.length) return await sendExistingThread(gvTab, digits, message);
   return await sendNewThread(gvTab, digits, message);
 }
+async function gmailToken() {
+  if (gmailTok) return gmailTok;
+  if (!EMAIL_GMAIL_CLIENT_ID || !EMAIL_GMAIL_CLIENT_SECRET || !EMAIL_GMAIL_REFRESH) return null;
+  for (var attempt = 0; attempt < 3; attempt++) {
+    try {
+      var r = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: formBody({ client_id: EMAIL_GMAIL_CLIENT_ID, client_secret: EMAIL_GMAIL_CLIENT_SECRET, refresh_token: EMAIL_GMAIL_REFRESH, grant_type: "refresh_token" }),
+        signal: reqSignal(15000)
+      });
+      var j = await r.json();
+      if (r.ok && j.access_token) { gmailTok = j.access_token; return gmailTok; }
+      var err = j.error || r.status;
+      if (attempt === 2) STATS.errors.push("gmail-auth:" + err);
+    } catch (e) {
+      if (attempt === 2) STATS.errors.push("gmail-auth:" + String(e && e.message ? e.message : e).slice(0, 40));
+    }
+    if (attempt < 2) await sleep(2000 + attempt * 1500);
+  }
+  return null;
+}
+
+async function sendEmail(to, subject, text) {
+  var tok = await gmailToken();
+  if (!tok) return false;
+  try {
+    await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+      method: "POST",
+      headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        raw: Buffer.from(`From: "${EMAIL_FROM}"<br>To: ${to}<br>Subject: ${subject}<br><br>${text}`).toString('base64')
+      }),
+      signal: reqSignal(15000)
+    });
+    return true;
+  } catch (e) {
+    STATS.errors.push("gmail-send:" + (e && e.message ? e.message : e).slice(0, 40));
+    return false;
+  }
+}
+
+async function sendSchedulingEmail(o, email) {
+  if (!email) return false;
+  if (ST.emailsSent[o.id]) return true;
+  var subject = "NIIS Scheduling - County Booking";
+  var body = `You have a NIIS scheduling appointment:
+  Date: ${formatDate(o.start)}
+  Time: ${formatTime(o.start)}
+  Location: ${o.location || "TBD"}
+  Book here: ${LINKS.summit}
+
+  Reply to this email to defer, reschedule, or cancel.`;
+  return await sendEmail(email, subject, body);
+}
+
 
 /* ---------- Google Calendar + customer reply handling ---------- */
 
@@ -1226,27 +1318,27 @@ var busyCache = null;
 async function gcalToken() {
   if (gcalTok) return gcalTok;
   if (!GCAL.clientId || !GCAL.secret || !GCAL.refresh) return null;
-  try {
-    var r = await fetch("https://oauth2.googleapis.com/token", {
-      method: "POST",
-      headers: { "Content-Type": "application/x-www-form-urlencoded" },
-      body: formBody({ client_id: GCAL.clientId, client_secret: GCAL.secret, refresh_token: GCAL.refresh, grant_type: "refresh_token" }),
-      signal: reqSignal()
-    });
-    var j = await r.json();
-    if (r.ok && j.access_token) { gcalTok = j.access_token; return gcalTok; }
-    STATS.errors.push("calendar-auth:" + (j.error || r.status));
-  } catch (e) {
-    STATS.errors.push("calendar-auth:" + String(e && e.message ? e.message : e).slice(0, 40));
+  for (var attempt = 0; attempt < 3; attempt++) {
+    try {
+      var r = await fetch("https://oauth2.googleapis.com/token", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: formBody({ client_id: GCAL.clientId, client_secret: GCAL.secret, refresh_token: GCAL.refresh, grant_type: "refresh_token" }),
+        signal: reqSignal(15000)
+      });
+      var j = await r.json();
+      if (r.ok && j.access_token) { gcalTok = j.access_token; return gcalTok; }
+      var err = j.error || r.status;
+      if (attempt === 2) STATS.errors.push("calendar-auth:" + err);
+    } catch (e) {
+      if (attempt === 2) STATS.errors.push("calendar-auth:" + String(e && e.message ? e.message : e).slice(0, 40));
+    }
+    if (attempt < 2) await sleep(2000 + attempt * 1500);
   }
   return null;
 }
 
-/* Busy intervals for [fromMs, toMs], cached for the run. Uses the events list
- * (instead of freeBusy) so each busy interval carries its location — needed
- * for travel-time conflict checks between appointments. Skips cancelled and
- * transparent events. All-day events are converted to ET midnights. */
-async function gcalBusy(fromMs, toMs) {
+/* Busy intervals for [fromMs, toMs], cached for the run.
   if (busyCache && busyCache.from <= fromMs && busyCache.to >= toMs) return busyCache.busy;
   var tok = await gcalToken();
   if (!tok) return null;
@@ -1422,12 +1514,15 @@ function parseInspectionEvent(it) {
   var lines = descRaw.replace(/<br\s*\/?>/gi, "\n").replace(/<[^>]+>/g, " ")
     .split(/\r?\n/).map(function (s) { return s.trim(); }).filter(Boolean);
   var phone = "";
+  var email = "";
   for (var i = 0; i < lines.length; i++) {
     var pl = lines[i].match(/\bPhone\b\s*:?\s*(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})\b/i);
     if (pl) { phone = pl[1] + pl[2] + pl[3]; break; }
   }
   if (!phone) {
     for (var k = 0; k < lines.length; k++) {
+      var el = lines[k].match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+      if (el && !email) email = el[0];
       if (/@/.test(lines[k])) continue; /* skip email lines */
       var dl = lines[k].replace(/\D/g, "");
       if (dl.length === 11 && dl.charAt(0) === "1") dl = dl.slice(1);
@@ -1440,6 +1535,10 @@ function parseInspectionEvent(it) {
     var gm = descRaw.replace(/<[^>]+>/g, " ").replace(/<br\s*\/?>/gi, "\n")
       .match(/(?:^|[^\d@])(?:\+?1[\s.-]?)?\(?(\d{3})\)?[\s.-]?(\d{3})[\s.-]?(\d{4})\b/);
     if (gm) phone = gm[1] + gm[2] + gm[3];
+  }
+  if (!email) {
+    var em = descRaw.replace(/<[^>]+>/g, " ").match(/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/);
+    if (em) email = em[0];
   }
   var addr = "";
   for (var a = 0; a < lines.length; a++) {
@@ -1459,6 +1558,7 @@ function parseInspectionEvent(it) {
     eventId: it.id,
     orderId: om ? om[1] : "",
     phone: phone,
+    email: email || "",
     start: ms,
     location: loc,
     address: addr,
@@ -1523,16 +1623,16 @@ async function gcalSyncableEvents() {
 
 function matchOrderForEvent(ev, queue) {
   if (ev.orderId) {
-    for (var i = 0; i < queue.length; i++) if (queue[i].id === ev.orderId) return queue[i];
+    for (var i = 0; i < queue.length; i++) if (queue[i].id === ev.orderId) { if (ev.email) queue[i].email = queue[i].email || ev.email; return queue[i]; }
     return null;
   }
   var ep = digitsOf(ev.phone);
   if (ep) {
     for (var a = 0; a < queue.length; a++) {
       var o = queue[a];
-      if (digitsOf(o.phone) === ep) return o;
+      if (digitsOf(o.phone) === ep) { if (ev.email) o.email = o.email || ev.email; return o; }
       var rec = ST.replies[o.id];
-      if (rec && digitsOf(rec.contactPhone) === ep) return o;
+      if (rec && digitsOf(rec.contactPhone) === ep) { if (ev.email) o.email = o.email || ev.email; return o; }
     }
   }
   /* Fall back to street address: the calendar form's "Property address" often
@@ -1544,7 +1644,7 @@ function matchOrderForEvent(ev, queue) {
       var q = queue[b];
       var oa = normAddr(q.address);
       if (!oa || oa.length < 5) continue;
-      if (ea === oa || ea.indexOf(oa + " ") === 0 || oa.indexOf(ea + " ") === 0) return q;
+      if (ea === oa || ea.indexOf(oa + " ") === 0 || oa.indexOf(ea + " ") === 0) { if (ev.email) q.email = q.email || ev.email; return q; }
     }
   }
   return null;
@@ -2689,6 +2789,18 @@ async function handleReply(o, th, stt) {
     if (histAlt) rec.contactPhone = histAlt;
   }
   var contactDigits = digitsOf(rec.contactPhone) || ownDigits;
+  /* Capture an e-mail address the customer sends us (often the property
+   * manager's) so later outreach can use it. Mirrors the alt-phone logic:
+   * newest mention wins, then fall back to the thread history. */
+  var rawEmails = extractEmails(raw).filter(function (e) {
+    return e.toLowerCase() !== String(EMAIL_FROM || "").toLowerCase();
+  });
+  if (rawEmails.length) {
+    rec.contactEmail = rawEmails[rawEmails.length - 1];
+  } else if (!rec.contactEmail) {
+    var histEmail = findAltEmail(th.items, EMAIL_FROM);
+    if (histEmail) rec.contactEmail = histEmail;
+  }
   var orderAddr = addrShort(o) + (o.zip ? " " + o.zip : "");
 
   var norm = " " + raw.toLowerCase().replace(/[^a-z0-9:. ]+/g, " ").replace(/\s+/g, " ") + " ";
@@ -4063,6 +4175,18 @@ try {
     if (prev && prev.date === ET.today) { STATS.already.push(o.id); continue; }
     if (textTries >= MAX_TEXTS) { STATS.deferred.push(o.id); continue; }
     textTries++;
+
+    /* Send scheduling email if order has a known email (from calendar event
+     * description or from a customer's reply) and isn't deferred/opt-out/
+     * booked/human-handled. Deduplicated via ST.emailsSent[orderId]. */
+    var orderEmail = o.email || (rb && rb.contactEmail);
+    if (orderEmail && !(oDefer && oDefer > NOW) && !isOptOut(o, d) && !(rb && rb.booked) && !replyHold(rb) && !bookedOnCalendar(bookedIds, o.id, d)) {
+      var emailSent = await sendSchedulingEmail(o, orderEmail);
+      if (emailSent) {
+        ST.emailsSent[o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+        logQueued.push(o.id + "(email sent)");
+      }
+    }
 
     if (!canStart(11000)) { STATS.deferred.push(o.id + "(time)"); break; }
 

@@ -144,7 +144,11 @@ async function runRole(role, options) {
       slyMinAttempts: process.env.SLYBROADCAST_MIN_ATTEMPTS || '',
       slyApiUrl: process.env.SLYBROADCAST_API_URL || '',
       manualReschedule: process.env.MANUAL_RESCHEDULE || '',
-      conflictExemptOrders: process.env.CONFLICT_EXEMPT_ORDERS || ''
+      conflictExemptOrders: process.env.CONFLICT_EXEMPT_ORDERS || '',
+      emailFrom: process.env.EMAIL_FROM || '',
+      emailGmailClientId: process.env.GMAIL_CLIENT_ID || '',
+      emailGmailClientSecret: process.env.GMAIL_CLIENT_SECRET || '',
+      emailGmailRefresh: process.env.GMAIL_REFRESH || ''
     };
     if (options.dry) args.dryRun = true;
     if (process.env.ONLY) args.only = process.env.ONLY;
