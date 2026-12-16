@@ -713,7 +713,7 @@
       await load();
       showBanner('Marked issue ' + issueId + ' resolved.', true);
     } catch (e) {
-      $('humanIssuesError').textContent = String(e && e.message ? e.message : e);
+      showBanner('Could not resolve issue: ' + String(e && e.message ? e.message : e), false);
     }
   }
   async function postJson(url, body) {
