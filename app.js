@@ -246,18 +246,23 @@ async function main() {
     process.exit(0);
   }
 
-  log('Scheduler starting (weekdays all day; cold 7:00-18:00 ET, reply all day; :00/:10/.../:5/:15/...)');
+  log('Scheduler starting (weekdays all day; cold 7:00-18:00 ET, reply every 2s all day)');
   let lastFired = { cold: '', reply: '' };
+  let tickSeq = 0;
   async function tick() {
     const t = etNow();
     if (t.dow < 1 || t.dow > 5) return;
+    tickSeq++;
     const slots = [];
-    // always run reply role
-    slots.push('reply');
+    /* Cold is time-windowed (:00/:10/...), so give it priority over reply. */
     if (t.mm % 10 === 0) slots.push('cold');
+    slots.push('reply');
     for (const role of slots) {
-      const key = t.today + '|' + t.hhmm + '|' + role;
+      const key = role === 'reply'
+        ? t.today + '|' + t.hhmm + '|' + tickSeq + '|reply'
+        : t.today + '|' + t.hhmm + '|' + role;
       if (lastFired[role] === key) continue;
+      if (busy) continue;
       lastFired[role] = key;
       log('tick ' + role + ' at ' + t.hhmm + ' ET');
       runRole(role, {}).catch(function (e) { log('tick error ' + role + ': ' + e); });
