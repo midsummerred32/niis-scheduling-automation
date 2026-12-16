@@ -140,6 +140,7 @@ if (!ST.texted) ST.texted = {};
 if (!ST.closed) ST.closed = {};
 if (!ST.notes) ST.notes = {};
 if (!ST.pendingLog) ST.pendingLog = {};
+if (!ST.pendingClose) ST.pendingClose = {};
 if (!ST.replies) ST.replies = {};
 if (!ST.optOut) ST.optOut = {};
 if (!ST.notifiedManual) ST.notifiedManual = {};
@@ -215,6 +216,7 @@ function replyHold(rec) {
   var at = rec.at ? Date.parse(rec.at) : 0;
   var age = at ? (NOW - at) : 1e12;
   if (rec.action === "optout") return true;
+  if (rec.action === "deadend" || rec.action === "closed") return true;
   if (rec.action === "deferred") {
     var du = Date.parse(rec.deferredUntil || rec.deferUntil || "");
     if (du && du > NOW) return true;
@@ -1005,7 +1007,7 @@ async function readRecordLog(niisTab, id) {
   };
 }
 
-async function closeOrder(niisTab, id) {
+async function closeOrder(niisTab, id, commentText) {
   await nav(niisTab, NIIS_BASE + "/forms/index.cfm?pk=" + id);
   await w(niisTab, 2600);
   var fr = await tools.browser.frames({ tabID: niisTab });
@@ -1016,7 +1018,7 @@ async function closeOrder(niisTab, id) {
     if (frames[i].name === "comments") cm = frames[i];
   }
   if (!main) return { ok: false, err: "no-main-frame" };
-  var comment = "Unable to schedule after 3+ contact attempts (text messages sent, no response). Closing out per client policy.";
+  var comment = commentText || "Unable to schedule after 3+ contact attempts (text messages sent, no response). Closing out per client policy.";
   if (cm) {
     try { await evF(niisTab, cm.id, "(" + p_setComment.toString() + ")(" + JSON.stringify(comment) + ")"); } catch (e) {}
   }
@@ -1028,6 +1030,44 @@ async function closeOrder(niisTab, id) {
   var url = "";
   try { url = await ev(niisTab, "location.href"); } catch (e) {}
   return { ok: /inspector\.cfm/i.test(String(url)), url: String(url).slice(-40), dialogs: seen };
+}
+
+/* Comment used when a customer cancels / refuses to schedule (dead end). */
+function insuredStatesComment(raw) {
+  return 'Insured states, "' + String(raw || "").replace(/"/g, "'").replace(/\s+/g, " ").trim().slice(0, 300) + '"';
+}
+
+/* One-line actionable commands appended to manual-intervention alerts. */
+function manualSolutionOptions(id, rec) {
+  var opts = ["/reply " + id + " <message>", "/defer " + id + " YYYY-MM-DD"];
+  if (rec && rec.booked) opts.push("/reschedule " + id + " <date time>");
+  opts.push("/close " + id);
+  opts.push("/resolve " + id);
+  return opts.join(" | ");
+}
+
+function textReplyOption(id) {
+  return id ? " | Reply to execute: /reply " + id + " <message>" : "";
+}
+
+/* Close out a dead-end reply in NIIS with an Insured states comment. Queues the
+ * close for a later run if the current run lacks budget for the ~4s form. */
+async function closeDeadEndOrder(o, raw) {
+  var comment = insuredStatesComment(raw);
+  if (DRY) return { ok: true, dry: true };
+  if (!canStart(17000)) {
+    ST.pendingClose[o.id] = { comment: comment, ts: new Date(NOW).toISOString(), raw: String(raw || "").slice(0, 300) };
+    return { ok: false, queued: true };
+  }
+  var cr = await closeOrder(niisTab, o.id, comment);
+  if (cr.ok) {
+    ST.closed[o.id] = { date: ET.today, ts: new Date(NOW).toISOString(), url: cr.url || "", reason: "deadend" };
+    STATS.closed.push(o.id);
+    return { ok: true, url: cr.url || "" };
+  }
+  ST.pendingClose[o.id] = { comment: comment, ts: new Date(NOW).toISOString(), raw: String(raw || "").slice(0, 300) };
+  STATS.errors.push(o.id + ":close:" + (cr.err || "?"));
+  return { ok: false, err: cr.err || "close-failed" };
 }
 
 async function readThread(gvTab, digits) {
@@ -1788,7 +1828,7 @@ async function resolveScheduleConflicts() {
             (xr.textOk ? "" : " [confirm text failed]") + (xr.niisOk ? "" : " [NIIS update failed: " + (xr.niisErr || "?") + "]"));
           notifyLines.push("Auto-rescheduled to avoid a travel conflict: " + orderAlertContext(orderObj, dest) +
             " | " + detail + " | Moved to " + fmtDay(xr.start) + " at " + fmtTime(xr.start) +
-            (xr.textOk ? " (customer texted)" : " | WARNING: confirmation text failed - please text the customer") +
+            (xr.textOk ? " (customer texted)" : " | WARNING: confirmation text failed - please text the customer" + textReplyOption(cand.orderId)) +
             (xr.niisOk ? " (NIIS updated)" : " | WARNING: NIIS update failed - please correct NIIS manually"));
         } else {
           lastErr = xr.err || "failed";
@@ -1801,8 +1841,12 @@ async function resolveScheduleConflicts() {
     STATS.conflictsManual.push(detail + (candidates.length ? " [auto-reschedule failed: " + (lastErr || "?") + "]" : ""));
     if (!ST.notifiedManual[msig]) {
       notifyManualSigs.push(msig);
+      var copt = [];
+      if (pr.a.orderId) copt.push("/reschedule " + pr.a.orderId + " <date time>");
+      if (pr.b.orderId && pr.b.orderId !== pr.a.orderId) copt.push("/reschedule " + pr.b.orderId + " <date time>");
       notifyLines.push("Travel conflict between appointments: " + detail + ". " +
-        (candidates.length ? "Auto-reschedule failed (" + (lastErr || "?") + ") - please reschedule one manually." : "Please reschedule one manually."));
+        (candidates.length ? "Auto-reschedule failed (" + (lastErr || "?") + ") - please reschedule one manually." : "Please reschedule one manually.") +
+        (copt.length ? " | Reply to execute: " + copt.join(" | ") : ""));
     }
   }
 }
@@ -2300,6 +2344,18 @@ function isTapbackText(txt) {
   return cleaned.length === 0;
 }
 
+/* Detect replies that are dead ends (cannot be scheduled by waiting): policy
+ * cancellation, explicit refusal to schedule, sold/wrong number, etc. These
+ * close the order out with an "Insured states" comment in NIIS. */
+function isDeadEndReply(norm) {
+  var n = " " + String(norm || "").toLowerCase() + " ";
+  if (/\bcancel(?:led|ed)?\b[\s\S]{0,40}\b(policy|insurance|coverage|account|plan)\b/.test(n)) return true;
+  if (/\b(policy|insurance|coverage|account|plan)\b[\s\S]{0,40}\bcancel(?:led|ed)?\b/.test(n)) return true;
+  if (/\b(?:won'? ?t|will not|not going to|never|refuse(?:s|d)? to)\b[\s\S]{0,40}\b(?:schedul\w*|meet\w*|inspect\w*|appointment\w*)\b/.test(n)) return true;
+  if (/\b(?:not interested|no thanks|no thank you|sold|wrong number|no longer (?:need|want|own|have)|don'? ?t need|didn'? ?t schedule)\b/.test(n)) return true;
+  return false;
+}
+
 /* Outbound messages the automation itself sends all start with one of these
  * templates; anything else outbound in a customer thread was typed by a human
  * (Matt/Trevor), so the automation must not answer over it. */
@@ -2698,6 +2754,18 @@ async function handleReply(o, th, stt) {
     return { action: "skip" };
   }
 
+  /* Dead-end replies (policy cancelled, won't schedule, not interested, sold,
+   * wrong number, ...) cannot be fixed by waiting. Opt the number out and
+   * close the order out with the customer's quoted message in the comments. */
+  if (isDeadEndReply(norm)) {
+    ST.optOut[ownDigits || o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    if (digitsOf(rec.contactPhone) && digitsOf(rec.contactPhone) !== ownDigits) {
+      ST.optOut[digitsOf(rec.contactPhone)] = { date: ET.today, ts: new Date(NOW).toISOString() };
+    }
+    remember("deadend");
+    return { action: "deadend", raw: raw };
+  }
+
   /* Already on the calendar. A reschedule request ("move it to Thursday
    * 11am", a numbered pick from our reschedule offers, or a concrete new
    * time) is handled automatically: validate the new slot, move the calendar
@@ -2944,7 +3012,8 @@ async function recordReply(o, th, stt) {
     }
     if (!r.textOk) {
       notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(o, alt || o.phone) +
-        " | New time: " + fmtDay(r.start) + " at " + fmtTime(r.start) + " | Please text the customer manually.");
+        " | New time: " + fmtDay(r.start) + " at " + fmtTime(r.start) + " | Please text the customer manually." +
+        textReplyOption(o.id));
     }
   } else if (r.action === "dry-reschedule") {
     STATS.replyRescheduled.push(o.id + " would move " + fmtDay(r.oldStart) + " -> " + fmtDay(r.start) + " " + fmtTime(r.start) + " (dry)");
@@ -2959,7 +3028,8 @@ async function recordReply(o, th, stt) {
     if (!ST.notifiedManual[msig]) {
       notifyManualSigs.push(msig);
       notifyLines.push("Manual reply needs you: " + orderAlertContext(o, alt || o.phone) +
-        (alertMessageText(r.raw) ? ' | Customer said: "' + alertMessageText(r.raw) + '"' : ""));
+        (alertMessageText(r.raw) ? ' | Customer said: "' + alertMessageText(r.raw) + '"' : "") +
+        " | Reply to execute: " + manualSolutionOptions(o.id, ST.replies[o.id]));
     }
   } else if (r.action === "deferred") {
     if (!r.alreadyDeferred) {
@@ -2974,6 +3044,10 @@ async function recordReply(o, th, stt) {
     }
   } else if (r.action === "optout") {
     STATS.optedOut.push(o.id + (r.raw ? ' "' + r.raw.slice(0, 50) + '"' : ""));
+    if (!DRY) await closeDeadEndOrder(o, r.raw);
+  } else if (r.action === "deadend") {
+    STATS.replyDeadEnd.push(o.id + (r.raw ? ' "' + r.raw.slice(0, 50) + '"' : ""));
+    if (!DRY) await closeDeadEndOrder(o, r.raw);
   } else if (r.action === "error") {
     STATS.replyErrors.push(o.id + ":" + r.note);
   }
@@ -3020,9 +3094,12 @@ async function recordReply(o, th, stt) {
 const TG_HELP = "NIIS bot commands:\n" +
   "/status - queue, texts today, pending logs, held replies\n" +
   "/text <orderId> - send the standard text to that order now\n" +
+  "/reply <orderId> <message> - send a custom text to that order's thread\n" +
   "/defer <orderId> <YYYY-MM-DD> - stop contacting an order until that date (e.g. /defer 7480446 2026-12-25)\n" +
   "/undefer <orderId> - clear a deferral so the order resumes normal contact\n" +
   "/reschedule <orderId> <date time> - move a booked appointment (e.g. /reschedule 7480446 2026-12-17 11:00)\n" +
+  "/close <orderId> [comment] - close the order out in NIIS (default comment: Insured states, \"...\")\n" +
+  "/resolve <orderId> - mark a manual reply handled (clears it from the review queue)\n" +
   "/pause - pause all automation work (replies included)\n" +
   "/resume - resume work\n" +
   "/alerts on|off - toggle attention alerts\n" +
@@ -3062,6 +3139,67 @@ async function tgForceText(byId, id) {
   }
   ST.pendingLog[id] = { date: ET.today, ts: new Date(NOW).toISOString() };
   return "Texted order " + id + " (" + d + "); attempt log queued for next run.";
+}
+
+/* /reply handler: send a custom message to the order's thread over Google Voice. */
+async function tgReply(byId, arg) {
+  var m = String(arg || "").trim().match(/^(\d{5,})\s+([\s\S]+)$/);
+  if (!m) return "Usage: /reply <orderId> <message>";
+  var id = m[1], msg = m[2].trim();
+  if (!msg) return "Usage: /reply <orderId> <message>";
+  var o = byId[id];
+  var rec = ST.replies[id] || {};
+  var d = digitsOf((o && o.phone) || rec.contactPhone || "");
+  if (!d) return "Order " + id + " has no phone number to reply to.";
+  if (DRY) return "Dry run - not replying to order " + id + ".";
+  var res = await sendToContact(gvTab, d, msg, false);
+  if (!res || !res.ok) return "Send failed for order " + id + ": " + ((res && res.err) || "unverified") + ".";
+  ST.replies[id] = { action: "manual", human: true, at: new Date(NOW).toISOString(), key: "tg-reply|" + id + "|" + msg.slice(0, 40), text: msg.slice(0, 200), by: "telegram", resolved: true };
+  ST.resolvedManual[id] = new Date(NOW).toISOString();
+  var note = "Manual text reply via Telegram: " + msg.slice(0, 160);
+  if (canStart(9000)) {
+    var lr = await logAttempt(niisTab, id, note);
+    niisTab = lr.tab || niisTab;
+    return "Replied to order " + id + " (" + d + "): " + msg.slice(0, 80);
+  }
+  ST.pendingLog[id] = { date: ET.today, ts: new Date(NOW).toISOString(), note: note };
+  return "Replied to order " + id + " (" + d + "); attempt log queued for next run.";
+}
+
+/* /close handler: close out an order in NIIS. Default comment quotes the
+ * customer's last reply: Insured states, "<message>". */
+async function tgClose(byId, arg) {
+  var m = String(arg || "").trim().match(/^(\d{5,})(?:\s+([\s\S]+))?$/);
+  if (!m) return "Usage: /close <orderId> [comment]";
+  var id = m[1];
+  var custom = (m[2] || "").trim();
+  var o = byId[id];
+  var rec = ST.replies[id] || {};
+  var raw = rec.text && !/^Manual /i.test(rec.text) ? rec.text : "";
+  var comment = custom || insuredStatesComment(raw);
+  if (DRY) return "Dry run - not closing order " + id + ".";
+  var cr = await closeOrder(niisTab, id, comment);
+  if (!cr.ok) return "Close failed for order " + id + ": " + (cr.err || "unknown") + ".";
+  ST.closed[id] = { date: ET.today, ts: new Date(NOW).toISOString(), url: cr.url || "", reason: "telegram" };
+  ST.resolvedManual[id] = new Date(NOW).toISOString();
+  var d = digitsOf((o && o.phone) || rec.contactPhone || "");
+  if (d) ST.optOut[d] = { date: ET.today, ts: new Date(NOW).toISOString(), by: "telegram-close" };
+  ST.replies[id] = Object.assign({}, rec, { action: "closed", at: new Date(NOW).toISOString(), text: rec.text || "Closed via Telegram", key: rec.key || ("tg-close|" + id) });
+  try { await nav(niisTab, NIIS_BASE + "/calendar/schedAppts.cfm"); await w(niisTab, 900); } catch (e) {}
+  return "Closed out order " + id + " in NIIS. Comment: " + comment;
+}
+
+/* /resolve handler: acknowledge a manual reply without closing the order. */
+function tgResolve(arg) {
+  var m = String(arg || "").trim().match(/^(\d{5,})/);
+  if (!m) return "Usage: /resolve <orderId>";
+  var id = m[1];
+  ST.resolvedManual[id] = new Date(NOW).toISOString();
+  if (ST.replies[id]) {
+    ST.replies[id].resolvedAt = new Date(NOW).toISOString();
+    ST.replies[id].resolved = true;
+  }
+  return "Marked order " + id + " handled/resolved. Use /close " + id + " to close it out in NIIS.";
 }
 
 /* /reschedule handler: move a booked order's appointment to a new time,
@@ -3180,6 +3318,12 @@ async function pollTelegramCommands(queue) {
         else reply = "Usage: /alerts on|off (currently " + (ST.alertsOff ? "off" : "on") + ")";
       } else if (cmd === "/text") {
         reply = await tgForceText(byId, arg);
+      } else if (cmd === "/reply") {
+        reply = await tgReply(byId, arg);
+      } else if (cmd === "/close") {
+        reply = await tgClose(byId, arg);
+      } else if (cmd === "/resolve") {
+        reply = tgResolve(arg);
       } else if (cmd === "/defer") {
         // /defer <orderId> [YYYY-MM-DD] - manually set a defer date for an order
         // e.g. /defer 7480446 2026-12-25  (stops cold texts until that date)
@@ -3269,6 +3413,7 @@ const STATS = {
   deferredHold: [],
   humanHold: [],
   optedOut: [],
+  replyDeadEnd: [],
   replyErrors: [],
   replyLogged: [],
   selfBookedSynced: [],
@@ -3339,6 +3484,29 @@ try {
    * /pause takes effect this run). Never let command handling break a run. */
   if (IS_REPLY && TG_TOKEN && TG_CHATS.length) {
     try { await pollTelegramCommands(queue); } catch (e) { STATS.errors.push("telegram:" + String(e && e.message ? e.message : e).slice(0, 40)); }
+  }
+
+  /* Retry dead-end close-outs queued when a run ran short on budget. */
+  if (IS_REPLY && !ST.paused && !DRY) {
+    var pcKeys = Object.keys(ST.pendingClose);
+    var didPendingClose = false;
+    for (var pci = 0; pci < pcKeys.length && pci < 3; pci++) {
+      if (!canStart(17000)) break;
+      var pcid = pcKeys[pci];
+      var pc = ST.pendingClose[pcid] || {};
+      var pcr = await closeOrder(niisTab, pcid, pc.comment || insuredStatesComment(pc.raw || ""));
+      if (pcr.ok) {
+        ST.closed[pcid] = { date: ET.today, ts: new Date(NOW).toISOString(), url: pcr.url || "", reason: "deadend-retry" };
+        delete ST.pendingClose[pcid];
+        STATS.closed.push(pcid);
+        didPendingClose = true;
+      } else {
+        STATS.errors.push(pcid + ":close-retry:" + (pcr.err || "?"));
+      }
+    }
+    if (didPendingClose) {
+      try { await nav(niisTab, NIIS_BASE + "/calendar/schedAppts.cfm"); await w(niisTab, 800); } catch (e) {}
+    }
   }
 
   /* Morning agenda to Matt (reply job, once per weekday morning when he has
@@ -3466,7 +3634,8 @@ try {
               (manRec.textOk ? " (confirmation text sent)" : " (confirmation text FAILED again)"));
             if (!manRec.textOk) {
               notifyLines.push("Reschedule confirmation text failed again: " + orderAlertContext(manOrder, manDest) +
-                " | Appointment: " + fmtDay(manMs) + " at " + fmtTime(manMs) + " | Please text the customer manually.");
+                " | Appointment: " + fmtDay(manMs) + " at " + fmtTime(manMs) + " | Please text the customer manually." +
+                textReplyOption(manOrder.id || manId));
             }
           } else if (!manRes.ok) {
             STATS.replyErrors.push("manual-reschedule:" + manId + ":" + manRes.err);
@@ -3484,7 +3653,8 @@ try {
             }
             if (!manRes.textOk) {
               notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(manOrder, manDest) +
-                " | New time: " + fmtDay(manRes.start) + " at " + fmtTime(manRes.start) + " | Please text the customer manually.");
+                " | New time: " + fmtDay(manRes.start) + " at " + fmtTime(manRes.start) + " | Please text the customer manually." +
+                textReplyOption(manOrder.id || manId));
             }
           }
         }
@@ -3657,7 +3827,8 @@ try {
                 }
                 if (!mvRes.textOk) {
                   notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(mvOrder, mvDest) +
-                    " | New time: " + fmtDay(mvRes.start) + " at " + fmtTime(mvRes.start) + " | Please text the customer manually.");
+                    " | New time: " + fmtDay(mvRes.start) + " at " + fmtTime(mvRes.start) + " | Please text the customer manually." +
+                    textReplyOption(mvOrder.id));
                 }
               } else if (mvRes.err === "already-that-time") {
                 wr.status = "done";
@@ -3701,7 +3872,8 @@ try {
                 }
                 if (!wrRes.textOk) {
                   notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(wrOrder, wrDest) +
-                    " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please text the customer manually.");
+                    " | New time: " + fmtDay(wrRes.start) + " at " + fmtTime(wrRes.start) + " | Please text the customer manually." +
+                    textReplyOption(wrOrder.id || wrId));
                 }
               } else if (wrRes.err === "already-that-time") {
                 wr.status = "done";
@@ -4088,6 +4260,7 @@ try {
     if (STATS.replyManual.length) P.push("Replies left for manual: " + STATS.replyManual.slice(0, 10).join(", "));
     if (STATS.humanHold.length) P.push("Human-handled threads left alone: " + STATS.humanHold.slice(0, 10).join(", "));
     if (STATS.optedOut.length) P.push("Asked not to text: " + STATS.optedOut.slice(0, 10).join(", "));
+    if (STATS.replyDeadEnd.length) P.push("Closed out (dead-end reply): " + STATS.replyDeadEnd.slice(0, 10).join(", "));
     if (STATS.replyErrors.length) P.push("Reply errors: " + STATS.replyErrors.slice(0, 6).join(" | "));
   }
   if (!IS_REPLY) {
@@ -4127,7 +4300,7 @@ try {
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
   var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.conflictRescheduled.length;
-  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length || STATS.conflictRescheduled.length || STATS.conflictsManual.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.replyDeadEnd.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length || STATS.conflictRescheduled.length || STATS.conflictsManual.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
   if (IS_REPLY) {

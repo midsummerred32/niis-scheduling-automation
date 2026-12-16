@@ -3,7 +3,7 @@
  * - Per-role JSON state on /app/state
  * - Weekday schedule in America/New_York matching the desktop jobs:
  *     cold  : every 10 min, minutes 0/10/20/30/40/50, hours 7-18 only
- *     reply : every 10 min, minutes 5/15/25/35/45/55, all hours (all day)
+ *     reply : every tick (2 s), all hours (all day) for near-real-time replies
  * - Modes:
  *     default        scheduler loop
  *     MODE=once      run one role once (ROLE=cold|reply|all, DRY_RUN=1 optional) and exit

@@ -9,9 +9,10 @@ reminder texts.
 - **Cold texting** — every 10 minutes at `:00/:10/:20/:30/:40/:50`, 7:00 AM–6:00 PM ET,
   weekdays only. Pulls unscheduled orders from NIIS, sends the standard Google Voice
   scheduling text (per-county booking link), logs `Left message.` in NIIS, and closes
-  out orders that pass the 3-attempt / `(63)` rule (top-of-hour runs only).
-- **Reply handling** — every 10 minutes at `:05/:15/:25/:35/:45/:55`, all day on
-  weekdays (cold texting stays 7:00 AM–6:00 PM ET; day-of reminders keep that window).
+  out orders that pass the 3-attempt / `(63)` rule (top-of-hour runs only) and are at
+  least 24 hours past their last text.
+- **Reply handling** — checked every 2 seconds all day on weekdays (real-time replies;
+  cold texting stays 7:00 AM–6:00 PM ET; day-of reminders keep that window).
   Scans Google Voice threads, answers customer replies, proposes open
   Tuesday/Thursday slots, books a named or numbered valid slot on Google Calendar, sends
   the confirmation text, and logs the attempt. Also mirrors calendar inspection
@@ -39,6 +40,11 @@ reminder texts.
   the web dashboard order search — click the **Defer** button next to an order and
   enter a date. Use `/undefer <orderId>` (or click **Undo**) to clear a deferral so
   normal contact resumes on the next run.
+- **Dead-end replies close the order** — replies that cannot be solved by waiting
+  (e.g. “I cancelled this policy”, “I won't schedule this”, “not interested”, “sold”,
+  “wrong number”) permanently opt out the number and close the order out in NIIS.
+  The comment is `Insured states, "<customer's message>"`. Permanent opt-out wording
+  (“unsubscribe”, “stop texting”) also closes the order out.
 - **Rescheduling booked appointments** — booked customers stay watched even after
   their order leaves the unscheduled queue (synthetic orders are built from their
   calendar events). If they text “move it to Thursday 11am”, give a concrete new time,
@@ -71,13 +77,15 @@ reminder texts.
   `Left message (Automated Slybroadcast).`. If Slybroadcast fails, the run falls back
   to the normal Google Voice text; when unconfigured, cold texting is unchanged.
 - **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
-  Telegram only); `/status`, `/text <id>`, `/defer <id> YYYY-MM-DD`,
-  `/undefer <id>`, `/reschedule <id> <date time>`, `/pause`,
-  `/resume`, `/alerts on|off` are handled by the reply job. Telegram polling and
-  commands only run inside this app.
-  Order-related alerts include the order id, property address, phone number, and the
-  customer's exact message (e.g. `Manual reply needs you: Order 7480446 | 49 MONROE ST,
-  MONROEVILLE | Phone (216) … | Customer said: "…"`).
+  Telegram only); `/status`, `/text <id>`, `/reply <id> <message>`,
+  `/defer <id> YYYY-MM-DD`, `/undefer <id>`, `/reschedule <id> <date time>`,
+  `/close <id> [comment]`, `/resolve <id>`, `/pause`, `/resume`,
+  `/alerts on|off` are handled by the reply job. Telegram polling and commands only
+  run inside this app. Manual-intervention alerts (e.g. `Manual reply needs you`)
+  include the order id, property address, phone, the customer's exact message, and a
+  `Reply to execute:` list of commands with that order id (`/reply`, `/defer`,
+  `/reschedule` when booked, `/close`, `/resolve`) so you can text the bot the
+  solution directly.
 - **Web dashboard** — port **8787**, HTTP Basic auth and/or **Sign in with Google**
   (restricted to `GOOGLE_ALLOWED_DOMAIN`, default `@leavittunited.com`; see Setup).
   Each upcoming appointment has a **Reschedule** button that **asks the customer for a
@@ -94,7 +102,10 @@ reminder texts.
   id, last name, address, or policy; direct HTTP login session) with NIIS status,
   appointment time, and automation history, plus a **Request a feature** form that saves
   to `state/feature_requests.json`, notifies Telegram (if configured), and offers an
-  “Open as GitHub issue” link.
+  “Open as GitHub issue” link. A **Customer replies & tapbacks needing human review**
+  card lists manual replies that need attention with **Mark resolved** buttons, and
+  reaction-only tapback messages are skipped rather than escalated. Order search rows
+  carry a defer badge with **Defer** / **Undo** controls.
 
 ## Appointment rules
 
@@ -121,8 +132,9 @@ bookings still apply.
 
 ## Files
 
-- `app.js` — standalone scheduler/runner (cold on `:00`, reply on `:05`, 7–18 ET weekdays;
-  modes `run`, `once`, `login`). Writes `state/runtime.json` for the dashboard.
+- `app.js` — standalone scheduler/runner (cold on `:00/:10/:20/:30/:40/:50`, 7–18 ET
+  weekdays; reply checked every 2 s all day weekdays; modes `run`, `once`, `login`).
+  Writes `state/runtime.json` for the dashboard.
 - `automation_source.js` — shared automation source with credential placeholders; `app.js`
   substitutes `.env` values in memory only.
 - `shim.js` — Playwright-backed implementation of the `tools.browser.*` API used by the

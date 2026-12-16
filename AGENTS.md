@@ -27,12 +27,12 @@ NIIS, sends day-of reminders, and serves a password-protected web dashboard.
 
 One shared automation source, run in two offset roles so they never overlap in the
 browser. The scheduler lives in `app.js` (`main()` → `tick()`), checking ET time
-every 10 seconds:
+every 2 seconds:
 
 | Role | Minutes | Window (ET, weekdays) | Job |
 |---|---|---|---|
 | `cold` | :00/:10/:20/:30/:40/:50 | 7:00–18:59 (hours 7–18) | Close-outs + cold texts (+ Slybroadcast voicemail at final attempt) |
-| `reply` | :05/:15/:25/:35/:45/:55 | all day (weekdays) | Customer replies, calendar booking, calendar→NIIS sync, day-of reminders*, morning agenda†, Telegram commands |
+| `reply` | every tick (2 s) | all day (weekdays) | Customer replies, calendar booking, calendar→NIIS sync, day-of reminders*, morning agenda†, Telegram commands |
 
 *Reminders are dispatched from the reply job but gated to 7 AM–6 PM ET inside
 `sendAppointmentReminders()` in `automation_source.js`.
