@@ -3787,6 +3787,18 @@ try {
     if (IS_COLD && isOptOut(q, digitsOf(q.phone))) { STATS.closeDeferred.push(q.id + "(opt-out)"); continue; }
     if (IS_COLD && bookedOnCalendar(bookedIds, q.id, q.phone)) { STATS.closeDeferred.push(q.id + "(on calendar)"); continue; }
 
+    /* Wait 24 hours after the last text before close-out so we don't close an
+     * order right after contacting the customer. */
+    var qTexted = ST.texted && ST.texted[q.id];
+    if (qTexted) {
+      var qTextTs = qTexted.ts ? Date.parse(qTexted.ts) : Date.parse(String(qTexted.date || "") + "T00:00:00Z");
+      if (!isNaN(qTextTs) && qTextTs > 0 && NOW - qTextTs < 24 * 3600 * 1000) {
+        var hoursLeft = Math.ceil((24 * 3600 * 1000 - (NOW - qTextTs)) / 3600000);
+        STATS.closeDeferred.push(q.id + "(texted " + hoursLeft + "h ago, waiting 24h)");
+        continue;
+      }
+    }
+
     if (!canStart(17000)) { STATS.closeDeferred.push(q.id + "(time)"); break; }
 
     /* Check the attempt history first: opening the GV thread costs ~4 s and is
