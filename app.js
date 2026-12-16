@@ -252,10 +252,9 @@ async function main() {
     const t = etNow();
     if (t.dow < 1 || t.dow > 5) return;
     const slots = [];
+    // always run reply role
+    slots.push('reply');
     if (t.mm % 10 === 0) slots.push('cold');
-    if (t.mm % 10 === 5) slots.push('reply');
-    // cold only runs within 7-18 ET; reply runs all day on weekdays
-    if (t.hh < 7 || t.hh > 18) slots = slots.filter(r => r === 'reply');
     for (const role of slots) {
       const key = t.today + '|' + t.hhmm + '|' + role;
       if (lastFired[role] === key) continue;
