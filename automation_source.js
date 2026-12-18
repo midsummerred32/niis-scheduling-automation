@@ -198,6 +198,27 @@ if (UI_SETTINGS.agendaPhones && String(UI_SETTINGS.agendaPhones).trim()) {
   AGENDA_PHONES = String(UI_SETTINGS.agendaPhones).split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 }
 if (UI_SETTINGS.conflictExemptOrders && String(UI_SETTINGS.conflictExemptOrders).trim()) {
+
+/* Load manually saved contact info from state/contacts.json */
+try {
+  var stateDir = (typeof process !== "undefined" && process.env && process.env.STATE_DIR)
+    ? process.env.STATE_DIR : "/app/state";
+  var contactsPath = __path.join(stateDir, "contacts.json");
+  var contactsText = __fs.readFileSync(contactsPath, "utf8");
+  var contacts = JSON.parse(contactsText || "[]");
+  if (Array.isArray(contacts)) {
+    contacts.forEach(function (c) {
+      if (c.id && !ST.contactInfo[c.id]) {
+        ST.contactInfo[c.id] = {
+          phone: c.phone || "",
+          email: c.email || "",
+          preferredContact: c.preferred_contact || "",
+          notes: c.notes || ""
+        };
+      }
+    });
+  }
+} catch (e) { console.log("Could not load contacts: " + e); }
   CONFLICT_EXEMPT = String(UI_SETTINGS.conflictExemptOrders).split(/[\s,;]+/);
 }
 /* ---------- shared state between the two production jobs ---------- */

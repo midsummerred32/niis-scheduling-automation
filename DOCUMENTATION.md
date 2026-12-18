@@ -339,6 +339,24 @@ button). The order is not auto-flagged into hard manual hold state; you decide v
 
 ---
 
+## Manual Contact Info (web UI)
+
+The dashboard has a **Manual Contact Info** card (below "NIIS order search") where you can override contact details for a specific order:
+
+| Field | Purpose |
+|-------|---------|
+| **Order ID** | NIIS order ID to target (required) |
+| **Alt phone** | Alternative phone number for texts/calls |
+| **Email** | Email address for scheduling outreach |
+| **Preferred contact** | e.g., "call", "text", "email" |
+| **Notes** | Property manager / tenant info (free text) |
+
+When you save, the data is written to `state/contacts.json`. The automation reads this file at startup and uses any manually provided contact info as a fallback before scraping NIIS special instructions. This is useful for adding property manager or tenant details that aren't in NIIS.
+
+API endpoint: `POST /api/orders/{id}/contact` with JSON body `{phone, email, preferred_contact, notes}`.
+
+---
+
 ## Security
 
 - Secrets live **only** on the production VM in `~/niis-automation/.env` (mode `600`).

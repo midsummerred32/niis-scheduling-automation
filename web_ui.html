@@ -130,7 +130,37 @@
     <section class="card">
       <h2>Latest runs</h2>
       <div id="runs"></div>
-    </section>
+    </section><section class="card">
+  <h2>Manual Contact Info</h2>
+  <form id="manualContactForm">
+    <div class="searchbar">
+      <input class="input" type="text" id="manualContactOrderId" placeholder="Order ID">
+      <button class="btn ok" type="submit" id="manualContactSave">Save Contact Info</button>
+    </div>
+    <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:8px;max-width:960px">
+      <div>
+        <label class="small muted">Alt phone</label>
+        <input class="input" type="text" id="manualContactPhone" placeholder="e.g. (330) 200-0000">
+      </div>
+      <div>
+        <label class="small muted">Email</label>
+        <input class="input" type="text" id="manualContactEmail" placeholder="e.g. info@propertymanager.com">
+      </div>
+      <div>
+        <label class="small muted">Preferred contact</label>
+        <input class="input" type="text" id="manualContactPreferred" placeholder="e.g. call, text, email">
+      </div>
+      <div style="grid-column:1/-1">
+        <label class="small muted">Notes (property manager / tenant info)</label>
+        <input class="input" type="text" id="manualContactNotes" placeholder="e.g. Property manager is ABC at 555-123-4567">
+      </div>
+    </div>
+  </form>
+  <div id="manualContactResults" class="small muted"></div>
+  <div class="small muted">
+    <p>Enter contact information for an order to manually specify phone, email, and preferred contact method (overrides NIIS details).</p>
+  </div>
+</section>
     <section class="card">
       <h2>Upcoming appointments</h2>
       <div id="appointments"></div>
@@ -984,6 +1014,37 @@
   setInterval(load, 20000);
   loadSettings();
   loadSettings();
+
+  // Manual Contact Info form handling
+  var manualContactForm = $('manualContactForm');
+  if (manualContactForm) {
+    manualContactForm.addEventListener('submit', async function (ev) {
+      ev.preventDefault();
+      var orderId = ($('manualContactOrderId').value || '').trim();
+      if (!orderId) {
+        showBanner('Enter an order ID', false);
+        return;
+      }
+      var payload = {
+        phone: $('manualContactPhone').value || '',
+        email: $('manualContactEmail').value || '',
+        preferred_contact: $('manualContactPreferred').value || '',
+        notes: $('manualContactNotes').value || ''
+      };
+      try {
+        var r = await fetch('/api/orders/' + encodeURIComponent(orderId) + '/contact', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload)
+        });
+        var j = await r.json();
+        if (!r.ok || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+        if (!$('manualContactResults').innerHTML) $('manualContactResults').innerHTML = '<div class="ok">Contact info saved for order ' + orderId + '</div>';
+      } catch (e) {
+        showBanner('Failed: ' + (e && e.message ? e.message : e), false);
+      }
+    });
+  }
 })();
 
   /* ---------- Settings form handling ---------- */

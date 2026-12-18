@@ -1471,6 +1471,37 @@ const server = http.createServer(async function (req, res) {
       appendLog('WEB UI: customer reply ' + issueId + ' resolved');
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
     }
+
+    if (req.method === 'POST' && url.pathname.indexOf('/api/orders/') === 0 && url.pathname.indexOf('/contact') === url.pathname.length - 8) {
+      const segments = url.pathname.split('/');
+      const orderId = segments[3];
+      try {
+        const body = await readBody(req);
+        const contactsFile = path.join(STATE_DIR, 'contacts.json');
+        let contacts = [];
+        try {
+          const existing = fs.readFileSync(contactsFile, 'utf8');
+          contacts = JSON.parse(existing || '[]');
+          if (!Array.isArray(contacts)) contacts = [];
+        } catch (e) { contacts = []; }
+
+        let entry = contacts.find(function (c) { return c.id === orderId; });
+        if (!entry) {
+          entry = { id: orderId, phone: '', email: '', preferred_contact: '', notes: '' };
+          contacts.push(entry);
+        }
+        if (body.phone !== undefined) entry.phone = String(body.phone || '').trim();
+        if (body.email !== undefined) entry.email = String(body.email || '').trim();
+        if (body.preferred_contact !== undefined) entry.preferred_contact = String(body.preferred_contact || '').trim();
+        if (body.notes !== undefined) entry.notes = String(body.notes || '').trim();
+
+        fs.writeFileSync(contactsFile, JSON.stringify(contacts, null, 1));
+        appendLog('WEB UI: saved manual contact info for order ' + orderId);
+        return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
+      } catch (e) {
+        return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: String(e.message || e) }));
+      }
+    }
     if (req.method === 'POST' && url.pathname === '/api/human-issues/resolve') {
       const body = await readBody(req);
       const issueId = String(body.issueId || '').trim();
