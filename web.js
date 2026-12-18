@@ -567,6 +567,9 @@ async function createVoiceAgentCall(toDigits, fromRaw) {
   }
 }
 async function placeVoiceAgentCall(toDigits) {
+  if (!isBusinessHoursET(NOW)) {
+    return { ok: false, err: 'Outbound calls are only placed during business hours (9 AM - 5 PM ET).' };
+  }
   var callerId = voiceE164(TWILIO_CALLER_ID);
   var fallback = voiceE164(TWILIO_FROM_NUMBER);
   if (callerId) {

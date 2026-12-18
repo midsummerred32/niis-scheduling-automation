@@ -283,6 +283,12 @@ function etParts(ms) {
     y: year, m: month, d: day
   };
 }
+
+function isBusinessHoursET(etNowMs) {
+  const p = etParts(etNowMs);
+  const mins = (p.hh * 60) + (p.mi || 0);
+  return mins >= (9 * 60) && mins < (17 * 60);
+}
 const ET = etParts(NOW);
 
 function fatal(msg) { var e = new Error(msg); e.fatal = true; throw e; }
@@ -4099,6 +4105,13 @@ async function processVoicemailCallbacks(gvTab) {
       continue;
     }
     if (!canStart(16000)) break; /* stays pending for the next run */
+    /* Outbound calls are only placed during business hours (9 AM - 5 PM ET).
+     * Calls that are pending stay pending; they get placed on a later run
+     * once business hours are active. */
+    if (!isBusinessHoursET(NOW)) {
+      notifyLines.push("Voicemail callback to " + cb.display + " deferred - only placing outbound calls during business hours (9 AM - 5 PM ET).");
+      continue;
+    }
     var r = await placeTwilioCallback(cb.phone);
     cb.attempts = (cb.attempts || 0) + 1;
     cb.lastAttemptAt = new Date(NOW).toISOString();
