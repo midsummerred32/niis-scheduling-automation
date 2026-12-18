@@ -1386,16 +1386,17 @@ async function gcalToken() {
   }
 }
 
-async function gcalBook(o, startMs, contactDigits) {
+async function gcalBook(o, startMs, contactDigits, sourceNote) {
   var tok = await gcalToken();
   if (!tok) return { ok: false, err: "auth" };
   var endMs = startMs + VISIT_MIN * 60000;
   var loc = addrShort(o) + (o.zip ? " " + o.zip : "");
   var eventPhone = digitsOf(contactDigits) || digitsOf(o.phone);
+  var how = sourceNote || "the customer's text reply by the NIIS automation";
   var body = {
     summary: "USAA Inspection - " + (o.address || o.id),
     location: loc,
-    description: "Order " + o.id + ". Booked from the customer's text reply by the NIIS automation. Phone " + eventPhone + ".",
+    description: "Order " + o.id + ". Booked from " + how + ". Phone " + eventPhone + ".",
     start: { dateTime: isoEt(startMs), timeZone: "America/New_York" },
     end: { dateTime: isoEt(endMs), timeZone: "America/New_York" }
   };
@@ -3515,6 +3516,301 @@ async function pollTelegramCommands(queue) {
 
 
 
+/* ---------- inbound phone agent bridge (voice.js in niis-web) ---------- */
+/* The Twilio voice agent runs in the niis-web container (voice.js). Both
+ * containers share ./state:/app/state:
+ *   state/voice_requests/<id>.json   ask for open slots / book a slot
+ *   state/voice_responses/<id>.json  answer written by this reply job
+ *   state/voice_outbox/<id>.json     SMS to send from the Google Voice number
+ * The reply job (every 2 s tick) serves these with the same calendar,
+ * travel-time, and booking rules used for text replies. */
+function voiceDirPath(sub) {
+  var base = (typeof process !== "undefined" && process.env && process.env.STATE_DIR)
+    ? process.env.STATE_DIR : "/app/state";
+  return __path.join(base, sub || "");
+}
+
+function voiceReadJson(file) {
+  try { return JSON.parse(__fs.readFileSync(file, "utf8")); } catch (e) { return null; }
+}
+
+function voiceWriteJson(file, obj) {
+  try {
+    __fs.mkdirSync(__path.dirname(file), { recursive: true });
+    var tmp = file + ".tmp";
+    __fs.writeFileSync(tmp, JSON.stringify(obj, null, 1));
+    __fs.renameSync(tmp, file);
+    return true;
+  } catch (e) { return false; }
+}
+
+function voiceFullAddr(o) {
+  return addrShort(o) + (o.zip ? " " + o.zip : "");
+}
+
+function normVoiceAddr(s) {
+  var raw = String(s || "").toUpperCase().replace(/[^A-Z0-9 ]+/g, " ");
+  var map = {
+    STREET: "ST", AVENUE: "AVE", ROAD: "RD", DRIVE: "DR", LANE: "LN",
+    BOULEVARD: "BLVD", COURT: "CT", PLACE: "PL", CIRCLE: "CIR",
+    PARKWAY: "PKWY", HIGHWAY: "HWY", TERRACE: "TER", TRAIL: "TRL",
+    NORTH: "N", SOUTH: "S", EAST: "E", WEST: "W",
+    APARTMENT: "APT", SUITE: "STE", OHIO: "OH"
+  };
+  return raw.split(/\s+/).map(function (w) { return map[w] || w; })
+    .join(" ").replace(/\s+/g, " ").trim();
+}
+
+function findOrderForVoice(queue, phone, address) {
+  var p = digitsOf(phone || "");
+  if (p) {
+    for (var i = 0; i < (queue || []).length; i++) {
+      var o = queue[i];
+      if (digitsOf(o.phone) === p) return o;
+      var rec = ST.replies[o.id];
+      if (rec && digitsOf(rec.contactPhone) === p) return o;
+    }
+  }
+  var a = normVoiceAddr(address || "");
+  if (a && a.length >= 6) {
+    var best = null, bestLen = 0;
+    for (var j = 0; j < (queue || []).length; j++) {
+      var q = queue[j];
+      var qa = normVoiceAddr(q.address || "");
+      if (!qa || qa.length < 5) continue;
+      /* Match when one normalized address is a prefix of the other and the
+       * shorter one is at least a full street line (has a street number). */
+      var hit = (a === qa || a.indexOf(qa + " ") === 0 || qa.indexOf(a + " ") === 0) && /^\d/.test(qa);
+      if (hit && qa.length > bestLen) { best = q; bestLen = qa.length; }
+    }
+    if (best) return best;
+  }
+  return null;
+}
+
+function slotMatchesPrefer(ms, prefer) {
+  if (!prefer) return true;
+  var c = etClock(ms);
+  var mins = c.hh * 60 + c.mi;
+  if (prefer.fromMin != null && mins < prefer.fromMin) return false;
+  if (prefer.toMin != null && mins > prefer.toMin) return false;
+  if (prefer.hours && prefer.hours.length && prefer.hours.indexOf(c.hh) < 0) return false;
+  if (prefer.min != null && c.mi !== prefer.min) return false;
+  return true;
+}
+
+/* Spread up to `max` choices so a caller isn't read three half-hour slots
+ * back to back when a requested day has many open times. */
+function spreadVoiceSlots(list, max) {
+  var out = [];
+  for (var i = 0; i < list.length && out.length < max; i++) {
+    var ok = true;
+    for (var k = 0; k < out.length; k++) {
+      if (Math.abs(out[k] - list[i]) < 90 * 60000) { ok = false; break; }
+    }
+    if (ok) out.push(list[i]);
+  }
+  for (var j = 0; j < list.length && out.length < max; j++) {
+    if (out.indexOf(list[j]) < 0) out.push(list[j]);
+  }
+  out.sort(function (a, b) { return a - b; });
+  return out;
+}
+
+async function handleVoiceSlots(req, queue) {
+  var matched = findOrderForVoice(queue, req.phone, req.address);
+  var orderObj = matched || { id: "", phone: req.phone || "", address: String(req.address || "").trim(), city: "", zip: "" };
+  var addr = matched ? voiceFullAddr(matched) : (addrShort(orderObj) + (orderObj.zip ? " " + orderObj.zip : ""));
+  var minFrom = NOW + LEAD_MIN * 60000;
+  var fromMs = Number(req.fromMs) || minFrom;
+  if (isNaN(fromMs) || fromMs < minFrom) fromMs = minFrom;
+  var toMs = Number(req.toMs) || (fromMs + 21 * 86400000);
+  if (isNaN(toMs) || toMs <= fromMs) toMs = fromMs + 21 * 86400000;
+  if (toMs > fromMs + (SLOT_HORIZON_DAYS + 1) * 86400000) toMs = fromMs + (SLOT_HORIZON_DAYS + 1) * 86400000;
+  var prefer = req.prefer || null;
+  var result = { ok: true, matched: !!matched, orderId: matched ? matched.id : "", slots: [], fallback: false };
+
+  var busy = await gcalBusy(fromMs, toMs + 86400000);
+  if (busy == null) return { ok: false, reason: "calendar-unavailable", matched: !!matched };
+  var raw = await openSlots(busy, fromMs, toMs, prefer ? 80 : 12, prefer ? 20 : 1, addr);
+  var slots = prefer ? raw.filter(function (ms) { return slotMatchesPrefer(ms, prefer); }) : raw;
+  if (slots.length) {
+    result.slots = spreadVoiceSlots(slots, 3);
+    return result;
+  }
+
+  /* Requested day/time didn't work: widen to the full booking horizon. If a
+   * time preference was given, try matching that first, then any open slot. */
+  var ff = minFrom;
+  var tt = minFrom + SLOT_HORIZON_DAYS * 86400000;
+  var busyW = await gcalBusy(ff, tt + 86400000);
+  if (busyW == null) return { ok: false, reason: "calendar-unavailable", matched: !!matched };
+  var rawW = await openSlots(busyW, ff, tt, 80, 20, addr);
+  var filtW = prefer ? rawW.filter(function (ms) { return slotMatchesPrefer(ms, prefer); }) : [];
+  if (filtW.length) result.slots = spreadVoiceSlots(filtW, 3);
+  else if (rawW.length) result.slots = rawW.slice(0, 3);
+  result.fallback = result.slots.length > 0;
+  return result;
+}
+
+async function handleVoiceBook(req, queue) {
+  var created = Number(req.createdAt) || 0;
+  if (created && (Date.now() - created) > 12000) return { ok: false, reason: "expired" };
+  var startMs = Number(req.startMs);
+  if (!startMs || isNaN(startMs) || !validSlot(startMs)) return { ok: false, reason: "invalid-slot" };
+  var matched = findOrderForVoice(queue, req.phone, req.address);
+  if (!matched) return { ok: false, reason: "no-order" };
+  var rec0 = ST.replies[matched.id] || {};
+  if (rec0.booked) {
+    var existingMs = rec0.booked.start ? Date.parse(rec0.booked.start) : 0;
+    return { ok: false, reason: "already-booked", startMs: isNaN(existingMs) ? 0 : existingMs, orderId: matched.id };
+  }
+  var addr = voiceFullAddr(matched);
+  var scB = etClock(startMs);
+  var dayB = etMs(scB.y, scB.m, scB.d, 0, 0);
+  var busy = await gcalBusy(dayB - 6 * 3600000, dayB + 30 * 3600000);
+  if (busy == null) return { ok: false, reason: "calendar-unavailable" };
+  await prefetchTravel(addr, busy);
+  var conflicts = slotTravelConflicts(busy, addr, startMs, startMs + VISIT_MIN * 60000);
+  if (conflicts.length) return { ok: false, reason: conflicts[0].reason === "overlap" ? "conflict" : "travel-conflict" };
+  var bk = await gcalBook(matched, startMs, req.phone || matched.phone,
+    "a phone call handled by the NIIS phone agent");
+  if (!bk.ok) return { ok: false, reason: "calendar-error", err: bk.err || "" };
+  busyCache = null;
+  var confirm = confirmText(matched, startMs);
+  var rec = ST.replies[matched.id] || {};
+  rec.action = "booked";
+  rec.at = new Date(NOW).toISOString();
+  rec.text = "Booked over the phone by the voice agent (" + (req.availability ? String(req.availability).slice(0, 80) : "caller") + ")";
+  rec.slots = [isoEt(startMs)];
+  rec.booked = { id: bk.id, start: isoEt(startMs) };
+  rec.key = rec.key || ("voice-book|" + matched.id + "|" + bk.id);
+  rec.textOk = true; /* confirmation SMS is queued through Google Voice */
+  rec.voice = true;
+  rec.smsQueued = true;
+  ST.replies[matched.id] = rec;
+  ST.calendarSyncAt = 0; /* let the NIIS mirror job pick this event up next run */
+  notifyLines.push("Phone agent booked order " + matched.id + ": " + fmtDay(startMs) + " at " + fmtTime(startMs) +
+    " - " + addrShort(matched) + " (phone " + (req.phone || matched.phone || "") + "). Confirmation SMS queued from Google Voice.");
+  return { ok: true, orderId: matched.id, eventId: bk.id, startMs: startMs, confirmText: confirm, address: addrShort(matched) };
+}
+
+async function processVoiceBridge(queue) {
+  if (typeof __fs === "undefined" || !__fs || !__path) return;
+  var reqDir = voiceDirPath("voice_requests");
+  var resDir = voiceDirPath("voice_responses");
+  var names = [];
+  try {
+    names = __fs.readdirSync(reqDir).filter(function (n) { return /\.json$/.test(n); });
+  } catch (e) { return; }
+  if (!names.length) return;
+  names.sort();
+  var done = 0;
+  for (var i = 0; i < names.length && done < 2; i++) {
+    if (!canStart(18000)) break;
+    var file = __path.join(reqDir, names[i]);
+    var req = voiceReadJson(file);
+    if (!req || !req.id) { try { __fs.unlinkSync(file); } catch (e) {} continue; }
+    var resFile = __path.join(resDir, req.id + ".json");
+    var existing = voiceReadJson(resFile);
+    if (existing && existing.id === req.id) { try { __fs.unlinkSync(file); } catch (e) {} continue; }
+    var resp = { id: req.id, ok: false, reason: "bad-request" };
+    try {
+      if (DRY) resp = { id: req.id, ok: false, reason: "dry-run" };
+      else if (ST.paused) resp = { id: req.id, ok: false, reason: "paused" };
+      else if (req.kind === "slots") resp = Object.assign({ id: req.id }, await handleVoiceSlots(req, queue));
+      else if (req.kind === "book") resp = Object.assign({ id: req.id }, await handleVoiceBook(req, queue));
+    } catch (e) {
+      resp = { id: req.id, ok: false, reason: "error", err: String(e && e.message ? e.message : e).slice(0, 120) };
+    }
+    voiceWriteJson(resFile, resp);
+    try { __fs.unlinkSync(file); } catch (e) {}
+    done++;
+  }
+  /* Prune stale request/response files left by timed-out or crashed calls. */
+  try {
+    var cutoff = Date.now() - 3600000;
+    [reqDir, resDir].forEach(function (d) {
+      try {
+        __fs.readdirSync(d).forEach(function (n) {
+          var f = __path.join(d, n);
+          try {
+            if (__fs.statSync(f).mtimeMs < cutoff) __fs.unlinkSync(f);
+          } catch (e) {}
+        });
+      } catch (e) {}
+    });
+  } catch (e) {}
+}
+
+async function processVoiceOutbox(gvTab, queue) {
+  if (typeof __fs === "undefined" || !__fs || !__path || DRY || ST.paused) return;
+  var dir = voiceDirPath("voice_outbox");
+  var names = [];
+  try {
+    names = __fs.readdirSync(dir).filter(function (n) { return /\.json$/.test(n); });
+  } catch (e) { return; }
+  if (!names.length) return;
+  names.sort();
+  var sent = 0;
+  for (var i = 0; i < names.length && sent < 3; i++) {
+    if (!canStart(14000)) break;
+    var file = __path.join(dir, names[i]);
+    var item = voiceReadJson(file);
+    if (!item || !item.to) { try { __fs.unlinkSync(file); } catch (e) {} continue; }
+    var d = digitsOf(item.to);
+    if (!d) { try { __fs.unlinkSync(file); } catch (e) {} continue; }
+    if (ST.optOut[d]) { try { __fs.unlinkSync(file); } catch (e) {} continue; }
+    var body = "";
+    if (item.kind === "auto-propose") {
+      var addr = String(item.address || "").trim();
+      var o = findOrderForVoice(queue, item.phone || item.to, addr);
+      var travel = o ? voiceFullAddr(o) : addr;
+      var fromMs = NOW + LEAD_MIN * 60000;
+      var toMs = fromMs + 21 * 86400000;
+      var busy = await gcalBusy(fromMs, toMs + 86400000);
+      var slots = [];
+      if (busy != null) slots = await openSlots(busy, fromMs, toMs, 3, 1, travel);
+      var where = o ? addrShort(o) : (addr || "your property");
+      if (slots.length) {
+        var lines = [];
+        for (var li = 0; li < slots.length; li++) {
+          lines.push((li + 1) + ") " + fmtDay(slots[li]) + " at " + fmtTime(slots[li]));
+        }
+        body = "Hi, this is Matt Leavitt with USAA. Sorry we could not finish scheduling over the phone for " +
+          where + ". I can stop by on:\n" + lines.join("\n") +
+          "\nReply with the number or another time that works and I'll confirm. It takes 5-10 minutes.";
+      } else {
+        body = "Hi, this is Matt Leavitt with USAA. Thanks for calling about scheduling an inspection at " +
+          where + ". I will follow up shortly to find a time.";
+      }
+    } else {
+      body = String(item.body || "").slice(0, 800);
+    }
+    if (!body) { try { __fs.unlinkSync(file); } catch (e) {} continue; }
+    var r = await sendToContact(gvTab, d, body, false);
+    if (r && r.ok) {
+      sent++;
+      try { __fs.unlinkSync(file); } catch (e) {}
+    } else {
+      item.attempts = (Number(item.attempts) || 0) + 1;
+      item.lastErr = (r && r.err) || "unverified";
+      item.lastAt = new Date(NOW).toISOString();
+      if (item.attempts >= 3) {
+        notifyLines.push("Phone agent SMS failed after 3 tries to " + d + ": " + item.lastErr +
+          (item.kind === "sms" ? " | " + String(item.body || "").slice(0, 140) : ""));
+        try { __fs.unlinkSync(file); } catch (e) {}
+      } else {
+        voiceWriteJson(file, item);
+      }
+      break; /* retry on the next run instead of hammering a failing GV send */
+    }
+  }
+}
+
+
+
+
 /* ---------- main ---------- */
 
 const STATS = {
@@ -3594,6 +3890,20 @@ try {
 
   var attemptsBefore = {};
   for (var bi = 0; bi < queue.length; bi++) attemptsBefore[queue[bi].id] = queue[bi].attempts;
+
+  /* Inbound phone agent (voice.js in niis-web): answer live slot/booking
+   * bridge requests and send queued Google Voice SMS right away. Runs before
+   * the pause early-return so a paused system can tell the agent it's paused. */
+  if (IS_REPLY) {
+    try { await processVoiceBridge(queue); } catch (e) {
+      STATS.errors.push("voice-bridge:" + String(e && e.message ? e.message : e).slice(0, 50));
+    }
+    if (!ST.paused) {
+      try { await processVoiceOutbox(gvTab, queue); } catch (e) {
+        STATS.errors.push("voice-outbox:" + String(e && e.message ? e.message : e).slice(0, 50));
+      }
+    }
+  }
 
   if (IS_COLD) {
     await loadPeerState();

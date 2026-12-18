@@ -419,8 +419,8 @@
     } else {
       $('voiceCard').style.display = '';
       var vcrows = vcalls.map(function (vc) {
-        var status = vc.status || vc.outcome || vc.stage || '';
-        var badgeCls = /texted|confirmed|done|completed/.test(status) ? 'good' :
+        var status = vc.outcome || vc.status || vc.stage || '';
+        var badgeCls = /booked|texted|confirmed|completed/.test(status) ? 'good' :
           /cancel|no-input|error|failed/.test(status) ? 'bad' : 'info';
         var detail = [];
         if (vc.intent) detail.push('<div><strong>Intent:</strong> ' + esc(vc.intent) + '</div>');
@@ -430,7 +430,8 @@
           var last = vc.transcript[vc.transcript.length - 1];
           if (last && last.said) detail.push('<div class="small muted">Last answer: ' + esc(String(last.said).slice(0, 180)) + '</div>');
         }
-        if (vc.smsSent) detail.push('<div class="small">Booking link texted</div>');
+        if (vc.smsQueued || vc.smsSent) detail.push('<div class="small">SMS queued from Google Voice</div>');
+        if (vc.booking && vc.booking.startMs) detail.push('<div class="small"><strong>Booked:</strong> ' + esc(fmtSlot(new Date(vc.booking.startMs).toISOString())) + (vc.orderId ? ' · order ' + esc(vc.orderId) : '') + '</div>');
         return '<tr><td>' + fmtPhone(vc.from || '') + '</td><td>' + fmtTs(vc.at || vc.startedAt) + '</td><td>' +
           '<span class="badge ' + badgeCls + '">' + esc(status || 'call') + '</span></td><td>' +
           (detail.join('') || '<span class="small">—</span>') + '</td></tr>';

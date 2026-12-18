@@ -17,6 +17,7 @@ const { createTools, sleep } = require('./shim');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STATE_DIR = process.env.STATE_DIR || path.join(__dirname, 'state');
+process.env.STATE_DIR = STATE_DIR; /* shared with automation_source.js's voice bridge */
 const LOG_DIR = process.env.LOG_DIR || path.join(__dirname, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'automation.log');
 const PROFILE_DIR = path.join(DATA_DIR, 'browser');
@@ -154,8 +155,8 @@ async function runRole(role, options) {
     if (process.env.ONLY) args.only = process.env.ONLY;
     const input = { state: state, now: Date.now(), runs: state.__runs || 0, args: args };
     const source = loadAutomationSource();
-    const factory = new Function('input', 'tools', 'return (async () => {\n' + source + '\n})();');
-    const res = await factory(input, tools);
+    const factory = new Function('input', 'tools', '__fs', '__path', 'return (async () => {\n' + source + '\n})();');
+    const res = await factory(input, tools, require('fs'), require('path'));
     if (res && res.state && typeof res.state === 'object') {
       res.state.__runs = (res.state.__runs || 0) + 1;
       if (role === 'reply') {

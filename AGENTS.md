@@ -49,7 +49,7 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 | `automation_source.js` | The automation (both roles). Built into a function by `app.js`; placeholders substituted from env. **Source of truth for behavior.** |
 | `app.js` | Docker runner: Playwright persistent context, env→`ARGS` wiring, scheduler tick loop, `MODE=once`/`MODE=login`. |
 | `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/feature-request`, `/voice/*` (Twilio webhooks, not session-gated). |
-| `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects address/availability, optionally texts a booking link, logs to `state/voice_calls.json`, and notifies Telegram. |
+| `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects the address, offers real open Tue/Thu slots, books on the calendar, and queues post-call SMS for Google Voice. Talks to the reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`; logs calls to `state/voice_calls.json`. |
 | `web_ui.html` | Dashboard frontend (incl. order search + feature-request form). |
 | `shim.js` | `createTools` — minimal browser tool surface used by `automation_source.js`. |
 | `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |

@@ -110,9 +110,14 @@ reminder texts.
   number; Twilio rings a human first, and if nobody answers, `voice.js` (mounted at
   `/voice/*` on the dashboard server) runs a speech-driven agent using Twilio's built-in
   speech recognition and Polly TTS. It collects the property address and availability,
-  optionally texts the caller a booking link, logs the call in
-  `state/voice_calls.json`, shows recent calls on the dashboard, and notifies Telegram.
-  Dormant until the `TWILIO_*` / `VOICE_*` env vars are set.
+  looks up real open Tuesday/Thursday slots from the reply job (same calendar +
+  travel-time rules as text replies), books the appointment on Google Calendar (the
+  reply job mirrors it into NIIS on the next tick), and sends the confirmation SMS
+  from the **Google Voice number** (queued in `state/voice_outbox`, sent by the reply
+  job), falling back to a GV text with time options if the calendar can't be reached.
+  Calls are logged in `state/voice_calls.json`, shown on the dashboard, and summarized
+  to Telegram. Dormant until `TWILIO_AUTH_TOKEN` (and optionally `VOICE_HUMAN_NUMBER`)
+  is set.
 
 ## Appointment rules
 
@@ -182,14 +187,17 @@ bookings still apply.
      + `SLYBROADCAST_AUDIO_TYPE` (optional; leave blank to disable)
    - `GITHUB_REPO` (optional, defaults to `midsummerred32/niis-scheduling-automation`)
    - **Inbound phone agent** (optional, leave blank to disable): `TWILIO_AUTH_TOKEN`,
-     `TWILIO_ACCOUNT_SID` (only for follow-up SMS), `VOICE_PUBLIC_URL`
-     (`https://calls.leavittunited.com`), `VOICE_HUMAN_NUMBER` (rings first),
-     `VOICE_TRY_HUMAN`, `VOICE_HUMAN_TIMEOUT`, `VOICE_SMS_LINK`, `VOICE_TWILIO_NUMBER`,
-     optional `VOICE_LINK_SUMMIT` / `VOICE_LINK_CUYAHOGA`. In Twilio, point the phone
-     number's **A call comes in** webhook (HTTP POST) at
-     `https://calls.leavittunited.com/voice/incoming`. Forward the Google Voice number
-     to the Twilio number. Calls are logged to `state/voice_calls.json`, shown on the
-     dashboard, and summarized to Telegram.
+     `VOICE_PUBLIC_URL` (`https://calls.leavittunited.com`), `VOICE_HUMAN_NUMBER`
+     (rings first), `VOICE_TRY_HUMAN`, `VOICE_HUMAN_TIMEOUT`, `VOICE_SMS_LINK`
+     (0 disables post-call GV texts), `VOICE_BRIDGE_WAIT_MS`. In Twilio, point the
+     phone number's **A call comes in** webhook (HTTP POST) at
+     `https://calls.leavittunited.com/voice/incoming`. Forward the Google Voice
+     number to the Twilio number. The agent can book an appointment over the phone:
+     `voice.js` (niis-web) exchanges slot/booking requests with the reply job through
+     `state/voice_requests` → `state/voice_responses`, and queues all post-call SMS
+     (confirmation, fallback options) in `state/voice_outbox`, sent from the Google
+     Voice number by the reply job. Calls are logged to `state/voice_calls.json`,
+     shown on the dashboard, and summarized to Telegram.
 
 3. Pull the published image (built by GitHub Actions) and start:
 
