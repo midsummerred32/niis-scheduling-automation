@@ -120,7 +120,10 @@ reminder texts.
   job), falling back to a GV text with time options if the calendar can't be reached.
   Calls are logged in `state/voice_calls.json`, shown on the dashboard, and summarized
   to Telegram. Dormant until `TWILIO_AUTH_TOKEN` (and optionally `VOICE_HUMAN_NUMBER`)
-  is set.
+  is set. The dashboard's **Phone agent** card also has a **Call with agent** field:
+  type a number and Twilio calls it immediately, connecting the answered call to the
+  same agent (no human ring) via `/voice/manual`. Requires the outbound callback config
+  below. Calls are logged to `state/voice_calls.json` and summarized to Telegram.
 - **Voicemail callback** — the reply job also scans Google Voice → Voicemail every
   30 seconds. The first scan records existing voicemails as a baseline, so old ones
   are not called back. When a **new** voicemail appears, it places an outbound Twilio
@@ -211,7 +214,9 @@ bookings still apply.
      to `TWILIO_FROM_NUMBER`). In Twilio, point the
      phone number's **A call comes in** webhook (HTTP POST) at
      `https://calls.leavittunited.com/voice/incoming`. Forward the Google Voice
-     number to the Twilio number. The agent can book an appointment over the phone:
+     number to the Twilio number. The same Twilio config enables the dashboard's
+     **Call with agent** button (`POST /api/voice/call` → `/voice/manual`), which
+     dials a typed number and connects the answer directly to the agent. The agent can book an appointment over the phone:
      `voice.js` (niis-web) exchanges slot/booking requests with the reply job through
      `state/voice_requests` → `state/voice_responses`, and queues all post-call SMS
      (confirmation, fallback options) in `state/voice_outbox`, sent from the Google

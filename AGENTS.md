@@ -33,6 +33,12 @@ verified, else `TWILIO_FROM_NUMBER`) to `VOICE_PUBLIC_URL/voice/callback`. Answe
 callbacks go straight to the agent; state is tracked in `ST.voiceCallbacks`
 (max 2 attempts, paused/dry runs skip). Requires `VOICE_PUBLIC_URL`.
 
+Manual dashboard calling: the **Phone agent** card posts a number to
+`POST /api/voice/call` (`web.js`), which places a Twilio call to
+`VOICE_PUBLIC_URL/voice/manual` using the same caller-ID fallback. Answered calls
+connect straight to the agent with a "calling about your property inspection"
+greeting and are logged in `state/voice_calls.json` (`direction: outbound-manual`).
+
 ## Architecture
 
 One shared automation source, run in two offset roles so they never overlap in the
@@ -58,9 +64,9 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 |---|---|
 | `automation_source.js` | The automation (both roles). Built into a function by `app.js`; placeholders substituted from env. **Source of truth for behavior.** |
 | `app.js` | Docker runner: Playwright persistent context, env→`ARGS` wiring, scheduler tick loop, `MODE=once`/`MODE=login`. |
-| `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/feature-request`, `/voice/*` (Twilio webhooks, not session-gated). |
-| `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects the address, offers real open Tue/Thu slots, books on the calendar, and queues post-call SMS for Google Voice. `/voice/callback` connects an answered outbound voicemail callback straight to the agent (no human ring). Talks to the reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`; logs calls to `state/voice_calls.json`. |
-| `web_ui.html` | Dashboard frontend (incl. order search + feature-request form). |
+| `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/voice/call` (manual agent call), `/api/feature-request`, `/voice/*` (Twilio webhooks, not session-gated). |
+| `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects the address, offers real open Tue/Thu slots, books on the calendar, and queues post-call SMS for Google Voice. `/voice/callback` connects an answered outbound voicemail callback straight to the agent (no human ring); `/voice/manual` does the same for dashboard-placed calls. Talks to the reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`; logs calls to `state/voice_calls.json`. |
+| `web_ui.html` | Dashboard frontend (incl. order search, Phone agent manual-call form, and feature-request form). |
 | `shim.js` | `createTools` — minimal browser tool surface used by `automation_source.js`. |
 | `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |
 | `Dockerfile` | Node ≥20 + Playwright/Chromium image. |

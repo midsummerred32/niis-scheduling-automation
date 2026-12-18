@@ -22,6 +22,13 @@ const NIIS_USER = process.env.NIIS_USER || '';
 const NIIS_PASS = process.env.NIIS_PASS || '';
 const GITHUB_REPO = process.env.GITHUB_REPO || 'midsummerred32/niis-scheduling-automation';
 const FEATURE_FILE = path.join(STATE_DIR, 'feature_requests.json');
+const TWILIO_ACCOUNT_SID = String(process.env.TWILIO_ACCOUNT_SID || '');
+const TWILIO_AUTH_TOKEN = String(process.env.TWILIO_AUTH_TOKEN || '');
+const TWILIO_FROM_NUMBER = String(process.env.TWILIO_FROM_NUMBER || '');
+const TWILIO_CALLER_ID = String(process.env.TWILIO_CALLER_ID || '');
+/* Google Voice number (Slybroadcast uses it as caller ID); never dial it. */
+const GOOGLE_VOICE_NUMBER = String(process.env.SLYBROADCAST_CALLER_ID || process.env.GOOGLE_VOICE_NUMBER || '');
+const VOICE_PUBLIC_URL = String(process.env.VOICE_PUBLIC_URL || '').replace(/\/+$/, '');
 
 const GCAL = {
   clientId: process.env.GCAL_CLIENT_ID || '',
@@ -506,6 +513,75 @@ function parseReports(report) {
   return res;
 }
 
+/* ---------- manual phone-agent call (dashboard) ---------- */
+function voiceDigits(raw) {
+  var d = String(raw || '').replace(/\D/g, '');
+  if (d.length === 11 && d.charAt(0) === '1') d = d.slice(1);
+  return d.length === 10 ? d : '';
+}
+function voiceE164(raw) {
+  var d = voiceDigits(raw);
+  return d ? '+1' + d : '';
+}
+function voiceFormatPhone(raw) {
+  var d = voiceDigits(raw);
+  if (!d) return String(raw || '');
+  return '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6);
+}
+function voiceCallConfigured() {
+  return !!(TWILIO_ACCOUNT_SID && TWILIO_AUTH_TOKEN &&
+    (TWILIO_CALLER_ID || TWILIO_FROM_NUMBER) && VOICE_PUBLIC_URL);
+}
+async function createVoiceAgentCall(toDigits, fromRaw) {
+  var from = voiceE164(fromRaw);
+  if (!from) return { ok: false, err: 'invalid-from-number' };
+  var api = 'https://api.twilio.com/2010-04-01/Accounts/' + encodeURIComponent(TWILIO_ACCOUNT_SID) + '/Calls.json';
+  var body = new URLSearchParams();
+  body.set('To', '+1' + toDigits);
+  body.set('From', from);
+  body.set('Url', VOICE_PUBLIC_URL + '/voice/manual');
+  body.set('StatusCallback', VOICE_PUBLIC_URL + '/voice/status');
+  body.append('StatusCallbackEvent', 'answered');
+  body.append('StatusCallbackEvent', 'completed');
+  body.set('Timeout', '25');
+  try {
+    var res = await fetch(api, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Basic ' + Buffer.from(TWILIO_ACCOUNT_SID + ':' + TWILIO_AUTH_TOKEN).toString('base64'),
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: body.toString(),
+      signal: AbortSignal.timeout(10000)
+    });
+    var j = null;
+    try { j = await res.json(); } catch (e) {}
+    if (!res.ok) {
+      var msg = j && j.message ? String(j.message) : ('HTTP ' + res.status);
+      if (j && j.code) msg = j.code + ' ' + msg;
+      return { ok: false, status: res.status, err: msg.slice(0, 180) };
+    }
+    return { ok: true, callSid: (j && j.sid) || '', status: (j && j.status) || 'queued', from: from };
+  } catch (e) {
+    return { ok: false, err: 'network:' + String(e && e.message ? e.message : e).slice(0, 120) };
+  }
+}
+async function placeVoiceAgentCall(toDigits) {
+  var callerId = voiceE164(TWILIO_CALLER_ID);
+  var fallback = voiceE164(TWILIO_FROM_NUMBER);
+  if (callerId) {
+    var r = await createVoiceAgentCall(toDigits, callerId);
+    if (r.ok) return r;
+    if (fallback && fallback !== callerId) {
+      var r2 = await createVoiceAgentCall(toDigits, fallback);
+      if (r2.ok) return Object.assign({}, r2, { warning: 'caller-id-failed:' + String(r.err || '').slice(0, 80) });
+      return r2;
+    }
+    return r;
+  }
+  return await createVoiceAgentCall(toDigits, fallback);
+}
+
 async function buildSummary(user) {
   const now = Date.now();
   const et = etParts(now);
@@ -645,6 +721,10 @@ async function buildSummary(user) {
     optOut: optOut,
     reminders: Object.keys(reminders).map(function (k) { return Object.assign({ eventId: k }, reminders[k]); }),
     voiceCalls: voiceCalls,
+    voiceCall: {
+      configured: voiceCallConfigured(),
+      callerId: TWILIO_CALLER_ID || TWILIO_FROM_NUMBER || ''
+    },
     appointments: appointments,
     rescheduleRequests: (Array.isArray(reply.webRescheduleRequests) ? reply.webRescheduleRequests : [])
       .map(function (r) {
@@ -1257,6 +1337,39 @@ const server = http.createServer(async function (req, res) {
         url.searchParams.get('fresh') === '1' || url.searchParams.get('fresh') === 'true'
       );
       return send(res, result.ok ? 200 : 400, 'application/json; charset=utf-8', JSON.stringify(result));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/voice/call') {
+      const body = await readBody(req);
+      const digits = voiceDigits(body.phone || '');
+      if (!digits || !/^[2-9]\d{2}[2-9]\d{6}$/.test(digits)) {
+        return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Enter a valid 10-digit US phone number.' }));
+      }
+      if (!voiceCallConfigured()) {
+        return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({
+          ok: false,
+          error: 'Phone agent calling is not configured. Add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER (or TWILIO_CALLER_ID), and VOICE_PUBLIC_URL.'
+        }));
+      }
+      const ownNumbers = [TWILIO_FROM_NUMBER, TWILIO_CALLER_ID, GOOGLE_VOICE_NUMBER].map(voiceDigits).filter(Boolean);
+      if (ownNumbers.indexOf(digits) >= 0) {
+        return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'That is the phone agent\'s own number. Enter a different number.' }));
+      }
+      const result = await placeVoiceAgentCall(digits);
+      if (!result.ok) {
+        appendLog('WEB UI: manual phone agent call to +1' + digits + ' FAILED: ' + (result.err || 'error'));
+        return send(res, 502, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: result.err || 'Twilio call failed.' }));
+      }
+      appendLog('WEB UI: manual phone agent call to +1' + digits + ' placed from ' + result.from + (result.callSid ? ' (' + result.callSid + ')' : '') + (result.warning ? ' [caller-id fallback]' : ''));
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({
+        ok: true,
+        callSid: result.callSid || '',
+        status: result.status || 'queued',
+        to: '+1' + digits,
+        display: voiceFormatPhone(digits),
+        callerId: result.from || '',
+        callerIdFallback: !!result.warning,
+        warning: result.warning || ''
+      }));
     }
     if (req.method === 'POST' && url.pathname === '/api/feature-request') {
       const body = await readBody(req);

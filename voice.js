@@ -19,6 +19,7 @@
  *   POST /voice/incoming  - call arrives; try the human, else greet
  *   POST /voice/fallback  - human didn't answer; start the agent
  *   POST /voice/callback  - outbound callback answered (new GV voicemail)
+ *   POST /voice/manual    - outbound call placed manually from the dashboard
  *   POST /voice/step      - one Gather result per turn
  *   POST /voice/status    - Twilio call status callback (logging only)
  *   POST /voice/sms       - inbound SMS to the Twilio number (logged/alerted)
@@ -567,10 +568,15 @@ function newCall(sid, from, extra) {
   return calls[sid];
 }
 
-function greeting(callback) {
-  const prompt = callback
-    ? 'Hi, this is the Leavitt United Property Inspections scheduling line returning your call about the voicemail you left. Matt is not available right now, but I can schedule your property inspection.'
-    : 'Hi, you have reached the Leavitt United Property Inspections scheduling line. Matt is not available right now, but I can schedule your property inspection.';
+function greeting(kind) {
+  let prompt;
+  if (kind === 'callback') {
+    prompt = 'Hi, this is the Leavitt United Property Inspections scheduling line returning your call about the voicemail you left. Matt is not available right now, but I can schedule your property inspection.';
+  } else if (kind === 'manual') {
+    prompt = 'Hi, this is the Leavitt United Property Inspections scheduling line calling about your property inspection. I can help schedule it right now.';
+  } else {
+    prompt = 'Hi, you have reached the Leavitt United Property Inspections scheduling line. Matt is not available right now, but I can schedule your property inspection.';
+  }
   return '<Response>' + gather('/voice/step',
     prompt,
     'What is the property address, including the city?',
@@ -613,7 +619,9 @@ function finalize(state, extra) {
   upsertCall(rec);
   const lines = [rec.direction === 'outbound-callback'
     ? 'Outbound callback to ' + (state.from || rec.to || 'unknown')
-    : 'Call from ' + (state.from || 'unknown')];
+    : rec.direction === 'outbound-manual'
+      ? 'Outbound call to ' + (state.from || rec.to || 'unknown')
+      : 'Call from ' + (state.from || 'unknown')];
   if (rec.outcome) lines.push('Outcome: ' + rec.outcome);
   if (state.intent) lines.push('Intent: ' + state.intent);
   if (state.address) lines.push('Address: ' + state.address);
@@ -798,8 +806,9 @@ async function handleStep(res, state, params) {
 async function handle(req, res, url) {
   const route = url.pathname;
   if (route !== '/voice/incoming' && route !== '/voice/fallback' &&
-      route !== '/voice/callback' && route !== '/voice/step' &&
-      route !== '/voice/status' && route !== '/voice/sms') {
+      route !== '/voice/callback' && route !== '/voice/manual' &&
+      route !== '/voice/step' && route !== '/voice/status' &&
+      route !== '/voice/sms') {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
     return;
@@ -823,15 +832,16 @@ async function handle(req, res, url) {
   }
 
   if (route === '/voice/status') {
+    /* Status callbacks only annotate an answered call record. Answered inbound
+     * calls are created by /voice/incoming (or /voice/fallback) and answered
+     * outbound calls by /voice/callback or /voice/manual, so unknown SIDs
+     * (busy / no-answer / canceled before answer) are ignored rather than
+     * showing up as phantom calls on the dashboard. */
     if (sid) {
       const existing = readCalls().some(function (c) { return c.sid === sid; });
-      const patch = { sid: sid, callStatus: String(params.CallStatus || ''), duration: String(params.CallDuration || '') };
-      if (!existing) {
-        patch.from = from;
-        patch.to = to;
-        patch.direction = String(params.Direction || '');
+      if (existing) {
+        upsertCall({ sid: sid, callStatus: String(params.CallStatus || ''), duration: String(params.CallDuration || '') });
       }
-      upsertCall(patch);
     }
     res.writeHead(204);
     res.end();
@@ -866,7 +876,16 @@ async function handle(req, res, url) {
     const caller = to || from;
     const state = newCall(sid, caller, { to: caller, direction: 'outbound-callback' });
     upsertCall({ sid: sid, from: caller, to: caller, direction: 'outbound-callback', at: state.startedAt, status: 'outbound-callback' });
-    return sendXml(res, greeting(true));
+    return sendXml(res, greeting('callback'));
+  }
+
+  if (route === '/voice/manual') {
+    /* Outbound call placed manually from the dashboard: when the person
+     * answers, connect them straight to the agent (no human ring). */
+    const caller = to || from;
+    const state = newCall(sid, caller, { to: caller, direction: 'outbound-manual' });
+    upsertCall({ sid: sid, from: caller, to: caller, direction: 'outbound-manual', at: state.startedAt, status: 'outbound-manual' });
+    return sendXml(res, greeting('manual'));
   }
 
   /* /voice/step */

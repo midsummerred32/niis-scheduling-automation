@@ -159,8 +159,14 @@
     <div id="customerReplies"></div>
   </section>
   <section class="card" id="voiceCard" style="display:none">
-    <h2>Phone agent calls</h2>
-    <div class="small muted">Inbound calls to the scheduling line handled by the voice agent when nobody answered the human transfer. SMS links are sent from the configured Twilio number.</div>
+    <h2>Phone agent</h2>
+    <div class="small muted">Inbound calls to the scheduling line are handled by the voice agent when nobody answers the human transfer, and new Google Voice voicemails can be called back automatically. Type a number below to have the same agent call them now.</div>
+    <form id="voiceCallForm" class="searchbar" style="margin-top:10px">
+      <input id="voiceCallPhone" class="input" type="tel" inputmode="tel" placeholder="Phone number, e.g. (440) 555-1212" autocomplete="off" maxlength="20" aria-label="Phone number to call">
+      <button class="btn ok" type="submit" id="btnVoiceCall">Call with agent</button>
+    </form>
+    <div id="voiceCallNotice" class="small muted" style="display:none"></div>
+    <div id="voiceCallStatus" class="small"></div>
     <div id="voiceCalls"></div>
   </section>
   <section class="card">
@@ -414,10 +420,16 @@
 
     /* Phone agent calls */
     var vcalls = s.voiceCalls || [];
+    var vcallCfg = s.voiceCall || {};
+    $('voiceCard').style.display = '';
+    $('voiceCallForm').style.display = vcallCfg.configured ? '' : 'none';
+    $('voiceCallNotice').style.display = vcallCfg.configured ? 'none' : '';
+    if (!vcallCfg.configured) {
+      $('voiceCallNotice').textContent = 'Manual calling is not configured yet. Add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER (or TWILIO_CALLER_ID), and VOICE_PUBLIC_URL to the web service environment.';
+    }
     if (!vcalls.length) {
-      $('voiceCard').style.display = 'none';
+      $('voiceCalls').innerHTML = '<div class="empty">No agent calls yet.</div>';
     } else {
-      $('voiceCard').style.display = '';
       var vcrows = vcalls.map(function (vc) {
         var status = vc.outcome || vc.status || vc.stage || '';
         var badgeCls = /booked|texted|confirmed|completed/.test(status) ? 'good' :
@@ -637,6 +649,32 @@
         else showBanner('Failed: ' + (j.error || ''), false);
         load();
       }).catch(function (e) { showBanner('Error: ' + (e && e.message ? e.message : e), false); });
+    }
+  });
+  $('voiceCallForm').addEventListener('submit', async function (ev) {
+    ev.preventDefault();
+    var phone = $('voiceCallPhone').value.trim();
+    if (!phone) {
+      showBanner('Enter a phone number for the agent to call.', false);
+      return;
+    }
+    $('btnVoiceCall').disabled = true;
+    $('voiceCallStatus').textContent = 'Placing call…';
+    try {
+      var j = await postJson('/api/voice/call', { phone: phone });
+      $('voiceCallPhone').value = '';
+      $('voiceCallStatus').innerHTML = '<span class="badge good">Calling</span> ' + esc(j.display || phone) +
+        (j.callerId ? ' from ' + fmtPhone(j.callerId) : '') +
+        (j.callerIdFallback ? ' <span class="badge warn">caller ID fallback</span>' : '') +
+        '. The agent takes over when they answer; watch the call list below.';
+      showBanner('Agent is calling ' + (j.display || phone) + '. Watch Phone agent for the transcript and outcome.', true);
+      await load();
+    } catch (e) {
+      var msg = String(e && e.message ? e.message : e);
+      $('voiceCallStatus').innerHTML = '<span class="err">' + esc(msg) + '</span>';
+      showBanner('Call failed: ' + msg, false);
+    } finally {
+      $('btnVoiceCall').disabled = false;
     }
   });
   $('btnOrderClear').addEventListener('click', function () {
