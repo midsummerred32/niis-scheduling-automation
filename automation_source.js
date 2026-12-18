@@ -4765,6 +4765,20 @@ try {
         continue;
       }
     }
+
+    /* No phone number or other contact info: close out the order with a
+     * "no contact info" comment so it is not re-queued endlessly. */
+    if (!qd) {
+      if (!DRY) {
+        var cr = await closeOrder(niisTab, q.id, "no contact info");
+        closeAttempts.push(q.id);
+        closeSet.add(q.id);
+        closeCount++;
+        ST.closed[q.id] = { date: ET.today, ts: new Date(NOW).toISOString(), url: cr.url || "", reason: "no-contact" };
+      }
+      continue;
+    }
+
     if (DRY) { STATS.closeSkipped.push(q.id + "(dry)"); continue; }
 
     var cr = await closeOrder(niisTab, q.id);
