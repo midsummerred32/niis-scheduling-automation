@@ -123,6 +123,20 @@ const SLY_API_URL = String(ARGS.slyApiUrl || "https://www.slybroadcast.com/gatew
 function slyConfigured() {
   return !!(SLY_UID && SLY_PASS && SLY_CALLER_ID && (SLY_SYS_AUDIO || SLY_AUDIO || SLY_URL));
 }
+/* Outbound callback for new Google Voice voicemails (optional). Needs a
+ * Twilio Account SID, Auth Token, a Twilio number / verified caller ID, and
+ * VOICE_PUBLIC_URL. TWILIO_CALLER_ID is tried first (set it to the Google
+ * Voice number after verifying it as an outgoing caller ID in Twilio), then
+ * TWILIO_FROM_NUMBER is used as the fallback. */
+const TWILIO_SID = String(ARGS.twilioAccountSid || "");
+const TWILIO_TOKEN = String(ARGS.twilioAuthToken || "");
+const TWILIO_FROM = String(ARGS.twilioFromNumber || "");
+const TWILIO_CALLER_ID = String(ARGS.twilioCallerId || "");
+const VOICE_PUBLIC_URL = String(ARGS.voicePublicUrl || "").replace(/\/+$/, "");
+const VOICEMAIL_CALLBACK_SCAN_MS = 30000;
+function twilioCallbackConfigured() {
+  return !!(TWILIO_SID && TWILIO_TOKEN && (TWILIO_CALLER_ID || TWILIO_FROM) && VOICE_PUBLIC_URL);
+}
 var notifyLines = [];
 var notifyManualSigs = [];
 const NOW = Number(IN.now) || Date.now();
@@ -154,6 +168,9 @@ if (!ST.selfBookedSync) ST.selfBookedSync = {};
 if (!ST.deferredUntil) ST.deferredUntil = {};
 if (!ST.agendaSent) ST.agendaSent = {};
 if (!ST.emailsSent) ST.emailsSent = {};
+if (!ST.vmSeen) ST.vmSeen = {};
+if (!ST.voiceCallbacks) ST.voiceCallbacks = {};
+if (ST.vmInit == null) ST.vmInit = false;
 if (!ST.travelCache) ST.travelCache = {};
 if (!ST.travelGeo) ST.travelGeo = {};
 if (!ST.conflictResolutions) ST.conflictResolutions = {};
@@ -356,6 +373,45 @@ function p_threadList() {
       outbound: /^You:\s*/i.test(body)
     };
   });
+}
+
+function p_voicemailList() {
+  var clean = function (s) {
+    return String(s || "").replace(/[\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim();
+  };
+  var lis = Array.prototype.slice.call(document.querySelectorAll("li.list-item"));
+  var items = [];
+  for (var i = 0; i < lis.length; i++) {
+    var li = lis[i];
+    if (!li.querySelector("gv-voicemail-thread-list-item")) continue;
+    var key = li.getAttribute("data-store-key") || "";
+    var raw = li.innerText || "";
+    var t = clean(raw);
+    var pm = t.match(/\(?(\d{3})\)?[\s.-]*(\d{3})[\s.-]*(\d{4})/);
+    var dm = t.match(/(?:Sunday|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday),?\s+(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},?\s+\d{4}(?:,\s+\d{1,2}:\d{2}\s*[AP]M)?/);
+    var digits = pm ? pm[1] + pm[2] + pm[3] : "";
+    if (!key) key = (digits || "vm") + "|" + (dm ? dm[0] : t.slice(0, 60));
+    var vmIdx = t.toLowerCase().indexOf("voicemail");
+    var snippet = vmIdx >= 0 ? t.slice(vmIdx + 9) : t;
+    if (dm) {
+      var di = snippet.indexOf(dm[0]);
+      if (di >= 0) snippet = snippet.slice(0, di);
+    }
+    items.push({
+      key: key,
+      phone: digits,
+      when: dm ? dm[0] : "",
+      unread: /\bUnread\b/.test(raw),
+      text: snippet.replace(/^[\s.:-]+/, "").slice(0, 240)
+    });
+  }
+  var body = String((document.body && document.body.innerText) || "");
+  return {
+    url: location.href,
+    title: document.title,
+    loaded: /\/voicemail/i.test(location.pathname) && (/Latest voicemails|No voicemails/i.test(body) || items.length > 0),
+    items: items
+  };
 }
 
 function p_setMsg(txt) {
@@ -3874,6 +3930,198 @@ async function processVoiceOutbox(gvTab, queue) {
 
 
 
+/* ---------- Google Voice voicemail -> Twilio callback ---------- */
+/* The reply job scans the GV Voicemail page periodically. The first successful
+ * scan records existing voicemails as a baseline (so old ones are never called
+ * back). For each new voicemail, place one outbound Twilio call to that caller;
+ * /voice/callback in voice.js answers with the scheduling agent. */
+function e164Number(raw) {
+  var d = digitsOf(raw);
+  return d ? "+1" + d : "";
+}
+
+async function readGvVoicemails(gvTab) {
+  await nav(gvTab, "https://voice.google.com/u/0/voicemail");
+  await w(gvTab, 3200);
+  var res = null;
+  for (var t = 0; t < 3; t++) {
+    res = await ev(gvTab, "(" + p_voicemailList.toString() + ")()");
+    if (res && res.loaded) break;
+    if (!canStart(6500)) break;
+    await w(gvTab, 1500);
+  }
+  return res || { loaded: false, items: [] };
+}
+
+async function createTwilioCallbackCall(toDigits, fromRaw) {
+  var from = e164Number(fromRaw);
+  if (!from) return { ok: false, err: "invalid-from-number" };
+  var api = "https://api.twilio.com/2010-04-01/Accounts/" + encodeURIComponent(TWILIO_SID) + "/Calls.json";
+  var body = new URLSearchParams();
+  body.set("To", "+1" + toDigits);
+  body.set("From", from);
+  body.set("Url", VOICE_PUBLIC_URL + "/voice/callback");
+  body.set("StatusCallback", VOICE_PUBLIC_URL + "/voice/status");
+  body.append("StatusCallbackEvent", "answered");
+  body.append("StatusCallbackEvent", "completed");
+  body.set("Timeout", "25");
+  try {
+    var res = await fetch(api, {
+      method: "POST",
+      headers: {
+        "Authorization": "Basic " + Buffer.from(TWILIO_SID + ":" + TWILIO_TOKEN).toString("base64"),
+        "Content-Type": "application/x-www-form-urlencoded"
+      },
+      body: body.toString(),
+      signal: reqSignal(10000)
+    });
+    var j = null;
+    try { j = await res.json(); } catch (e) {}
+    if (!res.ok) {
+      var msg = j && j.message ? String(j.message) : ("HTTP " + res.status);
+      if (j && j.code) msg = j.code + " " + msg;
+      return { ok: false, status: res.status, err: msg.slice(0, 180) };
+    }
+    return { ok: true, callSid: (j && j.sid) || "", status: (j && j.status) || "queued", from: from };
+  } catch (e) {
+    return { ok: false, err: "network:" + String(e && e.message ? e.message : e).slice(0, 120) };
+  }
+}
+
+async function placeTwilioCallback(toDigits) {
+  var callerId = e164Number(TWILIO_CALLER_ID);
+  var fallback = e164Number(TWILIO_FROM);
+  if (callerId) {
+    var r = await createTwilioCallbackCall(toDigits, callerId);
+    if (r.ok) return r;
+    /* If the GV caller ID is not verified in Twilio (or is rejected), still
+     * place the callback from the configured Twilio number. */
+    if (fallback && fallback !== callerId) {
+      var r2 = await createTwilioCallbackCall(toDigits, fallback);
+      if (r2.ok) return Object.assign({}, r2, { warning: "caller-id-failed:" + String(r.err || "").slice(0, 80) });
+      return r2;
+    }
+    return r;
+  }
+  return await createTwilioCallbackCall(toDigits, fallback);
+}
+
+function pruneVmMaps() {
+  try {
+    var seenKeys = Object.keys(ST.vmSeen || {});
+    if (seenKeys.length > 500) {
+      seenKeys.sort(function (a, b) { return String(ST.vmSeen[a]).localeCompare(String(ST.vmSeen[b])); });
+      for (var i = 0; i < seenKeys.length - 500; i++) delete ST.vmSeen[seenKeys[i]];
+    }
+    var cbKeys = Object.keys(ST.voiceCallbacks || {});
+    if (cbKeys.length > 200) {
+      cbKeys.sort(function (a, b) {
+        var ca = ST.voiceCallbacks[a] || {}, cb = ST.voiceCallbacks[b] || {};
+        return String(ca.detectedAt || "").localeCompare(String(cb.detectedAt || ""));
+      });
+      for (var j = 0; j < cbKeys.length - 200; j++) delete ST.voiceCallbacks[cbKeys[j]];
+    }
+  } catch (e) {}
+}
+
+async function processVoicemailCallbacks(gvTab) {
+  if (DRY || ST.paused || !IS_REPLY) return;
+  if (ST.vmScanAt && (NOW - ST.vmScanAt) < VOICEMAIL_CALLBACK_SCAN_MS) return;
+  if (!canStart(11000)) return;
+  ST.vmScanAt = NOW;
+  var res = await readGvVoicemails(gvTab);
+  if (!res || !res.loaded) return;
+  var items = Array.isArray(res.items) ? res.items : [];
+  var i, item;
+  if (!ST.vmInit) {
+    for (i = 0; i < items.length; i++) {
+      item = items[i];
+      if (item && item.key) ST.vmSeen[item.key] = new Date(NOW).toISOString();
+    }
+    ST.vmInit = true;
+    pruneVmMaps();
+    return;
+  }
+
+  var fresh = [];
+  for (i = 0; i < items.length; i++) {
+    item = items[i];
+    if (!item || !item.key || ST.vmSeen[item.key]) continue;
+    ST.vmSeen[item.key] = new Date(NOW).toISOString();
+    fresh.push(item);
+  }
+  for (i = 0; i < fresh.length; i++) {
+    item = fresh[i];
+    if (ST.voiceCallbacks[item.key]) continue;
+    var digits = digitsOf(item.phone);
+    var display = digits ? fmtPhone(digits) : String(item.phone || "unknown");
+    ST.voiceCallbacks[item.key] = {
+      key: item.key,
+      phone: digits,
+      display: display,
+      when: item.when || "",
+      snippet: String(item.text || "").slice(0, 160),
+      detectedAt: new Date(NOW).toISOString(),
+      status: "pending",
+      attempts: 0,
+      lastAttemptAt: "",
+      callSid: "",
+      from: "",
+      lastError: "",
+      warning: ""
+    };
+  }
+
+  var cbKeys = Object.keys(ST.voiceCallbacks);
+  var candidates = [];
+  for (i = 0; i < cbKeys.length; i++) {
+    var cb = ST.voiceCallbacks[cbKeys[i]];
+    if (!cb) continue;
+    if (cb.status === "pending") candidates.push(cb);
+    else if (cb.status === "retry" && (cb.attempts || 0) < 2 &&
+      (!cb.lastAttemptAt || (NOW - Date.parse(cb.lastAttemptAt)) >= 60000)) candidates.push(cb);
+  }
+  candidates.sort(function (a, b) { return String(a.detectedAt || "").localeCompare(String(b.detectedAt || "")); });
+
+  var placed = 0;
+  for (i = 0; i < candidates.length && placed < 2; i++) {
+    cb = candidates[i];
+    if (!cb.phone) {
+      cb.status = "skipped";
+      cb.lastError = "no-phone";
+      continue;
+    }
+    if (!twilioCallbackConfigured()) {
+      cb.status = "skipped";
+      cb.lastError = "twilio-not-configured";
+      notifyLines.push("New Google Voice voicemail from " + cb.display +
+        " - callback skipped: configure TWILIO_ACCOUNT_SID, TWILIO_FROM_NUMBER or TWILIO_CALLER_ID, and VOICE_PUBLIC_URL.");
+      continue;
+    }
+    if (!canStart(16000)) break; /* stays pending for the next run */
+    var r = await placeTwilioCallback(cb.phone);
+    cb.attempts = (cb.attempts || 0) + 1;
+    cb.lastAttemptAt = new Date(NOW).toISOString();
+    if (r.ok) {
+      placed++;
+      cb.status = "dialing";
+      cb.callSid = r.callSid || "";
+      cb.from = r.from || "";
+      cb.warning = r.warning || "";
+      cb.lastError = "";
+      STATS.voicemailCallbacks.push(cb.display + (r.warning ? " (caller-id fallback)" : ""));
+    } else {
+      cb.lastError = String(r.err || "twilio-error").slice(0, 160);
+      cb.status = cb.attempts >= 2 ? "failed" : "retry";
+      if (cb.status === "failed") {
+        STATS.voicemailCallbackErrors.push(cb.display + ":" + cb.lastError.slice(0, 60));
+        notifyLines.push("Voicemail callback to " + cb.display + " failed: " + cb.lastError.slice(0, 140));
+      }
+    }
+  }
+  pruneVmMaps();
+}
+
 /* ---------- main ---------- */
 
 const STATS = {
@@ -3892,6 +4140,8 @@ const STATS = {
   conflictDry: [],
   reminders: [],
   reminderErrors: [],
+  voicemailCallbacks: [],
+  voicemailCallbackErrors: [],
   agendaSent: [],
   agendaErrors: [],
   replyProposed: [],
@@ -3985,6 +4235,14 @@ try {
    * /pause takes effect this run). Never let command handling break a run. */
   if (IS_REPLY && TG_TOKEN && TG_CHATS.length) {
     try { await pollTelegramCommands(queue); } catch (e) { STATS.errors.push("telegram:" + String(e && e.message ? e.message : e).slice(0, 40)); }
+  }
+
+  /* New Google Voice voicemails: call the caller back through Twilio and
+   * connect them to the phone agent (reply job, throttled; baseline first). */
+  if (IS_REPLY && !ST.paused && !DRY) {
+    try { await processVoicemailCallbacks(gvTab); } catch (e) {
+      STATS.voicemailCallbackErrors.push("scan:" + String(e && e.message ? e.message : e).slice(0, 60));
+    }
   }
 
   /* Retry dead-end close-outs queued when a run ran short on budget. */
@@ -4760,6 +5018,8 @@ try {
     if (STATS.selfBookedManual.length) P.push("Self-booked today needing manual NIIS entry: " + STATS.selfBookedManual.slice(0, 10).join(", "));
     if (STATS.reminders.length) P.push("Appointment reminders sent: " + STATS.reminders.slice(0, 10).join(", "));
     if (STATS.reminderErrors.length) P.push("Reminder issues: " + STATS.reminderErrors.slice(0, 5).join(" | "));
+    if (STATS.voicemailCallbacks.length) P.push("Voicemail callbacks placed: " + STATS.voicemailCallbacks.slice(0, 10).join(", "));
+    if (STATS.voicemailCallbackErrors.length) P.push("Voicemail callback issues: " + STATS.voicemailCallbackErrors.slice(0, 5).join(" | "));
     if (STATS.agendaSent.length) P.push("Morning agenda sent to Matt: " + STATS.agendaSent.join(", "));
     if (STATS.agendaErrors.length) P.push("Agenda issues: " + STATS.agendaErrors.slice(0, 5).join(" | "));
     if (STATS.replyBooked.length) P.push("Appointments booked: " + STATS.replyBooked.slice(0, 10).join(", "));
@@ -4813,7 +5073,7 @@ try {
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
   var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.conflictRescheduled.length;
-  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.replyDeadEnd.length || STATS.reminders.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length || STATS.conflictRescheduled.length || STATS.conflictsManual.length;
+  var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.replyDeadEnd.length || STATS.reminders.length || STATS.voicemailCallbacks.length || STATS.voicemailCallbackErrors.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length || STATS.conflictRescheduled.length || STATS.conflictsManual.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
   if (IS_REPLY) {

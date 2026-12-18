@@ -148,7 +148,12 @@ async function runRole(role, options) {
       emailFrom: process.env.EMAIL_FROM || '',
       emailGmailClientId: process.env.GMAIL_CLIENT_ID || '',
       emailGmailClientSecret: process.env.GMAIL_CLIENT_SECRET || '',
-      emailGmailRefresh: process.env.GMAIL_REFRESH || ''
+      emailGmailRefresh: process.env.GMAIL_REFRESH || '',
+      twilioAccountSid: process.env.TWILIO_ACCOUNT_SID || '',
+      twilioAuthToken: process.env.TWILIO_AUTH_TOKEN || '',
+      twilioFromNumber: process.env.TWILIO_FROM_NUMBER || '',
+      twilioCallerId: process.env.TWILIO_CALLER_ID || '',
+      voicePublicUrl: process.env.VOICE_PUBLIC_URL || ''
     };
     if (options.dry) args.dryRun = true;
     if (process.env.ONLY) args.only = process.env.ONLY;

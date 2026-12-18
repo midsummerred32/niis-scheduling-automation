@@ -23,6 +23,16 @@ NIIS, sends day-of reminders, and serves a password-protected web dashboard.
 - **Weekdays only** (ET). Cold texting runs 7:00 AM–6:00 PM ET; the reply role runs
   all day on weekdays; day-of reminders keep the 7 AM–6 PM ET window.
 
+## Voicemail callback
+
+The reply job scans GV Voicemail every 30 s (`processVoicemailCallbacks` in
+`automation_source.js`). First successful scan baselines existing voicemail keys in
+`ST.vmSeen`; any new key triggers an outbound Twilio call via REST
+(`TWILIO_ACCOUNT_SID` + `TWILIO_AUTH_TOKEN`, caller ID `TWILIO_CALLER_ID` if
+verified, else `TWILIO_FROM_NUMBER`) to `VOICE_PUBLIC_URL/voice/callback`. Answered
+callbacks go straight to the agent; state is tracked in `ST.voiceCallbacks`
+(max 2 attempts, paused/dry runs skip). Requires `VOICE_PUBLIC_URL`.
+
 ## Architecture
 
 One shared automation source, run in two offset roles so they never overlap in the
@@ -49,7 +59,7 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 | `automation_source.js` | The automation (both roles). Built into a function by `app.js`; placeholders substituted from env. **Source of truth for behavior.** |
 | `app.js` | Docker runner: Playwright persistent context, env→`ARGS` wiring, scheduler tick loop, `MODE=once`/`MODE=login`. |
 | `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/feature-request`, `/voice/*` (Twilio webhooks, not session-gated). |
-| `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects the address, offers real open Tue/Thu slots, books on the calendar, and queues post-call SMS for Google Voice. Talks to the reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`; logs calls to `state/voice_calls.json`. |
+| `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects the address, offers real open Tue/Thu slots, books on the calendar, and queues post-call SMS for Google Voice. `/voice/callback` connects an answered outbound voicemail callback straight to the agent (no human ring). Talks to the reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`; logs calls to `state/voice_calls.json`. |
 | `web_ui.html` | Dashboard frontend (incl. order search + feature-request form). |
 | `shim.js` | `createTools` — minimal browser tool surface used by `automation_source.js`. |
 | `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |

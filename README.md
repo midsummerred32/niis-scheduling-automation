@@ -121,6 +121,18 @@ reminder texts.
   Calls are logged in `state/voice_calls.json`, shown on the dashboard, and summarized
   to Telegram. Dormant until `TWILIO_AUTH_TOKEN` (and optionally `VOICE_HUMAN_NUMBER`)
   is set.
+- **Voicemail callback** — the reply job also scans Google Voice → Voicemail every
+  30 seconds. The first scan records existing voicemails as a baseline, so old ones
+  are not called back. When a **new** voicemail appears, it places an outbound Twilio
+  call to that caller and, when they answer, connects them straight to the phone
+  agent (no human ring; the agent opens with “returning your call about the
+  voicemail you left”). Requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`,
+  `VOICE_PUBLIC_URL`, and a caller ID: set `TWILIO_CALLER_ID` to the Google Voice
+  number after adding it under Twilio **Verified Caller IDs** to show the GV number
+  on the callback; otherwise `TWILIO_FROM_NUMBER` is used (and automatically used
+  as fallback if the caller ID is rejected). Callbacks are attempted twice at most,
+  logged in state `voiceCallbacks` / per-run reports, and the agent's call outcome
+  is summarized to Telegram. Paused or dry runs never place callbacks.
 
 ## Appointment rules
 
@@ -192,7 +204,11 @@ bookings still apply.
    - **Inbound phone agent** (optional, leave blank to disable): `TWILIO_AUTH_TOKEN`,
      `VOICE_PUBLIC_URL` (`https://calls.leavittunited.com`), `VOICE_HUMAN_NUMBER`
      (rings first), `VOICE_TRY_HUMAN`, `VOICE_HUMAN_TIMEOUT`, `VOICE_SMS_LINK`
-     (0 disables post-call GV texts), `VOICE_BRIDGE_WAIT_MS`. In Twilio, point the
+     (0 disables post-call GV texts), `VOICE_BRIDGE_WAIT_MS`. For **voicemail
+     callback** also set `TWILIO_ACCOUNT_SID`, `TWILIO_FROM_NUMBER` (a Twilio
+     number), and optionally `TWILIO_CALLER_ID` (the Google Voice number, after
+     verifying it in Twilio as an outgoing caller ID; rejected caller ID falls back
+     to `TWILIO_FROM_NUMBER`). In Twilio, point the
      phone number's **A call comes in** webhook (HTTP POST) at
      `https://calls.leavittunited.com/voice/incoming`. Forward the Google Voice
      number to the Twilio number. The agent can book an appointment over the phone:

@@ -18,8 +18,10 @@
  * dashboard's auth gate):
  *   POST /voice/incoming  - call arrives; try the human, else greet
  *   POST /voice/fallback  - human didn't answer; start the agent
+ *   POST /voice/callback  - outbound callback answered (new GV voicemail)
  *   POST /voice/step      - one Gather result per turn
  *   POST /voice/status    - Twilio call status callback (logging only)
+ *   POST /voice/sms       - inbound SMS to the Twilio number (logged/alerted)
  *
  * Config (all optional; without TWILIO_AUTH_TOKEN signature checks are skipped):
  *   TWILIO_AUTH_TOKEN     - validates X-Twilio-Signature (recommended)
@@ -555,19 +557,22 @@ function parsePick(said, slots, nowMs) {
 
 /* ---------- conversation ---------- */
 
-function newCall(sid, from) {
-  calls[sid] = {
-    sid: sid, from: from || '', stage: 'address', attempts: 0, turn: 0,
+function newCall(sid, from, extra) {
+  calls[sid] = Object.assign({
+    sid: sid, from: from || '', direction: '', to: '', stage: 'address', attempts: 0, turn: 0,
     transcript: [], intent: '', address: '', availability: '',
     slots: [], chosenMs: 0, booking: null, smsQueued: false,
     startedAt: new Date().toISOString()
-  };
+  }, extra || {});
   return calls[sid];
 }
 
-function greeting() {
+function greeting(callback) {
+  const prompt = callback
+    ? 'Hi, this is the Leavitt United Property Inspections scheduling line returning your call about the voicemail you left. Matt is not available right now, but I can schedule your property inspection.'
+    : 'Hi, you have reached the Leavitt United Property Inspections scheduling line. Matt is not available right now, but I can schedule your property inspection.';
   return '<Response>' + gather('/voice/step',
-    'Hi, you have reached the Leavitt United Property Inspections scheduling line. Matt is not available right now, but I can schedule your property inspection.',
+    prompt,
     'What is the property address, including the city?',
     'street, road, avenue, drive, lane, court, Ohio, Akron, Cleveland') + '</Response>';
 }
@@ -588,6 +593,8 @@ function finalize(state, extra) {
   const rec = Object.assign({
     sid: state.sid,
     from: state.from,
+    direction: state.direction || '',
+    to: state.to || '',
     at: state.startedAt,
     endedAt: new Date().toISOString(),
     stage: state.stage,
@@ -604,7 +611,9 @@ function finalize(state, extra) {
     smsSent: !!state.smsQueued
   }, extra || {});
   upsertCall(rec);
-  const lines = ['Call from ' + (state.from || 'unknown')];
+  const lines = [rec.direction === 'outbound-callback'
+    ? 'Outbound callback to ' + (state.from || rec.to || 'unknown')
+    : 'Call from ' + (state.from || 'unknown')];
   if (rec.outcome) lines.push('Outcome: ' + rec.outcome);
   if (state.intent) lines.push('Intent: ' + state.intent);
   if (state.address) lines.push('Address: ' + state.address);
@@ -789,7 +798,8 @@ async function handleStep(res, state, params) {
 async function handle(req, res, url) {
   const route = url.pathname;
   if (route !== '/voice/incoming' && route !== '/voice/fallback' &&
-      route !== '/voice/step' && route !== '/voice/status' && route !== '/voice/sms') {
+      route !== '/voice/callback' && route !== '/voice/step' &&
+      route !== '/voice/status' && route !== '/voice/sms') {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
     return;
@@ -803,6 +813,7 @@ async function handle(req, res, url) {
 
   const sid = String(params.CallSid || '');
   const from = String(params.From || '');
+  const to = String(params.To || '');
 
   if (route === '/voice/sms') {
     recordInboundSms(params);
@@ -812,20 +823,29 @@ async function handle(req, res, url) {
   }
 
   if (route === '/voice/status') {
-    if (sid) upsertCall({ sid: sid, from: from, callStatus: String(params.CallStatus || ''), duration: String(params.CallDuration || '') });
+    if (sid) {
+      const existing = readCalls().some(function (c) { return c.sid === sid; });
+      const patch = { sid: sid, callStatus: String(params.CallStatus || ''), duration: String(params.CallDuration || '') };
+      if (!existing) {
+        patch.from = from;
+        patch.to = to;
+        patch.direction = String(params.Direction || '');
+      }
+      upsertCall(patch);
+    }
     res.writeHead(204);
     res.end();
     return;
   }
 
   if (route === '/voice/incoming') {
-    upsertCall({ sid: sid, from: from, at: new Date().toISOString(), status: 'incoming' });
+    upsertCall({ sid: sid, from: from, to: to, direction: 'inbound', at: new Date().toISOString(), status: 'incoming' });
     if (TRY_HUMAN) {
       sendXml(res, '<Response><Dial timeout="' + HUMAN_TIMEOUT + '" action="/voice/fallback" method="POST">' +
         esc(HUMAN_NUMBER) + '</Dial></Response>');
       return;
     }
-    newCall(sid, from);
+    newCall(sid, from, { to: to, direction: 'inbound' });
     return sendXml(res, greeting());
   }
 
@@ -835,8 +855,18 @@ async function handle(req, res, url) {
       sendXml(res, '<Response><Hangup/></Response>');
       return;
     }
-    newCall(sid, from);
+    newCall(sid, from, { to: to, direction: 'inbound' });
     return sendXml(res, greeting());
+  }
+
+  if (route === '/voice/callback') {
+    /* Outbound callback placed by the reply job for a new Google Voice
+     * voicemail: when the customer answers, connect them straight to the
+     * agent (no human ring). For outbound calls Twilio's To is the customer. */
+    const caller = to || from;
+    const state = newCall(sid, caller, { to: caller, direction: 'outbound-callback' });
+    upsertCall({ sid: sid, from: caller, to: caller, direction: 'outbound-callback', at: state.startedAt, status: 'outbound-callback' });
+    return sendXml(res, greeting(true));
   }
 
   /* /voice/step */
