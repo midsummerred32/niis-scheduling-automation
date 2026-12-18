@@ -80,7 +80,7 @@ const ONLY = String(ARGS.only || "").split(",").map(function (s) { return s.trim
  * appointment intentionally kept even though travel is tight). Set via the
  * host-only CONFLICT_EXEMPT_ORDERS env var. Prevention checks for new bookings
  * still apply; only the auto-reschedule/alerts for existing conflicts skip it. */
-const CONFLICT_EXEMPT = String(ARGS.conflictExemptOrders || "").split(/[\s,;]+/)
+let CONFLICT_EXEMPT = String(ARGS.conflictExemptOrders || "").split(/[\s,;]+/)
   .map(function (s) { return s.trim(); }).filter(Boolean);
 /* Two production jobs share this source:
  *   role "cold"  - close-outs + cold texts (no reply handling)
@@ -98,7 +98,7 @@ const MAX_REPLY_READS = (ARGS.maxReplyReads == null) ? (IS_REPLY ? 5 : 2) : Numb
  * to these chats (Telegram only). Message alerts carry a "Forward to Matt"
  * button that texts the alert to AGENDA_PHONE via Google Voice on demand.
  * Empty token disables Telegram entirely. */
-const AGENDA_PHONES = String(ARGS.agendaPhone || "").split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
+let AGENDA_PHONES = String(ARGS.agendaPhone || "").split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 /* Telegram command bot (optional): args.telegramToken + args.telegramChats
  * (comma-separated chat ids allowed to issue commands / receive alerts).
  * The reply job polls commands each run; both jobs mirror attention alerts
@@ -182,6 +182,24 @@ if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;
 if (!Array.isArray(ST.webRescheduleRequests)) ST.webRescheduleRequests = [];
 
+/* ---------- UI-adjustable settings overrides ----------
+ * Read state/settings.json (written by the web UI /api/settings endpoint) and
+ * apply overrides for env-based values so settings can be tweaked without
+ * restarting the container. fall back to ARGS/env defaults when unset. */
+function readSettingsFile() {
+  /* Resolve settings.json relative to STATE_DIR env used by the web UI */
+  var stateDir = (typeof process !== "undefined" && process.env && process.env.STATE_DIR)
+    ? process.env.STATE_DIR : "/app/state";
+  var sfile = __path.join(stateDir, "settings.json");
+  try { return JSON.parse(__fs.readFileSync(sfile, "utf8") || "{}"); } catch (e) { return {}; }
+}
+var UI_SETTINGS = readSettingsFile();
+if (UI_SETTINGS.agendaPhones && String(UI_SETTINGS.agendaPhones).trim()) {
+  AGENDA_PHONES = String(UI_SETTINGS.agendaPhones).split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
+}
+if (UI_SETTINGS.conflictExemptOrders && String(UI_SETTINGS.conflictExemptOrders).trim()) {
+  CONFLICT_EXEMPT = String(UI_SETTINGS.conflictExemptOrders).split(/[\s,;]+/);
+}
 /* ---------- shared state between the two production jobs ---------- */
 /* The cold-text job reads the reply job's saved state (opt-outs, bookings and
  * orders waiting on a reply) so the split never double-texts or re-texts an
@@ -3008,14 +3026,27 @@ async function handleReply(o, th, stt) {
   }
 
   /* A human already answered in this thread after our last automation action
-   * (e.g. offered different times by hand). Never reply over that: the new
-   * customer message may refer to the human's offer, not ours, so hand it
-   * back for manual follow-up instead of booking/proposing from our state. */
+   * (e.g. offered different times by hand). Record the human text and alert
+   * the operator, but do NOT automatically flag for human review. The operator
+   * will decide via /resolve, /close, or /reply whether to hand it off. */
   var recAt = rec.at ? Date.parse(rec.at) : 0;
   var humanOut = humanOutbound(th, recAt || (NOW - 7 * 86400000), 14 * 86400000);
   if (humanOut) {
-    remember("manual", { humanThread: true, humanText: humanOut.text });
-    return { action: "manual", raw: raw, human: true };
+    // Store the human text for context, but don't mark as manual yet.
+    // Add to notifyLines so Telegram gets an alert with "Forward to Matt" button.
+    rec.key = key;
+    rec.humanText = humanOut.text;
+    rec.humanDetected = true;
+    rec.humanDetectedAt = new Date(NOW).toISOString();
+    ST.replies[o.id] = rec;
+    var msig = o.id + "|human|" + humanOut.text.slice(0, 120);
+    if (!ST.notifiedManual[msig]) {
+      notifyManualSigs.push(msig);
+      notifyLines.push("Human message detected in thread: " + orderAlertContext(o, contactDigits || o.phone) +
+        ' | Human said: "' + alertMessageText(humanOut.text) + '"' +
+        " | Review via /resolve, /close, or /reply " + o.id);
+    }
+    return { action: "skip", raw: raw, humanDetected: true };
   }
   // Tapbacks/reactions (emoji like 👍, ❤️, 😊…) are customer responses, not human handovers —
   // a message that is only a reaction is skipped instead of being handed off for human review.

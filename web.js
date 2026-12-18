@@ -1482,6 +1482,70 @@ const server = http.createServer(async function (req, res) {
       appendLog('WEB UI: human issue ' + issueId + ' resolved');
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
     }
+
+    /* ---------- Settings (UI-adjustable overrides) ----------
+     * Stored in state/settings.json so the automation can read overrides
+     * without a container restart. Read first, then reply.json for
+     * pause/alerts flags that are already used there. */
+    if (req.method === 'GET' && url.pathname === '/api/settings') {
+      const settings = readJson(path.join(STATE_DIR, 'settings.json')) || {};
+      const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
+      const envDefaults = {
+        paused: !!reply.paused,
+        alertsOff: !!reply.alertsOff,
+        agendaPhones: settings.agendaPhones || process.env.AGENDA_PHONE || '',
+        voiceHumanNumber: settings.voiceHumanNumber || process.env.VOICE_HUMAN_NUMBER || '',
+        voiceSmsLink: settings.voiceSmsLink !== undefined ? settings.voiceSmsLink : (process.env.VOICE_SMS_LINK !== undefined ? process.env.VOICE_SMS_LINK : '1'),
+        conflictExemptOrders: settings.conflictExemptOrders || process.env.CONFLICT_EXEMPT_ORDERS || ''
+      };
+      return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: envDefaults }));
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/settings') {
+      const body = await readBody(req);
+      const settings = readJson(path.join(STATE_DIR, 'settings.json')) || {};
+      const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
+
+      if (body.paused !== undefined) {
+        reply.paused = body.paused === true || body.paused === 'true';
+      }
+      if (body.alertsOff !== undefined) {
+        reply.alertsOff = body.alertsOff === true || body.alertsOff === 'true';
+      }
+      if (body.agendaPhones !== undefined) {
+        settings.agendaPhones = String(body.agendaPhones).trim();
+      }
+      if (body.voiceHumanNumber !== undefined) {
+        settings.voiceHumanNumber = String(body.voiceHumanNumber).trim();
+      }
+      if (body.voiceSmsLink !== undefined) {
+        settings.voiceSmsLink = body.voiceSmsLink === true || body.voiceSmsLink === 'true' || body.voiceSmsLink === 1 || body.voiceSmsLink === '1';
+      }
+      if (body.conflictExemptOrders !== undefined) {
+        settings.conflictExemptOrders = String(body.conflictExemptOrders).trim();
+      }
+
+      writeJsonAtomic(path.join(STATE_DIR, 'settings.json'), settings);
+      writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply);
+
+      const changed = [];
+      if (body.paused !== undefined) changed.push('paused=' + reply.paused);
+      if (body.alertsOff !== undefined) changed.push('alertsOff=' + reply.alertsOff);
+      if (body.agendaPhones !== undefined) changed.push('agendaPhones=' + settings.agendaPhones);
+      if (body.voiceHumanNumber !== undefined) changed.push('voiceHumanNumber=' + settings.voiceHumanNumber);
+      if (body.voiceSmsLink !== undefined) changed.push('voiceSmsLink=' + settings.voiceSmsLink);
+      if (body.conflictExemptOrders !== undefined) changed.push('conflictExemptOrders=' + settings.conflictExemptOrders);
+      appendLog('WEB UI: settings updated (' + changed.join(', ') + ')');
+      return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: {
+        paused: !!reply.paused,
+        alertsOff: !!reply.alertsOff,
+        agendaPhones: settings.agendaPhones,
+        voiceHumanNumber: settings.voiceHumanNumber,
+        voiceSmsLink: settings.voiceSmsLink,
+        conflictExemptOrders: settings.conflictExemptOrders
+      } }));
+    }
+
     return send(res, 404, 'text/plain', 'Not found');
   } catch (e) {
     console.error('[web] error:', e);

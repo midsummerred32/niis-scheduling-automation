@@ -218,6 +218,95 @@
       <summary>Recent automation log</summary>
       <pre id="logs"></pre>
     </details>
+  </section>  <section class="card">
+    <h2>Settings</h2>
+    <form id="settingsForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;max-width:960px">
+      <div>
+        <label class="small muted">Automation paused</label>
+        <select id="settingPaused" class="input">
+          <option value="false">Running</option>
+          <option value="true">Paused</option>
+        </select>
+      </div>
+      <div>
+        <label class="small muted">Alerts</label>
+        <select id="settingAlerts" class="input">
+          <option value="false">On</option>
+          <option value="true">Off</option>
+        </select>
+      </div>
+      <div style="grid-column:1/-1">
+        <label class="small muted">Agenda phones (comma-separated, E.164 without +)</label>
+        <input id="settingAgendaPhones" class="input" type="text" placeholder="e.g. 15551234567,12165092893">
+      </div>
+      <div style="grid-column:1/-1">
+        <label class="small muted">Voice human number (rings first before agent, E.164 without +)</label>
+        <input id="settingVoiceHuman" class="input" type="text" placeholder="e.g. 14407240536">
+      </div>
+      <div>
+        <label class="small muted">Post-call GV SMS</label>
+        <select id="settingVoiceSms" class="input">
+          <option value="true">Enabled</option>
+          <option value="false">Disabled</option>
+        </select>
+      </div>
+      <div style="grid-column:1/-1">
+        <label class="small muted">Conflict exempt orders (comma-separated order/event IDs)</label>
+        <input id="settingConflictExempt" class="input" type="text" placeholder="e.g. 7480446,evt_abc123">
+      </div>
+      <div style="grid-column:1/-1;display:flex;gap:8px;align-items:end">
+        <button class="btn ok" type="submit" id="btnSettingsSave">Save settings</button>
+        <span id="settingsStatus" class="small"></span>
+      </div>
+    </form>
+    <div class="small muted" style="margin-top:8px">
+      Settings are stored in <code>state/settings.json</code> and take effect on the next automation run (no container restart needed). Env variables provide defaults when a setting is empty.
+    </div>
+  </section>
+  <section class="card">
+    <h2>Settings</h2>
+    <form id="settingsForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(280px,1fr));gap:16px;max-width:960px">
+      <div>
+        <label class="small muted">Automation paused</label>
+        <select id="settingPaused" class="input">
+          <option value="false">Running</option>
+          <option value="true">Paused</option>
+        </select>
+      </div>
+      <div>
+        <label class="small muted">Alerts</label>
+        <select id="settingAlerts" class="input">
+          <option value="false">On</option>
+          <option value="true">Off</option>
+        </select>
+      </div>
+      <div style="grid-column:1/-1">
+        <label class="small muted">Agenda phones (comma-separated, E.164 without +)</label>
+        <input id="settingAgendaPhones" class="input" type="text" placeholder="e.g. 15551234567,12165092893">
+      </div>
+      <div style="grid-column:1/-1">
+        <label class="small muted">Voice human number (rings first before agent, E.164 without +)</label>
+        <input id="settingVoiceHuman" class="input" type="text" placeholder="e.g. 14407240536">
+      </div>
+      <div>
+        <label class="small muted">Post-call GV SMS</label>
+        <select id="settingVoiceSms" class="input">
+          <option value="true">Enabled</option>
+          <option value="false">Disabled</option>
+        </select>
+      </div>
+      <div style="grid-column:1/-1">
+        <label class="small muted">Conflict exempt orders (comma-separated order/event IDs)</label>
+        <input id="settingConflictExempt" class="input" type="text" placeholder="e.g. 7480446,evt_abc123">
+      </div>
+      <div style="grid-column:1/-1;display:flex;gap:8px;align-items:end">
+        <button class="btn ok" type="submit" id="btnSettingsSave">Save settings</button>
+        <span id="settingsStatus" class="small"></span>
+      </div>
+    </form>
+    <div class="small muted" style="margin-top:8px">
+      Settings are stored in <code>state/settings.json</code> and take effect on the next automation run (no container restart needed). Env variables provide defaults when a setting is empty.
+    </div>
   </section>
 </main>
 <div class="modalwrap" id="rsModal" role="dialog" aria-modal="true" aria-labelledby="rsTitle">
@@ -893,7 +982,87 @@
 
   load();
   setInterval(load, 20000);
+  loadSettings();
+  loadSettings();
 })();
+
+  /* ---------- Settings form handling ---------- */
+  var settingPaused = $('settingPaused');
+  var settingAlerts = $('settingAlerts');
+  var settingAgendaPhones = $('settingAgendaPhones');
+  var settingVoiceHuman = $('settingVoiceHuman');
+  var settingVoiceSms = $('settingVoiceSms');
+  var settingConflictExempt = $('settingConflictExempt');
+  var settingsStatus = $('settingsStatus');
+
+  async function loadSettings() {
+    try {
+      var r = await fetch('/api/settings');
+      if (!r.ok) return;
+      var data = await r.json();
+      if (!data || !data.ok || !data.settings) return;
+      var s = data.settings;
+      settingPaused.value = (s.paused !== undefined) ? String(!!s.paused) : 'false';
+      settingAlerts.value = (s.alertsOff !== undefined) ? String(!!s.alertsOff) : 'false';
+      settingAgendaPhones.value = s.agendaPhones || '';
+      settingVoiceHuman.value = s.voiceHumanNumber || '';
+      settingVoiceSms.value = (s.voiceSmsLink !== undefined && s.voiceSmsLink !== null) ? String(s.voiceSmsLink) : 'true';
+      settingConflictExempt.value = s.conflictExemptOrders || '';
+    } catch (e) {
+      console.error('Failed to load settings:', e);
+    }
+  }
+
+  async function saveSettings() {
+    var payload = {
+      paused: settingPaused.value === 'true',
+      alertsOff: settingAlerts.value === 'true',
+      agendaPhones: settingAgendaPhones.value,
+      voiceHumanNumber: settingVoiceHuman.value,
+      voiceSmsLink: settingVoiceSms.value === 'true',
+      conflictExemptOrders: settingConflictExempt.value
+    };
+    try {
+      var r = await fetch('/api/settings', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+      });
+      var j = await r.json();
+      if (settingsStatus) {
+        settingsStatus.textContent = j && j.ok ? 'Saved' : 'Save failed: ' + ((j && j.error) || 'unknown');
+        setTimeout(function () { if (settingsStatus) settingsStatus.textContent = ''; }, 4000);
+      }
+    } catch (e) {
+      if (settingsStatus) settingsStatus.textContent = 'Error: ' + (e && e.message ? e.message : e);
+    }
+  }
+
+  if (settingPaused && settingAlerts) {
+    ['settingPaused', 'settingAlerts', 'settingVoiceSms'].forEach(function (id) {
+      $(id).addEventListener('change', saveSettings);
+    });
+    ['settingAgendaPhones', 'settingVoiceHuman', 'settingConflictExempt'].forEach(function (id) {
+      $(id).addEventListener('change', saveSettings);
+    });
+    var form = $('settingsForm');
+    if (form) {
+      form.addEventListener('submit', function (ev) {
+        ev.preventDefault();
+        saveSettings();
+      });
+    }
+    loadSettings();
+  }
+
+  /* Refresh settings when header pause/alerts buttons are used */
+  var _origControl = control;
+  control = function (action) {
+    var pr = _origControl(action);
+    if (pr && typeof pr.then === 'function') pr.then(function () { loadSettings(); }).catch(function () {});
+    return pr;
+  };
+
 </script>
 </body>
 </html>

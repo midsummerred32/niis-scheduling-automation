@@ -160,6 +160,24 @@ flagged to Trevor/Matt for manual rescheduling. Orders/event ids listed in the h
 despite a tight drive) are skipped by the scanner/alerts; prevention checks for new
 bookings still apply.
 
+## Settings (web UI)
+
+The dashboard has a **Settings** card (below "Request a feature") for adjusting
+runtime settings without editing `.env` or restarting containers:
+
+| Setting | Purpose |
+|---------|---------|
+| **Automation paused** | Pause / resume the automation (also via pause/resume buttons) |
+| **Alerts** | Turn Telegram alerts on or off |
+| **Agenda phones** | Comma-separated GV numbers for the morning agenda (overrides `AGENDA_PHONE`) |
+| **Voice human number** | Number to ring first before the voice agent (overrides `VOICE_HUMAN_NUMBER`) |
+| **Post-call GV SMS** | Enable / disable Google Voice SMS after agent calls (overrides `VOICE_SMS_LINK`) |
+| **Conflict exempt orders** | Comma-separated order/event IDs skipped by the conflict scanner (overrides `CONFLICT_EXEMPT_ORDERS`) |
+
+Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). Env variables provide defaults when a setting is empty. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders? }`).
+
+Also note: when a human message is detected in a Google Voice thread (after the automation's last template message), the thread is recorded as human-handled and a Telegram alert is sent — the order is **not** auto-flagged into hard manual hold state; you decide via `/resolve`, `/close`, or `/reply`.
+
 ## Files
 
 - `app.js` — standalone scheduler/runner (cold on `:00/:10/:20/:30/:40/:50`, 7–18 ET

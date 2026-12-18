@@ -1,0 +1,352 @@
+# NIIS Scheduling Automation — Project Documentation
+
+> NIIS = National Information Services (nationalis.com), used by Leavitt United
+> Insurance / USAA for property inspection orders. This app automates outreach,
+> scheduling replies, calendar booking, Twilio phone-agent handling, and a web
+> dashboard for Matt Leavitt's inspection scheduling workflow.
+
+---
+
+## Overview
+
+This Docker app pulls unscheduled inspection orders from NIIS, contacts insured
+customers via Google Voice SMS, answers their replies, proposes real open
+Tuesday/Thursday inspection slots, books those slots on Google Calendar, and
+mirrors bookings back into NIIS. It runs on a production VM (Ubuntu VM 102
+`niis-automation` on `tootsieroll`, `ssh niis`, 192.168.7.213) in two containers:
+
+| Container | Role | Port |
+|-----------|------|------|
+| `niis-automation` | Scheduler + reply job (Playwright/Chromium; GV + NIIS + Calendar + Telegram) | none external |
+| `niis-web` | Dashboard server + Twilio voice webhooks | 8787 |
+
+State lives on disk in `state/` and is shared between containers via
+`docker-compose` volume mounts. A persistent Chromium profile under `data/browser`
+holds the Google Voice and NIIS login sessions.
+
+---
+
+## Features
+
+### Cold texting
+Every 10 minutes (`:00/:10/:20/:30/:40/:50`), weekdays 7:00 AM–6:00 PM ET:
+- Pulls unscheduled orders from NIIS.
+- Sends the standard scheduling text (per-county booking link) from Google Voice.
+- Logs an attempt in NIIS (`Left message.`).
+- Closes out orders past the 3-attempt / `(63)` rule (top-of-hour runs only).
+
+### Real-time reply handling
+Checked every 2 seconds, all day weekdays:
+- Scans Google Voice threads for customer replies.
+- Answers customer replies: proposes open Tue/Thu 9–5 slots (travel-time aware),
+  books a named or numbered valid slot on Google Calendar, sends confirmation text.
+- Logs each attempt.
+- Mirrors calendar inspection appointments into NIIS (`setAppt.cfm`).
+
+### Human-in-the-loop guard (manual review)
+If a human sends a *different* message in a Google Voice thread after the
+automation's last template message (cold text, proposal, confirmation, reminder),
+the thread is treated as human-handled:
+
+- **No** auto-reply booking or proposal over it.
+- **No** cold text or voicemail piled on top.
+- **No** duplicate reminder — recorded as a manual hold instead.
+- A Telegram alert with an inline **"Forward to Matt"** button is sent so the
+  operator can decide with `/resolve <id>`, `/close <id> [comment]`, or
+  `/reply <id> <message>`.
+- Human-message replies are no longer auto-flagged into hard `manual` hold state;
+  they are recorded (`humanText`, `humanDetectedAt`) and surfaced via alert for
+  operator decision.
+
+### Customer-requested deferrals
+"Can't until Jan 5", "try me after the holidays", "don't text me until next month":
+- Logs a NIIS note; stores `deferredUntil[orderId]`.
+- Sends **no** cold text, close-out, voicemail, or Telegram `/text` until that date.
+- "Now works / go ahead" clears the hold. Permanent words ("unsubscribe", "stop
+  texting") opt out instead.
+- Operator: `/defer <id> YYYY-MM-DD` or `/undefer <id>` via Telegram, or Defer /
+  Undo buttons in the dashboard order search.
+
+### Dead-end reply closeout
+Replies like "I cancelled", "won't schedule", "not interested", "sold", "wrong
+number" permanently opt out the number and close the order out in NIIS with
+comment `Insured states, "<customer message>"`.
+
+### Contact sequence
+Per order, tracked in `ST.contactStep[id]`: **text1 → text2 → voicemail → call →
+closeout**.
+
+- Email is involved at step 1 when an email address is known (from order details or
+  the customer's thread).
+- **Special instructions scanning** (`readSpecialInstructions`): reads the NIIS order
+  detail page (`/forms/index.cfm?pk=<id>`) for alt phone, email, or preferred
+  contact method. Better contact info found there overrides defaults.
+- Orders with no phone / no contact info are closed out with a **"no contact info"**
+  comment so they are not re-queued endlessly.
+
+### Rescheduling booked appointments
+Booked customers stay watched after their order leaves the queue. Concrete new time
+requests ("move it to Thursday 11am") are validated (Tue/Thu 9–5, travel buffer,
+2-hour lead, no same-day) and the Google Calendar event is moved; NIIS is updated
+(`setAppt.cfm`); the customer is texted "You're rescheduled for …". Vague requests
+get numbered alternative slots first — nothing moves until the customer picks.
+
+Operator paths: Telegram `/reschedule <orderId> <date time>`, one-off
+`MODE=once` run with `MANUAL_RESCHEDULE="<id>|<ISO ET>"`, and the dashboard
+**Reschedule** button per appointment plus batch asks (date + from–to window).
+
+### Travel-time conflict avoidance
+- Addresses geocoded (US Census → Nominatim fallback); drive time estimated
+  (OSRM → haversine fallback), cached in `ST.travelCache` / `ST.travelGeo`.
+- Required gap = max(30 min, drive time + 10 min cushion); 45 min conservative
+  fallback for unresolved addresses; 0 for exact same address.
+- New bookings, replies, reschedules, and Telegram `/reschedule` all reject
+  conflicting slots.
+- A reply-job scan watches upcoming automation-booked appointments: conflicts are
+  auto-moved to the nearest feasible slot (calendar + NIIS + customer text +
+  owner alert). Self-booked / immovable conflicts are flagged for Trevor/Matt.
+- `CONFLICT_EXEMPT_ORDERS` (host-only env, comma-separated order/event ids) skips
+  those events from the scanner/alerts only; prevention checks for new bookings
+  still apply.
+
+### Slybroadcast ringless voicemail (optional)
+When `SLYBROADCAST_*` is configured, orders at the final attempt before close-out
+get a ringless voicemail drop instead of the final SMS, logged with note
+`Left message (Automated Slybroadcast).`. Falls back to normal GV text on failure.
+Caller ID is the GV number (host `.env` only).
+
+### Alerts & Telegram
+- Attention alerts go to **Telegram only** (`@NIIS1738Bot`, chat `5376514131`); no SMS copies.
+- Message alerts (manual reply / customer asked to wait / human message detected)
+  include an inline **"Forward to Matt"** button that texts that alert to
+  `AGENDA_PHONE` via Google Voice (state `ST.forwardAlerts` keeps last 30).
+- Alerts include order id, property address, phone, customer's exact message, and
+  `Reply to execute:` commands (`/reply`, `/defer`, `/reschedule`, `/close`,
+  `/resolve`).
+- Telegram commands: `/status`, `/text <id>`, `/reply <id> <message>`,
+  `/defer <id> YYYY-MM-DD`, `/undefer <id>`, `/reschedule <id> <date time>`,
+  `/close <id> [comment]`, `/resolve <id>`, `/pause`, `/resume`,
+  `/alerts on|off`.
+
+### Morning agenda
+Weekday mornings (first reply run at/after 7 AM ET), sends `AGENDA_PHONE` one text
+listing today's inspections in time order (time, address/location, phone, order id
+when known). Retries until 10 AM; silent when no inspections that day.
+
+### Inbound phone agent (optional, Twilio)
+The Google Voice number forwards to a Twilio number. Twilio rings `VOICE_HUMAN_NUMBER`
+first; if nobody answers, `voice.js` (`/voice/*`) runs a speech-driven agent (Twilio
+speech recognition + Polly TTS):
+
+- Greeting: **"Leavitt United Property Inspections scheduling line"** (returning call,
+  calling about inspection, or general).
+- Collects property address and availability from the caller.
+- Offers real open Tue/Thu slots (same calendar + travel-time rules as text replies).
+- Books the appointment on Google Calendar; the reply job mirrors it into NIIS next tick.
+- Sends confirmation SMS **from the Google Voice number** (queued in
+  `state/voice_outbox/<id>.json`, sent by the reply job; not Twilio SMS).
+- Calls logged in `state/voice_calls.json`, shown on dashboard, summarized to Telegram.
+- Dormant until `TWILIO_AUTH_TOKEN` (and optionally `VOICE_HUMAN_NUMBER`) is set.
+
+### Voicemail callback (optional, Twilio)
+The reply job scans Google Voice → Voicemail every 30 seconds.
+- First scan records existing voicemails as a baseline (`ST.vmSeen` / `ST.vmInit`).
+- New keys place an outbound Twilio call to the caller.
+- Answered callbacks connect straight to the phone agent (no human ring), opening
+  with "returning your call about the voicemail you left."
+- Caller ID: `TWILIO_CALLER_ID` (GV number, after verifying it as a Twilio verified
+  caller ID) falls back to `TWILIO_FROM_NUMBER`.
+- Max 2 attempts, throttled 30 s. Business hours gate (9 AM–5 PM ET) applied.
+- Requires `TWILIO_ACCOUNT_SID`, `TWILIO_AUTH_TOKEN`, `VOICE_PUBLIC_URL`.
+- Paused or dry runs never place callbacks.
+
+### Dashboard manual calling ("Call with agent")
+The web dashboard (port 8787) has a **Phone agent** card with a **Call with agent**
+field: type a number and Twilio calls it immediately via `POST /api/voice/call` →
+`/voice/manual`, connecting the answered call to the agent (no human ring) with the
+greeting "calling about your property inspection." Logged in `voice_calls.json`
+(`direction: outbound-manual`). Business hours gate applies to manual calls too.
+
+### Email outreach (optional)
+When configured (`GMAIL_CLIENT_ID/SECRET/REFRESH`), an email is sent at step 1 if an
+address is available (Gmail API via OAuth).
+
+---
+
+## File reference
+
+| File | Purpose |
+|------|---------|
+| `app.js` | Docker runner: Playwright persistent context, `.env` → `ARGS` wiring, scheduler tick loop (cold on `:00/:10/…`, reply every 2 s), `MODE=once`/`MODE=login`. Writes `state/runtime.json`. |
+| `automation_source.js` | Shared automation source (both roles). Credential placeholders (`__NIIS_USER__` etc.) substituted from env at runtime by `app.js`. **Source of truth for behavior.** |
+| `shim.js` | `createTools` — minimal browser tool surface (`tools.browser.*`) used by `automation_source.js`. |
+| `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/voice/call`, `/api/feature-request`, plus Twilio webhooks at `/voice/*`. |
+| `web_ui.html` | Dashboard UI: order search, Phone agent manual-call form, reschedule controls, defer badges, recent calls, queue reports, feature-request form. |
+| `voice.js` | Inbound phone agent + Twilio webhooks (`/voice/incoming`, `/voice/fallback`, `/voice/callback`, `/voice/manual`, `/voice/step`, `/voice/status`, `/voice/sms`). Talks to reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`. |
+| `.env.example` | Placeholder config template (never real secrets). Real `.env` lives only on the production VM, mode `600`. |
+| `.github/workflows/docker.yml` | Builds/pushes image to GHCR (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`) on push to `main`. |
+| `Dockerfile` / `Dockerfile.thin` | Chromium + Playwright image; thin layer for fast deploys of changed JS/HTML files only. |
+| `docker-compose.yml` | `niis-automation` + `niis-web` services. |
+| `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |
+| `logs/` | `automation.log` — scheduler logs. |
+| `state/` | `cold.json`, `reply.json`, `runtime.json`, `voice_calls.json`, `voice_inbox.json`, `voice_outbox/`, `voice_requests/`, `voice_responses/`. |
+| `data/` | `browser/` — persistent Chromium profile (GV + NIIS sessions). |
+
+---
+
+## Configuration (`.env`)
+
+| Variable | Required? | Purpose |
+|----------|-----------|---------|
+| `NIIS_USER`, `NIIS_PASS` | Yes | NIIS login |
+| `GCAL_CLIENT_ID`, `GCAL_CLIENT_SECRET`, `GCAL_REFRESH`, `GCAL_CALENDAR` | Yes | Google Calendar |
+| `AGENDA_PHONE` | No | Comma-separated GV numbers for morning agenda + Forward-to-Matt destination |
+| `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` | No | Telegram alerts/commands |
+| `WEB_USER`, `WEB_PASSWORD` | No | Dashboard Basic Auth (required unless Google-only mode) |
+| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET`, `GOOGLE_ALLOWED_DOMAIN`, `SESSION_SECRET`, `WEB_AUTH_MODE` | No | Dashboard Google sign-in |
+| `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH`, `EMAIL_FROM` | No | Email outreach via Gmail API |
+| `SLYBROADCAST_*` | No | Ringless voicemail (optional) |
+| `TWILIO_AUTH_TOKEN`, `TWILIO_ACCOUNT_SID`, `TWILIO_FROM_NUMBER`, `TWILIO_CALLER_ID` | No | Twilio for outbound callback / voice agent |
+| `VOICE_PUBLIC_URL` | No | Public base URL Twilio calls webhook against (e.g. `https://calls.leavittunited.com`) |
+| `VOICE_HUMAN_NUMBER` | No | Human number Twilio rings first |
+| `VOICE_TRY_HUMAN`, `VOICE_HUMAN_TIMEOUT`, `VOICE_SMS_LINK`, `VOICE_BRIDGE_WAIT_MS` | No | Phone-agent tuning |
+| `CONFLICT_EXEMPT_ORDERS` | No | Host-only: comma-separated order/event ids exempt from conflict scanner/alerts |
+| `BUDGET_MS` | No | Per-run time budget |
+| `MODE` | No | `run`, `once`, `login` |
+
+Twilio console config required for phone agent:
+- Voice webhook (`A call comes in`, HTTP POST): `https://calls.leavittunited.com/voice/incoming`
+- Messaging webhook: `https://calls.leavittunited.com/voice/sms`
+- Forward Google Voice number to the Twilio number.
+- Add GV number under **Verified Caller IDs** to set `TWILIO_CALLER_ID`.
+
+---
+
+## Appointment rules
+
+- Days: Tuesday/Thursday only.
+- Hours: 9:00 AM–5:00 PM ET.
+- Visit length: 30 minutes.
+- Minimum gap between appointments: 30 minutes (or drive time + 10 min cushion, whichever is greater; 45 min conservative fallback).
+- Lead time: 2 hours minimum before a slot.
+- No same-day appointments.
+- Calendar event includes address as location; order id and phone in description.
+- Outbound calls (voicemail callback + manual dashboard calls) only 9 AM–5 PM ET.
+
+---
+
+## Deployment
+
+### Production VM setup
+1. Copy project to `~/niis-automation` on `niis` (migrated 2026-12-15 from the old `docker` host; stop that old copy).
+2. Create `.env` from `.env.example` with real values; `chmod 600 .env`.
+3. Pull and start:
+   ```bash
+   docker compose pull
+   docker compose up -d
+   ```
+   Verify both services up (`docker compose ps`) and `logs/automation.log` shows `ok: true` in `state/runtime.json`.
+
+### First-time Google Voice login
+```bash
+docker compose stop niis-automation
+rm -f data/browser/SingletonLock data/browser/SingletonCookie data/browser/SingletonSocket
+docker run --rm --name niis-login --env-file .env -e VNC=1 -e MODE=login -e HEADLESS=0 \
+  -p 127.0.0.1:6080:6080 \
+  -v $PWD/data:/app/data -v $PWD/state:/app/state -v $PWD/logs:/app/logs \
+  niis-automation-niis-automation
+# Forward port 6080: ssh -L 6080:localhost:6080 niis
+# Open http://localhost:6080/vnc.html, Connect, sign in to Google Voice (+ NIIS if prompted).
+# Stop niis-login, clear Singleton*, docker compose up -d.
+```
+
+### Applying code changes (GitHub → VM)
+```bash
+# 1. Push to main; CI builds ghcr.io/...:latest (+ sha-*)
+git add -A && git commit -m "message" && git push origin main
+# 1a. gh run list -L 1  # confirm CI success before pulling
+# 2. On VM:
+ssh niis "cd ~/niis-automation && docker compose pull && docker compose up -d"
+# 3. Verify: docker compose ps && docker logs --tail 50 niis-automation
+```
+
+### Fast deploy workaround (thin layer, avoids stalled Chromium layer pull)
+```bash
+ssh niis "cd ~/niis-automation && \
+  docker build -t ghcr.io/midsummerred32/niis-scheduling-automation:latest -f Dockerfile.thin . && \
+  docker compose up -d --no-build"
+```
+(`docker compose up -d` alone keeps the old image — always pull or rebuild.)
+
+### Dry run (no texts/logs, throwaway state)
+```bash
+docker compose run --rm -e MODE=once -e ROLE=cold -e DRY_RUN=1 -e STATE_DIR=/tmp/dry-state niis-automation
+docker compose run --rm -e MODE=once -e ROLE=reply -e DRY_RUN=1 -e STATE_DIR=/tmp/dry-state niis-automation
+```
+
+---
+
+## Operations
+
+```bash
+cd ~/niis-automation
+docker compose ps
+docker logs --tail 50 niis-automation
+docker logs --tail 50 niis-web
+docker compose restart niis-automation   # after changing .env or code
+docker compose stop                      # pause everything
+docker compose up -d                     # start everything
+```
+
+> Never run a second scheduler against the same state or browser profile — that will
+> double-text customers.
+
+### Updating docs
+Keep `README.md` and `AGENTS.md` in sync with behavior changes. Grep diffs for secrets
+(`NIIS_PASS=`, `WEB_PASSWORD=`, `SLYBROADCAST_PASSWORD=`, `GCAL_REFRESH=`) before
+pushing — only placeholders may appear in the repo.
+
+---
+
+## Settings (web UI)
+
+The dashboard has a **Settings** card (below "Request a feature") where you can
+adjust runtime settings without editing `.env` or restarting containers.
+
+Settings are stored in `state/settings.json` and take effect on the next
+automation run (no container restart needed). Env variables provide defaults
+when a setting is empty.
+
+| Setting | Purpose |
+|---------|---------|
+| Automation paused | Pause / resume the automation (also via pause/resume buttons) |
+| Alerts | Turn Telegram alerts on or off |
+| Agenda phones | Comma-separated GV numbers for the morning agenda (overrides AGENDA_PHONE) |
+| Voice human number | Number to ring first before the voice agent (overrides VOICE_HUMAN_NUMBER) |
+| Post-call GV SMS | Enable / disable Google Voice SMS after agent calls (overrides VOICE_SMS_LINK) |
+| Conflict exempt orders | Comma-separated order/event IDs skipped by the conflict scanner (overrides CONFLICT_EXEMPT_ORDERS) |
+
+API endpoints:
+- GET /api/settings — returns current settings (defaults filled from env)
+- POST /api/settings — accepts JSON: { paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders? } and writes state/settings.json plus reply.json for pause/alerts flags
+
+### Human message detection
+When a human sends a different message in a GV thread after the automation's last
+template message, the thread is recorded as human-handled (humanText + humanDetectedAt
+on the reply record) and a Telegram alert is sent (with the inline **Forward to Matt**
+button). The order is not auto-flagged into hard manual hold state; you decide via
+/resolve <id>, /close <id> [comment], or /reply <id> <message>.
+
+---
+
+## Security
+
+- Secrets live **only** on the production VM in `~/niis-automation/.env` (mode `600`).
+- The repo contains placeholders only; never commit real credentials.
+- Dashboard: HTTP Basic Auth (`WEB_USER`/`WEB_PASSWORD`) and/or Sign-in with Google
+  (restricted to `@leavittunited.com`). Google sessions are HMAC-signed HttpOnly
+  cookies lasting 7 days.
+- Alerts are Telegram-only; no SMS copies of attention alerts are sent.
+- Never send a test text to Matt (4407240536) — he is the backup alert recipient and
+  dedicated morning-agenda recipient. Test to Trevor (2165092893) or a customer-approved
+  number only, with the user's OK.
