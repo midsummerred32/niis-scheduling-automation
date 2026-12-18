@@ -158,6 +158,11 @@
     <div class="small muted">Threads where the automation could not parse the reply automatically and needs a human to step in. Mark each as resolved once handled.</div>
     <div id="customerReplies"></div>
   </section>
+  <section class="card" id="voiceCard" style="display:none">
+    <h2>Phone agent calls</h2>
+    <div class="small muted">Inbound calls to the scheduling line handled by the voice agent when nobody answered the human transfer. SMS links are sent from the configured Twilio number.</div>
+    <div id="voiceCalls"></div>
+  </section>
   <section class="card">
     <h2>NIIS order search</h2>
     <form id="orderSearchForm" class="searchbar">
@@ -302,6 +307,7 @@
       ['Appointments', c.appointmentsUpcoming, c.appointmentsToday + ' today'],
       ['Appointments scheduled', c.appointmentsUpcoming / (c.appointmentsTotal || 1) * 100 + '%', 'of total upcoming appointments'],
       ['Reminders today', c.remindersToday + ' / ' + c.appointmentsToday, 'day-of texts sent'],
+      ['Calls today', c.voiceCallsToday || 0, (c.voiceCallsTotal || 0) + ' recent calls'],
       ['Needs attention', c.manualReplies, 'held replies'],
       ['Booked via replies', c.bookedReplies, 'all time in state'],
       ['Pending logs', c.pendingLogs, 'attempts to retry'],
@@ -405,6 +411,32 @@
     }
     
     updateBatchPreview();
+
+    /* Phone agent calls */
+    var vcalls = s.voiceCalls || [];
+    if (!vcalls.length) {
+      $('voiceCard').style.display = 'none';
+    } else {
+      $('voiceCard').style.display = '';
+      var vcrows = vcalls.map(function (vc) {
+        var status = vc.status || vc.outcome || vc.stage || '';
+        var badgeCls = /texted|confirmed|done|completed/.test(status) ? 'good' :
+          /cancel|no-input|error|failed/.test(status) ? 'bad' : 'info';
+        var detail = [];
+        if (vc.intent) detail.push('<div><strong>Intent:</strong> ' + esc(vc.intent) + '</div>');
+        if (vc.address) detail.push('<div><strong>Address:</strong> ' + esc(vc.address) + '</div>');
+        if (vc.availability) detail.push('<div><strong>Availability:</strong> ' + esc(vc.availability) + '</div>');
+        if (vc.transcript && vc.transcript.length) {
+          var last = vc.transcript[vc.transcript.length - 1];
+          if (last && last.said) detail.push('<div class="small muted">Last answer: ' + esc(String(last.said).slice(0, 180)) + '</div>');
+        }
+        if (vc.smsSent) detail.push('<div class="small">Booking link texted</div>');
+        return '<tr><td>' + fmtPhone(vc.from || '') + '</td><td>' + fmtTs(vc.at || vc.startedAt) + '</td><td>' +
+          '<span class="badge ' + badgeCls + '">' + esc(status || 'call') + '</span></td><td>' +
+          (detail.join('') || '<span class="small">—</span>') + '</td></tr>';
+      }).join('');
+      $('voiceCalls').innerHTML = '<table style="margin-top:8px"><thead><tr><th>Caller</th><th>When</th><th>Outcome</th><th>Details</th></tr></thead><tbody>' + vcrows + '</tbody></table>';
+    }
 
     /* Replies */
     if (!s.replies.length) {

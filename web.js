@@ -8,6 +8,7 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const voice = require('./voice');
 
 const PORT = Number(process.env.WEB_PORT || 8787);
 const HOST = process.env.WEB_HOST || '0.0.0.0';
@@ -608,6 +609,8 @@ async function buildSummary(user) {
     };
   }).sort(function (a, b) { return a.startMs - b.startMs; });
 
+  const voiceCalls = voice.readCalls().slice(-20).reverse();
+
   return {
     now: new Date(now).toISOString(),
     today: et.today,
@@ -628,7 +631,9 @@ async function buildSummary(user) {
       appointmentsToday: appointments.filter(function (a) { return a.isToday; }).length,
       appointmentsTotal: appointments.length,
       remindersToday: appointments.filter(function (a) { return a.isToday && a.reminderSent; }).length,
-      voicemailsToday: voicemails.filter(function (v) { return v.date === et.today; }).length
+      voicemailsToday: voicemails.filter(function (v) { return v.date === et.today; }).length,
+      voiceCallsToday: voiceCalls.filter(function (c) { var ms = Date.parse(c.at || c.startedAt || ''); return !isNaN(ms) && etDate(ms) === et.today; }).length,
+      voiceCallsTotal: voiceCalls.length
     },
     roles: { cold: roleInfo('cold'), reply: roleInfo('reply') },
     textedToday: textedToday,
@@ -639,6 +644,7 @@ async function buildSummary(user) {
     pendingLogs: pendingLogs,
     optOut: optOut,
     reminders: Object.keys(reminders).map(function (k) { return Object.assign({ eventId: k }, reminders[k]); }),
+    voiceCalls: voiceCalls,
     appointments: appointments,
     rescheduleRequests: (Array.isArray(reply.webRescheduleRequests) ? reply.webRescheduleRequests : [])
       .map(function (r) {
@@ -1189,6 +1195,11 @@ const server = http.createServer(async function (req, res) {
     const url = new URL(req.url, 'http://localhost');
     if (url.pathname === '/healthz') {
       return send(res, 200, 'application/json', JSON.stringify({ ok: true }));
+    }
+    /* Twilio voice webhooks: authenticated by X-Twilio-Signature inside voice.js,
+     * not by the dashboard session, so they must run before the auth gate. */
+    if (url.pathname.indexOf('/voice/') === 0) {
+      return voice.handle(req, res, url);
     }
     if (url.pathname === '/auth/google/login') {
       return handleGoogleLogin(req, res);

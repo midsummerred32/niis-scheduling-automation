@@ -106,6 +106,13 @@ reminder texts.
   card lists manual replies that need attention with **Mark resolved** buttons, and
   reaction-only tapback messages are skipped rather than escalated. Order search rows
   carry a defer badge with **Defer** / **Undo** controls.
+- **Inbound phone agent** — optional. Forward the Google Voice number to a Twilio
+  number; Twilio rings a human first, and if nobody answers, `voice.js` (mounted at
+  `/voice/*` on the dashboard server) runs a speech-driven agent using Twilio's built-in
+  speech recognition and Polly TTS. It collects the property address and availability,
+  optionally texts the caller a booking link, logs the call in
+  `state/voice_calls.json`, shows recent calls on the dashboard, and notifies Telegram.
+  Dormant until the `TWILIO_*` / `VOICE_*` env vars are set.
 
 ## Appointment rules
 
@@ -139,8 +146,9 @@ bookings still apply.
   substitutes `.env` values in memory only.
 - `shim.js` — Playwright-backed implementation of the `tools.browser.*` API used by the
   automation source.
-- `web.js` + `web_ui.html` — password-protected dashboard server and UI (summary,
-  controls, NIIS order search, feature requests).
+- `web.js` + `web_ui.html` + `voice.js` — password-protected dashboard server and UI
+  (summary, controls, NIIS order search, feature requests, recent phone-agent calls)
+  plus Twilio voice webhooks at `/voice/*` for the inbound phone agent.
 - `.github/workflows/docker.yml` — builds and publishes the image to GitHub Container
   Registry (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`).
 - `entrypoint.sh`, `Dockerfile`, `docker-compose.yml` — Chromium + Playwright image,
@@ -173,6 +181,15 @@ bookings still apply.
      `SLYBROADCAST_AUDIO` (account audio file name) **or** `SLYBROADCAST_AUDIO_URL`
      + `SLYBROADCAST_AUDIO_TYPE` (optional; leave blank to disable)
    - `GITHUB_REPO` (optional, defaults to `midsummerred32/niis-scheduling-automation`)
+   - **Inbound phone agent** (optional, leave blank to disable): `TWILIO_AUTH_TOKEN`,
+     `TWILIO_ACCOUNT_SID` (only for follow-up SMS), `VOICE_PUBLIC_URL`
+     (`https://calls.leavittunited.com`), `VOICE_HUMAN_NUMBER` (rings first),
+     `VOICE_TRY_HUMAN`, `VOICE_HUMAN_TIMEOUT`, `VOICE_SMS_LINK`, `VOICE_TWILIO_NUMBER`,
+     optional `VOICE_LINK_SUMMIT` / `VOICE_LINK_CUYAHOGA`. In Twilio, point the phone
+     number's **A call comes in** webhook (HTTP POST) at
+     `https://calls.leavittunited.com/voice/incoming`. Forward the Google Voice number
+     to the Twilio number. Calls are logged to `state/voice_calls.json`, shown on the
+     dashboard, and summarized to Telegram.
 
 3. Pull the published image (built by GitHub Actions) and start:
 

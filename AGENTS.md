@@ -48,7 +48,8 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 |---|---|
 | `automation_source.js` | The automation (both roles). Built into a function by `app.js`; placeholders substituted from env. **Source of truth for behavior.** |
 | `app.js` | Docker runner: Playwright persistent context, env→`ARGS` wiring, scheduler tick loop, `MODE=once`/`MODE=login`. |
-| `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/feature-request`. |
+| `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/feature-request`, `/voice/*` (Twilio webhooks, not session-gated). |
+| `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects address/availability, optionally texts a booking link, logs to `state/voice_calls.json`, and notifies Telegram. |
 | `web_ui.html` | Dashboard frontend (incl. order search + feature-request form). |
 | `shim.js` | `createTools` — minimal browser tool surface used by `automation_source.js`. |
 | `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |
@@ -169,7 +170,7 @@ here (`data/ state/ logs/`). The old generalized `docker` host copy was stopped 
    this host. Fast workaround — rebuild a thin layer with only the changed files:
    ```dockerfile
    FROM ghcr.io/midsummerred32/niis-scheduling-automation:latest
-   COPY --chown=node:node app.js automation_source.js web.js web_ui.html ./
+   COPY --chown=node:node app.js automation_source.js web.js web_ui.html voice.js ./
    ```
    Build it, tag as `...:latest`, then `docker compose up -d --no-build`. (`docker
    compose up -d` alone keeps the old image — always pull or rebuild.)

@@ -23,6 +23,7 @@ jobs:
         run: |
           node --check app.js
           node --check web.js
+          node --check voice.js
           node -e 'const fs=require("fs"); const src=fs.readFileSync("automation_source.js","utf8"); new Function("input","tools","return (async () => {\n"+src+"\n})();"); console.log("automation_source syntax OK")'
 
       - name: Set up Docker Buildx
