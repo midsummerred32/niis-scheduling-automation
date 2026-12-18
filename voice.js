@@ -38,6 +38,7 @@ const querystring = require('querystring');
 
 const STATE_DIR = process.env.STATE_DIR || path.join(__dirname, 'state');
 const CALL_FILE = path.join(STATE_DIR, 'voice_calls.json');
+const INBOX_FILE = path.join(STATE_DIR, 'voice_inbox.json');
 const MAX_CALLS = 300;
 
 const AUTH_TOKEN = String(process.env.TWILIO_AUTH_TOKEN || '');
@@ -151,6 +152,40 @@ function atomicWriteJson(file, obj) {
   fs.renameSync(tmp, file);
 }
 
+function recordInboundSms(params) {
+  let list = [];
+  try {
+    const raw = JSON.parse(fs.readFileSync(INBOX_FILE, 'utf8'));
+    list = Array.isArray(raw) ? raw : (raw && Array.isArray(raw.sms) ? raw.sms : []);
+  } catch (e) {}
+  const rec = {
+    sid: String(params.MessageSid || params.SmsSid || ''),
+    from: String(params.From || ''),
+    to: String(params.To || ''),
+    body: String(params.Body || '').slice(0, 1000),
+    at: new Date().toISOString()
+  };
+  if (rec.sid && list.some(function (x) { return x.sid === rec.sid; })) return rec;
+  list.push(rec);
+  try {
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    const tmp = INBOX_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(list.slice(-200), null, 2));
+    fs.renameSync(tmp, INBOX_FILE);
+  } catch (e) {}
+  notify(['Text to Twilio number from ' + (rec.from || 'unknown') + ': ' + rec.body]);
+  return rec;
+}
+
+function readInbox() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(INBOX_FILE, 'utf8'));
+    return Array.isArray(raw) ? raw : (raw && Array.isArray(raw.sms) ? raw.sms : []);
+  } catch (e) { return []; }
+}
+
+/* Store an inbound SMS to the Twilio number (verification codes, test texts)
+ * in state/voice_inbox.json and relay it to Telegram. */
 async function notify(lines) {
   if (!TG_TOKEN || !TG_CHATS.length || !lines.length) return;
   const text = 'NIIS phone agent:\n' + lines.slice(0, 10).join('\n');
@@ -532,7 +567,7 @@ function newCall(sid, from) {
 
 function greeting() {
   return '<Response>' + gather('/voice/step',
-    'Hi, you have reached the National Inspection scheduling line. Matt is not available right now, but I can schedule your property inspection.',
+    'Hi, you have reached the Leavitt United Property Inspections scheduling line. Matt is not available right now, but I can schedule your property inspection.',
     'What is the property address, including the city?',
     'street, road, avenue, drive, lane, court, Ohio, Akron, Cleveland') + '</Response>';
 }
@@ -672,7 +707,7 @@ async function handleStep(res, state, params) {
     if (!resp || !resp.ok) return await fallbackPropose(res, state, (resp && resp.reason) || 'bridge-error');
     if (resp.matched === false) {
       const queued = SEND_SMS ? queueGvSms(state.from,
-        'Thanks for calling the National Inspection scheduling line about ' + (state.address || 'your property') +
+        'Thanks for calling the Leavitt United Property Inspections scheduling line about ' + (state.address || 'your property') +
         '. Matt will follow up shortly to help schedule your inspection.') : false;
       state.smsQueued = queued;
       return finish(res, state, 'I could not find a scheduling order for that address, so Matt will follow up with you. Thanks for calling.', { outcome: 'no-order' });
@@ -723,7 +758,7 @@ async function handleStep(res, state, params) {
     const reason = (bk && bk.reason) || 'error';
     if (reason === 'no-order') {
       const queued = SEND_SMS ? queueGvSms(state.from,
-        'Thanks for calling the National Inspection scheduling line about ' + (state.address || 'your property') +
+        'Thanks for calling the Leavitt United Property Inspections scheduling line about ' + (state.address || 'your property') +
         '. Matt will follow up shortly to help schedule your inspection.') : false;
       state.smsQueued = queued;
       return finish(res, state, 'I could not find your scheduling order, so Matt will follow up with you. Thanks for calling.', { outcome: 'no-order' });
@@ -754,7 +789,7 @@ async function handleStep(res, state, params) {
 async function handle(req, res, url) {
   const route = url.pathname;
   if (route !== '/voice/incoming' && route !== '/voice/fallback' &&
-      route !== '/voice/step' && route !== '/voice/status') {
+      route !== '/voice/step' && route !== '/voice/status' && route !== '/voice/sms') {
     res.writeHead(404, { 'Content-Type': 'text/plain' });
     res.end('Not found');
     return;
@@ -768,6 +803,13 @@ async function handle(req, res, url) {
 
   const sid = String(params.CallSid || '');
   const from = String(params.From || '');
+
+  if (route === '/voice/sms') {
+    recordInboundSms(params);
+    res.writeHead(204);
+    res.end();
+    return;
+  }
 
   if (route === '/voice/status') {
     if (sid) upsertCall({ sid: sid, from: from, callStatus: String(params.CallStatus || ''), duration: String(params.CallDuration || '') });
@@ -804,7 +846,7 @@ async function handle(req, res, url) {
 }
 
 module.exports = {
-  handle: handle, readCalls: readCalls, CALL_FILE: CALL_FILE,
+  handle: handle, readCalls: readCalls, readInbox: readInbox, CALL_FILE: CALL_FILE, INBOX_FILE: INBOX_FILE,
   _test: {
     parseWhen: parseWhen, parsePick: parsePick, spokenSlot: spokenSlot,
     etParts: etParts, etToMs: etToMs, parseDirs: { requests: 'voice_requests', responses: 'voice_responses', outbox: 'voice_outbox' }

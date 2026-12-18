@@ -1338,7 +1338,8 @@ async function gcalToken() {
   return null;
 }
 
-/* Busy intervals for [fromMs, toMs], cached for the run.
+/* Busy intervals for [fromMs, toMs], cached for the run. */
+async function gcalBusy(fromMs, toMs) {
   if (busyCache && busyCache.from <= fromMs && busyCache.to >= toMs) return busyCache.busy;
   var tok = await gcalToken();
   if (!tok) return null;
