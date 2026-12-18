@@ -92,15 +92,12 @@ const IS_REPLY = ROLE === "reply";
 const IS_COLD = ROLE === "cold";
 const PEER_NAME = String(ARGS.peer || "NIIS Reply Handling");
 const MAX_REPLY_READS = (ARGS.maxReplyReads == null) ? (IS_REPLY ? 5 : 2) : Number(ARGS.maxReplyReads);
-/* Optional attention alerts: when a run hits errors, leaves a new reply for
- * manual follow-up, or auto-recovers an expired NIIS session, it texts these
- * numbers on Google Voice (best-effort, only while the 30 s budget allows).
- * Set per job via args.notifyPhone (comma-separated; first = primary, rest are
- * backup copies). Empty disables alerts. */
-const NOTIFY_PHONES = String(ARGS.notifyPhone || "").split(/[\s,;]+/).map(function (s) { return s.replace(/\D/g, ""); }).filter(function (s) { return s.length >= 10; });
-/* Morning agenda recipients (comma-separated, via args.agendaPhone): the reply
- * job texts these numbers once per weekday morning with today's inspection
- * appointments. Separate from NOTIFY_PHONES so the agenda goes only to Matt. */
+/* Telegram command bot (optional): args.telegramToken + args.telegramChats
+ * (comma-separated chat ids allowed to issue commands / receive alerts).
+ * The reply job polls commands each run; both jobs mirror attention alerts
+ * to these chats (Telegram only). Message alerts carry a "Forward to Matt"
+ * button that texts the alert to AGENDA_PHONE via Google Voice on demand.
+ * Empty token disables Telegram entirely. */
 const AGENDA_PHONES = String(ARGS.agendaPhone || "").split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 /* Telegram command bot (optional): args.telegramToken + args.telegramChats
  * (comma-separated chat ids allowed to issue commands / receive alerts).
@@ -702,34 +699,72 @@ async function tgApi(method, params) {
     return (j && j.ok) ? j.result : null;
   } catch (e) { return null; }
 }
-async function tgSend(chatId, text) {
-  var res = await tgApi("sendMessage", { chat_id: chatId, text: String(text || "").slice(0, 4000) });
+async function tgSend(chatId, text, replyMarkup) {
+  var params = { chat_id: chatId, text: String(text || "").slice(0, 4000) };
+  if (replyMarkup) params.reply_markup = replyMarkup;
+  var res = await tgApi("sendMessage", params);
   return !!res;
 }
 
-/* Best-effort attention alerts: Telegram chats first (fast), then SMS numbers
- * in order. Never throws, never fires in dry mode or while alerts are off,
- * and only while the run still has budget. Returns true when at least one
- * recipient got a verified copy (callers mark dedupe state only then). */
+function rememberForwardAlert(msg) {
+  if (!ST.forwardAlerts) ST.forwardAlerts = {};
+  var id = Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  ST.forwardAlerts[id] = { text: String(msg || "").slice(0, 1200), at: new Date(NOW).toISOString(), forwardedAt: "", forwardedTo: "" };
+  var keys = Object.keys(ST.forwardAlerts);
+  if (keys.length > 30) {
+    keys.sort(function (a, b) { return String(ST.forwardAlerts[a].at).localeCompare(String(ST.forwardAlerts[b].at)); });
+    for (var i = 0; i < keys.length - 30; i++) delete ST.forwardAlerts[keys[i]];
+  }
+  return id;
+}
+
+/* Text a stored Telegram alert to Matt via Google Voice (on demand from the
+ * alert's inline button). Uses AGENDA_PHONE, the same number that gets the
+ * morning agenda. */
+async function forwardAlertToMatt(id) {
+  var fa = ST.forwardAlerts && ST.forwardAlerts[id];
+  if (!fa) return { ok: false, err: "alert-expired" };
+  if (!AGENDA_PHONES.length) return { ok: false, err: "no-agenda-phone-configured" };
+  if (!gvTab) return { ok: false, err: "google-voice-unavailable" };
+  var body = "NIIS alert forwarded:\n" + String(fa.text || "").slice(0, 700);
+  var sentTo = [];
+  for (var i = 0; i < AGENDA_PHONES.length; i++) {
+    if (!canStart(7000)) break;
+    var phone = AGENDA_PHONES[i];
+    try {
+      var th = await readThreadCached(gvTab, phone);
+      var res = (th.items.length === 0)
+        ? await sendNewThread(gvTab, phone, body)
+        : await sendExistingThread(gvTab, phone, body);
+      if (res && res.ok) sentTo.push(phone);
+    } catch (e) {}
+  }
+  if (!sentTo.length) return { ok: false, err: "text-failed" };
+  fa.forwardedAt = new Date(NOW).toISOString();
+  fa.forwardedTo = sentTo.join(",");
+  return { ok: true, to: sentTo };
+}
+
+/* Best-effort attention alerts: Telegram chats only (fast, no SMS copies).
+ * Message alerts (manual reply / customer asked to wait) include an inline
+ * "Forward to Matt" button that texts that alert to AGENDA_PHONE on demand.
+ * Never throws, never fires in dry mode or while alerts are off, and only
+ * while the run still has budget. Returns true when at least one chat got a
+ * verified copy (callers mark dedupe state only then). */
 async function maybeNotify(lines) {
   if (DRY || !lines.length) return false;
   if (ST.alertsOff || peer.alertsOff) return false;
   var msg = "NIIS bot needs your attention (" + ET.hhmm + " ET):\n" + lines.slice(0, 6).join("\n") + "\nDetails are in the NIIS dashboard (Last run report).";
+  var messageAlert = lines.some(function (l) { return /^(Manual reply needs you|Customer asked to wait)\b/.test(String(l || "")); });
+  var markup = null;
+  if (messageAlert && TG_CHATS.length && AGENDA_PHONES.length) {
+    var fid = rememberForwardAlert(msg);
+    markup = { inline_keyboard: [[{ text: "Forward to Matt", callback_data: "fwd:" + fid }]] };
+  }
   var anyOk = false;
   for (var ci = 0; ci < TG_CHATS.length; ci++) {
     if (!canStart(4000)) break;
-    if (await tgSend(TG_CHATS[ci], msg)) anyOk = true;
-  }
-  for (var ni = 0; ni < NOTIFY_PHONES.length; ni++) {
-    if (!canStart(9000)) break;
-    var phone = NOTIFY_PHONES[ni];
-    try {
-      var th = await readThreadCached(gvTab, phone);
-      var res = (th.items.length === 0)
-        ? await sendNewThread(gvTab, phone, msg)
-        : await sendExistingThread(gvTab, phone, msg);
-      if (res && res.ok) anyOk = true;
-    } catch (e) { /* best-effort per recipient */ }
+    if (await tgSend(TG_CHATS[ci], msg, markup)) anyOk = true;
   }
   return anyOk;
 }
@@ -3396,13 +3431,40 @@ async function tgReschedule(arg) {
  * that arrives when the run is out of budget is retried next run. /pause is a
  * state flag (not automation.pause) so /resume is always reachable. */
 async function pollTelegramCommands(queue) {
-  var updates = await tgApi("getUpdates", { offset: ST.tgOffset || 0, timeout: 0, limit: 50, allowed_updates: ["message"] });
+  var updates = await tgApi("getUpdates", { offset: ST.tgOffset || 0, timeout: 0, limit: 50, allowed_updates: ["message", "callback_query"] });
   if (!updates || !updates.length) return;
   var byId = {};
   for (var qi = 0; qi < (queue || []).length; qi++) byId[queue[qi].id] = queue[qi];
   var handled = 0;
   for (var ui = 0; ui < updates.length; ui++) {
     var u = updates[ui];
+    if (u.callback_query) {
+      var cq = u.callback_query || {};
+      var cqMsg = cq.message || {};
+      var cqChat = (cqMsg.chat && cqMsg.chat.id != null) ? String(cqMsg.chat.id) : "";
+      if (!cqChat || TG_CHATS.indexOf(cqChat) < 0) { ST.tgOffset = (u.update_id || 0) + 1; continue; }
+      if (handled >= 2 || !canStart(14000)) break;
+      var cqData = String(cq.data || "");
+      if (cqData.indexOf("fwd:") === 0) {
+        try {
+          var fres = await forwardAlertToMatt(cqData.slice(4));
+          await tgApi("answerCallbackQuery", { callback_query_id: cq.id, text: fres.ok ? "Sent to Matt by text." : ("Forward failed: " + (fres.err || "error")) });
+          if (fres.ok) {
+            try { await tgApi("editMessageReplyMarkup", { chat_id: cqChat, message_id: cqMsg.message_id, reply_markup: { inline_keyboard: [] } }); } catch (e) {}
+            await tgSend(cqChat, "Alert forwarded to Matt by Google Voice text.");
+          } else {
+            await tgSend(cqChat, "Could not forward alert to Matt: " + (fres.err || "error"));
+          }
+        } catch (e) {
+          await tgApi("answerCallbackQuery", { callback_query_id: cq.id, text: "Forward error" });
+        }
+      } else {
+        await tgApi("answerCallbackQuery", { callback_query_id: cq.id, text: "Unknown action" });
+      }
+      ST.tgOffset = (u.update_id || 0) + 1;
+      handled++;
+      continue;
+    }
     var m = u.message || {};
     var chatId = (m.chat && m.chat.id != null) ? String(m.chat.id) : "";
     var text = String(m.text || "").trim();

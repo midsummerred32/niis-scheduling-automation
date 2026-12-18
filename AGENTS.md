@@ -124,14 +124,18 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 
 ## Alerts
 
-- Trevor `2165092893` (primary), Matt `4407240536` (backup copy). Telegram bot
-  `@NIIS1738Bot`, chat `5376514131` via `NOTIFY_PHONE` / `TELEGRAM_*`.
+- Attention alerts go to Telegram only (`@NIIS1738Bot`, chat `5376514131` via
+  `TELEGRAM_*`); no SMS copies are sent to `NOTIFY_PHONE`.
+- Message alerts (manual reply / customer asked to wait) include an inline
+  **Forward to Matt** button. Tapping it texts that alert to `AGENDA_PHONE` via
+  Google Voice (state `ST.forwardAlerts` keeps the last 30 messages).
 - Order-related alert texts include order id + property address + phone +
   the customer's exact message (`orderAlertContext()` in `automation_source.js`).
 - **Morning agenda:** the reply job texts `AGENDA_PHONE` once per weekday morning
   (first run at/after 7 AM ET; retries until 10 AM) with today's inspection times,
   addresses/locations, phones, and order ids. Silent when there are no inspections;
-  `ST.agendaSent` prevents duplicates. This is separate from `NOTIFY_PHONE` alerts.
+  `ST.agendaSent` prevents duplicates. `AGENDA_PHONE` is also where the Telegram
+  "Forward to Matt" button sends message alerts.
 
 ## Developing & testing
 

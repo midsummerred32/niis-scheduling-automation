@@ -76,8 +76,11 @@ reminder texts.
   drop instead of the final SMS, and the NIIS attempt is logged with note
   `Left message (Automated Slybroadcast).`. If Slybroadcast fails, the run falls back
   to the normal Google Voice text; when unconfigured, cold texting is unchanged.
-- **Alerts + Telegram commands** — attention alerts to Telegram chats and SMS (or
-  Telegram only); `/status`, `/text <id>`, `/reply <id> <message>`,
+- **Alerts + Telegram commands** — attention alerts go to Telegram chats only (no
+  SMS copies); `AGENDA_PHONE` still gets the morning agenda text. Message alerts
+  (`Manual reply needs you`, `Customer asked to wait`) include an inline
+  **Forward to Matt** button that texts that alert to `AGENDA_PHONE` via Google
+  Voice on demand. `/status`, `/text <id>`, `/reply <id> <message>`,
   `/defer <id> YYYY-MM-DD`, `/undefer <id>`, `/reschedule <id> <date time>`,
   `/close <id> [comment]`, `/resolve <id>`, `/pause`, `/resume`,
   `/alerts on|off` are handled by the reply job. Telegram polling and commands only
@@ -170,8 +173,8 @@ bookings still apply.
 
    - `NIIS_USER`, `NIIS_PASS`
    - `GCAL_CLIENT_ID`, `GCAL_CLIENT_SECRET`, `GCAL_REFRESH`, `GCAL_CALENDAR`
-   - `NOTIFY_PHONE` (comma-separated; first is primary, rest backup copies)
-   - `AGENDA_PHONE` (comma-separated morning-agenda recipients; e.g. Matt only)
+   - `AGENDA_PHONE` (comma-separated morning-agenda recipients; e.g. Matt only;
+     also the destination for the Telegram "Forward to Matt" alert button)
    - `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` (optional)
    - `WEB_USER`, `WEB_PASSWORD` (Basic Auth; required unless Google-only mode below)
    - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (optional dedicated **Web** OAuth
