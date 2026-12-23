@@ -163,6 +163,33 @@
 <main class="container-fluid app-main">
   <div id="banner" class="alert alert-danger d-none" role="alert"></div>
 
+  <div class="d-flex flex-wrap gap-2 mb-3" id="pageNav">
+    <button class="btn btn-sm btn-outline-primary active" data-page="dashboard" type="button">Dashboard</button>
+    <button class="btn btn-sm btn-outline-primary" data-page="orders" type="button">Orders</button>
+    <button class="btn btn-sm btn-outline-primary" data-page="activity" type="button">Activity</button>
+    <button class="btn btn-sm btn-outline-primary" data-page="settings" type="button">Settings</button>
+  </div>
+  <script>
+  (function () {
+    function showPage(pg) {
+      document.querySelectorAll('#pageNav button').forEach(function (b) {
+        var on = b.getAttribute('data-page') === pg;
+        b.classList.toggle('active', on);
+        b.classList.toggle('btn-outline-primary', on);
+      });
+      ['dashboard', 'orders', 'activity', 'settings'].forEach(function (k) {
+        var el = document.getElementById('page' + k.charAt(0).toUpperCase() + k.slice(1));
+        if (el) el.style.display = k === pg ? 'block' : 'none';
+      });
+    }
+    document.addEventListener('click', function (ev) {
+      var b = ev.target && ev.target.closest ? ev.target.closest('[data-page]') : null;
+      if (b) showPage(b.getAttribute('data-page'));
+    });
+    showPage('dashboard');
+  })();
+  </script>
+  <div id="pageDashboard" style="display:block">
   <section class="row row-cols-2 row-cols-md-3 row-cols-lg-4 row-cols-xl-5 g-3 mb-3" id="stats"></section>
 
   <section class="row g-3 mb-3">
@@ -486,6 +513,10 @@
       </form>
     </div>
   </section>
+  </div>
+  <div id="pageOrders" class="d-none">Orders page — search NIIS orders by id, name, policy, or address; view contact sequence status for each.</div>
+  <div id="pageActivity" class="d-none">Activity page — reply log, call history, manual contact log.</div>
+  <div id="pageSettings" class="d-none">Settings page — maxTexts, maxCloses, maxReplyReads, remindersEnabled; delete fields to reset.</div>
 </main>
 
 <div class="modal fade" id="rsModal" tabindex="-1" aria-labelledby="rsTitle" aria-hidden="true">
