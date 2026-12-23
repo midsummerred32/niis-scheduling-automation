@@ -1370,9 +1370,11 @@ async function sendToContact(gvTab, digits, message, alreadyOnThread) {
   if (th && th.items && th.items.length) return await sendExistingThread(gvTab, digits, message);
   return await sendNewThread(gvTab, digits, message);
 }
+var gmailTok = null;
+
 async function gmailToken() {
-  if (gmailTok) return gmailTok;
   if (!EMAIL_GMAIL_CLIENT_ID || !EMAIL_GMAIL_CLIENT_SECRET || !EMAIL_GMAIL_REFRESH) return null;
+  if (gmailTok) return gmailTok;
   for (var attempt = 0; attempt < 3; attempt++) {
     try {
       var r = await fetch("https://oauth2.googleapis.com/token", {
@@ -1394,10 +1396,10 @@ async function gmailToken() {
 }
 
 async function sendEmail(to, subject, text) {
-  var tok = await gmailToken();
-  if (!tok) return false;
   try {
-    await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
+    var tok = await gmailToken();
+    if (!tok) return false;
+    var r = await fetch("https://gmail.googleapis.com/gmail/v1/users/me/messages/send", {
       method: "POST",
       headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -1413,6 +1415,12 @@ async function sendEmail(to, subject, text) {
       }),
       signal: reqSignal(15000)
     });
+    if (!r.ok) {
+      var detail = "";
+      try { detail = (await r.text()).slice(0, 120); } catch (e2) {}
+      STATS.errors.push("gmail-send:" + r.status + (detail ? " " + detail : ""));
+      return false;
+    }
     return true;
   } catch (e) {
     STATS.errors.push("gmail-send:" + (e && e.message ? e.message : e).slice(0, 40));
@@ -1422,6 +1430,7 @@ async function sendEmail(to, subject, text) {
 
 async function sendSchedulingEmail(o, email) {
   if (!email) return false;
+  if (!EMAIL_GMAIL_CLIENT_ID || !EMAIL_GMAIL_CLIENT_SECRET || !EMAIL_GMAIL_REFRESH) return false;
   if (ST.emailsSent[o.id]) return true;
   var subject = "NIIS Scheduling - County Booking";
   var body = `You have a NIIS scheduling appointment:
@@ -3732,7 +3741,6 @@ async function pollTelegramCommands(queue) {
         if (targetMs > 0) {
           if (!ST.deferredUntil) ST.deferredUntil = {};
           ST.deferredUntil[deferId] = { until: isoEt(targetMs), date: fmtDay(targetMs), ts: new Date(NOW).toISOString(), text: "Manual defer via /defer", assumed: true };
-          remember("deferred", { deferredUntil: fmtEtMs(targetMs), deferText: "Manual defer via /defer", slots: undefined });
           reply = "Order " + deferId + " deferred until " + fmtDay(targetMs) + ". No cold texts, close-outs, or voicemails until then.";
         }
       } else if (cmd === "/undefer") {
@@ -3742,7 +3750,6 @@ async function pollTelegramCommands(queue) {
         if (!undefId) return reply = "Usage: /undefer <orderId>";
         if (ST.deferredUntil && ST.deferredUntil[undefId]) {
           delete ST.deferredUntil[undefId];
-          if (remember) remember("deferred", { deferredUntil: undefined, deferText: undefined, slots: undefined });
           reply = "Order " + undefId + " deferral cleared. Automation will contact it on the next run.";
         } else {
           reply = "Order " + undefId + " has no active deferral.";
