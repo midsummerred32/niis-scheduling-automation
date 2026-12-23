@@ -174,7 +174,7 @@ runtime settings without editing `.env` or restarting containers:
 | **Post-call GV SMS** | Enable / disable Google Voice SMS after agent calls (overrides `VOICE_SMS_LINK`) |
 | **Conflict exempt orders** | Comma-separated order/event IDs skipped by the conflict scanner (overrides `CONFLICT_EXEMPT_ORDERS`) |
 
-Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). Env variables provide defaults when a setting is empty. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders? }`).
+Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Web UI changes made while a reply run is in flight (pause/alerts, deferrals, resolved items, reschedule requests) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders? }`).
 
 Also note: when a human message is detected in a Google Voice thread (after the automation's last template message), the thread is recorded as human-handled and a Telegram alert is sent — the order is **not** auto-flagged into hard manual hold state; you decide via `/resolve`, `/close`, or `/reply`.
 

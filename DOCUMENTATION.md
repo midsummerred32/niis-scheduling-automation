@@ -314,8 +314,12 @@ The dashboard has a **Settings** card (below "Request a feature") where you can
 adjust runtime settings without editing `.env` or restarting containers.
 
 Settings are stored in `state/settings.json` and take effect on the next
-automation run (no container restart needed). Env variables provide defaults
-when a setting is empty.
+automation run (no container restart needed). The voice settings
+(`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they
+apply immediately; the human number is normalized to E.164 when dialed. Web UI
+changes made while a reply run is in flight (pause/alerts, deferrals, resolved
+items, reschedule requests) are merged back into state rather than overwritten.
+Env variables provide defaults when a setting is empty.
 
 | Setting | Purpose |
 |---------|---------|
@@ -327,7 +331,7 @@ when a setting is empty.
 | Conflict exempt orders | Comma-separated order/event IDs skipped by the conflict scanner (overrides CONFLICT_EXEMPT_ORDERS) |
 
 API endpoints:
-- GET /api/settings — returns current settings (defaults filled from env)
+- GET /api/settings — returns current settings (defaults filled from env; `voiceSmsLink` returned as boolean)
 - POST /api/settings — accepts JSON: { paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders? } and writes state/settings.json plus reply.json for pause/alerts flags
 
 ### Human message detection
