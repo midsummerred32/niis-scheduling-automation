@@ -4905,7 +4905,7 @@ try {
     /* Legacy recovery: orders that already have a first text but are stuck at
      * "text1" (old buggy sequence) advance to "text2". */
     if (step === "text1" && ST.texted[o.id]) {
-      ST.contactStep[o.id] = "closeout";
+      ST.contactStep[o.id] = "text2";
       step = "text2";
     }
 
@@ -4926,7 +4926,7 @@ try {
         }
       }
 
-      if (!canStart(11000)) { STATS.deferred.push(o.id + "(time)"); break; }
+      if (!canStart(11000)) { STATS.deferred.push(o.id + "(time)"); continue; }
 
       var d2 = stepPhone; /* phone for texting */
       if (!d2) { STATS.noPhone.push(o.id); continue; }
@@ -4965,7 +4965,7 @@ try {
       }
       ST.texted[o.id] = { date: ET.today, phone: d2, ts: new Date(NOW).toISOString() };
       STATS.sent.push(o.id);
-      ST.contactStep[o.id] = "closeout";
+      ST.contactStep[o.id] = "text2";
       if (canStart(9000)) {
         var lr = await logAttempt(niisTab, o.id, "First text sent to " + d2);
         niisTab = lr.tab || niisTab;
@@ -4977,7 +4977,7 @@ try {
     }
 
     /* ---- STEP 2: SECOND TEXT ---- */
-    if (step === "text1" || step === "text2") {
+    if (step === "text2") {
       var d2 = stepPhone;
       if (!d2) { STATS.noPhone.push(o.id); continue; }
       var prev2 = ST.texted[o.id];
@@ -5017,7 +5017,7 @@ try {
       }
       ST.texted[o.id] = { date: ET.today, phone: d2, ts: new Date(NOW).toISOString() };
       STATS.sent.push(o.id);
-      ST.contactStep[o.id] = "closeout";
+      ST.contactStep[o.id] = "voicemail";
       if (canStart(9000)) {
         var lr2 = await logAttempt(niisTab, o.id, "Second text sent to " + d2);
         niisTab = lr2.tab || niisTab;
@@ -5029,8 +5029,8 @@ try {
     }
 
     /* ---- STEP 3: VOICEMAIL (Slybroadcast ringless voicemail) ---- */
-    if (step === "text2" || step === "voicemail") {
-      if (!slyConfigured()) { ST.contactStep[o.id] = "closeout"; continue; }
+    if (step === "voicemail") {
+      if (!slyConfigured()) { ST.contactStep[o.id] = "call"; continue; }
       var d3 = stepPhone;
       if (!d3) { STATS.noPhone.push(o.id); continue; }
       var vprev = ST.voicemails[o.id];
@@ -5040,7 +5040,7 @@ try {
       if (vr.ok) {
         ST.voicemails[o.id] = { date: ET.today, phone: d3, ts: new Date(NOW).toISOString(), sessionId: vr.sessionId || "" };
         STATS.voicemails.push(o.id);
-        ST.contactStep[o.id] = "closeout";
+        ST.contactStep[o.id] = "call";
         if (canStart(9000)) {
           var lvr = await logAttempt(niisTab, o.id, "Left message (Automated Slybroadcast voicemail).");
           niisTab = lvr.tab || niisTab;
@@ -5051,12 +5051,12 @@ try {
         continue;
       }
       STATS.errors.push(o.id + ":voicemail:" + (vr.err || "unverified"));
-      ST.contactStep[o.id] = "closeout";
+      ST.contactStep[o.id] = "call";
       continue; /* fall through to call on next run if Slybroadcast fails */
     }
 
     /* ---- STEP 4: CALL (Twilio outbound callback to phone agent) ---- */
-    if (step === "voicemail" || step === "call") {
+    if (step === "call") {
       if (!twilioCallbackConfigured()) {
         ST.contactStep[o.id] = "closeout";
         continue;
@@ -5068,7 +5068,7 @@ try {
         STATS.deferred.push(o.id + "(outside business hours)");
         continue;
       }
-      if (!canStart(16000)) break;
+      if (!canStart(16000)) { STATS.deferred.push(o.id + "(time)"); continue; }
 
       /* Place Twilio call that connects to phone agent */
       var callResult = await placeTwilioCallback(d4);
@@ -5092,7 +5092,7 @@ try {
     }
 
     /* ---- STEP 5: CLOSEOUT ---- */
-    if (step === "call" || step === "closeout") {
+    if (step === "closeout") {
       /* Wait 24h after last text before closeout */
       var qTexted = ST.texted[o.id];
       if (qTexted) {
@@ -5120,7 +5120,7 @@ try {
     }
 
     /* Unknown step - reset to text1 */
-    ST.contactStep[o.id] = "closeout";
+    ST.contactStep[o.id] = "text1";
   }  /* ---- verify texts / attempt logs / close-outs against the live queue ---- */
   STATS.queueAfter = null;
   if (canStart(6000)) {

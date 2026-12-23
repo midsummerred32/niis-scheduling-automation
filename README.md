@@ -9,8 +9,9 @@ reminder texts.
 - **Cold texting** — every 10 minutes at `:00/:10/:20/:30/:40/:50`, 7:00 AM–6:00 PM ET,
   weekdays only. Pulls unscheduled orders from NIIS, sends the standard Google Voice
   scheduling text (per-county booking link), logs `Left message.` in NIIS, and closes
-  out orders that pass the 3-attempt / `(63)` rule (top-of-hour runs only) and are at
-  least 24 hours past their last text.
+  out orders through the contact sequence: first text → second text → voicemail
+  → call → closeout (closeout after 24 hours past last text). Alternate contact
+  info from order notes / special instructions is used when present.
 - **Reply handling** — checked every 2 seconds all day on weekdays (real-time replies;
   cold texting stays 7:00 AM–6:00 PM ET; day-of reminders keep that window).
   Scans Google Voice threads, answers customer replies, proposes open

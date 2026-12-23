@@ -33,7 +33,7 @@ Every 10 minutes (`:00/:10/:20/:30/:40/:50`), weekdays 7:00 AM–6:00 PM ET:
 - Pulls unscheduled orders from NIIS.
 - Sends the standard scheduling text (per-county booking link) from Google Voice.
 - Logs an attempt in NIIS (`Left message.`).
-- Closes out orders past the 3-attempt / `(63)` rule (top-of-hour runs only).
+- Closes out orders at step 5 (after 24 hours past last text). Alternate contact info from order notes / special instructions is used when present.
 
 ### Real-time reply handling
 Checked every 2 seconds, all day weekdays:
