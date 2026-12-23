@@ -1,304 +1,502 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-bs-theme="dark">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>NIIS Automation Dashboard</title>
+<script>
+(function () {
+  try {
+    var t = localStorage.getItem('niis-theme');
+    if (t !== 'light' && t !== 'dark') {
+      t = (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches) ? 'light' : 'dark';
+    }
+    document.documentElement.setAttribute('data-bs-theme', t);
+  } catch (e) {}
+})();
+</script>
+<link rel="stylesheet" href="/vendor/bootstrap.min.css">
 <style>
   :root {
-    --bg: #0f1419; --panel: #171e26; --panel2: #1d2731; --border: #2a3644;
-    --text: #e7edf4; --muted: #8fa1b5; --accent: #4da3ff; --good: #37c98a;
-    --warn: #f0b24a; --bad: #f26d6d; --purple: #b192ff;
+    --chart-blue: #0d6efd; --chart-green: #198754; --chart-amber: #d97706;
+    --chart-red: #dc3545; --chart-purple: #6f42c1; --chart-cyan: #0aa2c0;
+    --chart-track: #e2e8f0; --chart-grid: rgba(31,41,51,.12); --chart-axis: #5c6b7a;
   }
-  * { box-sizing: border-box; }
-  body { margin: 0; background: var(--bg); color: var(--text); font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; font-size: 14px; }
-  header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 14px; padding: 18px 24px; border-bottom: 1px solid var(--border); background: linear-gradient(180deg, #141b23, #11171e); position: sticky; top: 0; z-index: 10; }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .logo { width: 40px; height: 40px; border-radius: 10px; background: linear-gradient(135deg, #2d7ff0, #6b5cff); display: flex; align-items: center; justify-content: center; font-weight: 800; letter-spacing: .5px; }
-  h1 { margin: 0; font-size: 18px; }
-  .sub { color: var(--muted); font-size: 12px; margin-top: 2px; }
-  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-  .pills { display: flex; gap: 6px; margin-right: 4px; }
-  .pill { padding: 5px 10px; border-radius: 999px; font-size: 12px; font-weight: 600; border: 1px solid transparent; }
-  .pill.good { background: rgba(55,201,138,.14); color: var(--good); border-color: rgba(55,201,138,.35); }
-  .pill.warn { background: rgba(240,178,74,.14); color: var(--warn); border-color: rgba(240,178,74,.35); }
-  .pill.bad { background: rgba(242,109,109,.14); color: var(--bad); border-color: rgba(242,109,109,.35); }
-  .pill.muted { background: rgba(143,161,181,.12); color: var(--muted); border-color: rgba(143,161,181,.3); }
-  .btn { border: 1px solid var(--border); background: var(--panel2); color: var(--text); padding: 7px 12px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600; }
-  .btn:hover { border-color: var(--accent); }
-  .btn:disabled { opacity: .4; cursor: default; }
-  .btn.warn { border-color: rgba(240,178,74,.5); color: var(--warn); }
-  .btn.ok { border-color: rgba(55,201,138,.5); color: var(--good); }
-  .btn.ghost { color: var(--muted); }
-  .btn.google { background: #fff; color: #1f1f1f; border-color: #dadce0; }
-  .btn.google:hover { border-color: #4285f4; }
-  .userchip { display: none; align-items: center; gap: 8px; color: var(--muted); font-size: 12.5px; max-width: 260px; }
-  .userchip.show { display: flex; }
-  .userchip .avatar { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, #2d7ff0, #6b5cff); color: #fff; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; flex: none; }
-  .userchip .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  main { max-width: 1400px; margin: 0 auto; padding: 20px 24px 48px; display: flex; flex-direction: column; gap: 18px; }
-  .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; }
-  .stat { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; }
-  .stat .label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: .4px; }
-  .stat .value { font-size: 26px; font-weight: 750; margin-top: 4px; }
-  .stat .hint { color: var(--muted); font-size: 12px; margin-top: 2px; }
-  .grid { display: grid; gap: 18px; }
-  .grid.two { grid-template-columns: repeat(auto-fit, minmax(min(420px, 100%), 1fr)); }
-  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 16px 18px; min-width: 0; overflow-x: auto; }
-  .card h2 { margin: 0 0 12px; font-size: 15px; }
-  table { width: 100%; border-collapse: collapse; }
-  th { text-align: left; color: var(--muted); font-size: 12px; font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--border); white-space: nowrap; }
-  td { padding: 8px; border-bottom: 1px solid rgba(42,54,68,.55); vertical-align: top; overflow-wrap: anywhere; }
-  tr:last-child td { border-bottom: none; }
-  tr.today td { background: rgba(77,163,255,.07); }
-  .empty { color: var(--muted); padding: 8px 2px; }
-  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12.5px; }
-  .badge { display: inline-block; padding: 3px 8px; border-radius: 999px; font-size: 11.5px; font-weight: 650; white-space: nowrap; }
-  .badge.good { background: rgba(55,201,138,.14); color: var(--good); }
-  .badge.warn { background: rgba(240,178,74,.14); color: var(--warn); }
-  .badge.bad { background: rgba(242,109,109,.14); color: var(--bad); }
-  .badge.info { background: rgba(77,163,255,.14); color: var(--accent); }
-  .badge.muted { background: rgba(143,161,181,.12); color: var(--muted); }
-  .badge.purple { background: rgba(177,146,255,.14); color: var(--purple); }
-  .report { background: var(--panel2); border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; white-space: pre-wrap; word-break: break-word; font-size: 12.5px; line-height: 1.45; }
-  .run { margin-bottom: 14px; }
+  [data-bs-theme="dark"] {
+    --bs-body-bg: #0f1419;
+    --bs-body-color: #e7edf4;
+    --bs-border-color: #2a3644;
+    --bs-secondary-bg: #1d2731;
+    --bs-tertiary-bg: #141b23;
+    --bs-emphasis-color: #ffffff;
+    --bs-secondary-color: #93a5b8;
+    --chart-blue: #4da3ff; --chart-green: #37c98a; --chart-amber: #f0b24a;
+    --chart-red: #f26d6d; --chart-purple: #b192ff; --chart-cyan: #3dd6f5;
+    --chart-track: #263241; --chart-grid: rgba(147,165,184,.18); --chart-axis: #93a5b8;
+  }
+  [data-bs-theme="light"] {
+    --bs-body-bg: #f3f5f9;
+    --bs-body-color: #1f2933;
+    --bs-border-color: #d7dee8;
+    --bs-secondary-bg: #e9eef5;
+    --bs-tertiary-bg: #eef2f7;
+    --bs-secondary-color: #5c6b7a;
+    --chart-blue: #0d6efd; --chart-green: #198754; --chart-amber: #d97706;
+    --chart-red: #dc3545; --chart-purple: #6f42c1; --chart-cyan: #0aa2c0;
+    --chart-track: #e2e8f0; --chart-grid: rgba(31,41,51,.12); --chart-axis: #5c6b7a;
+  }
+  [data-bs-theme="dark"] .card,
+  [data-bs-theme="dark"] .modal-content { --bs-card-bg: #171e26; --bs-modal-bg: #171e26; }
+  [data-bs-theme="dark"] .app-nav { background: #121920; }
+  [data-bs-theme="light"] .card,
+  [data-bs-theme="light"] .modal-content { --bs-card-bg: #ffffff; --bs-modal-bg: #ffffff; box-shadow: 0 1px 2px rgba(16,24,40,.06); }
+  body { font-size: 14px; }
+  .app-nav { background: var(--bs-body-bg); border-bottom: 1px solid var(--bs-border-color); box-shadow: 0 1px 3px rgba(0,0,0,.12); z-index: 1020; }
+  .app-nav-inner { max-width: 1700px; display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
+  .brand-badge { width: 34px; height: 34px; border-radius: 9px; background: linear-gradient(135deg, #0d6efd, #6f42c1); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 13px; letter-spacing: .5px; flex: none; }
+  .navbar-brand { font-size: 1rem; font-weight: 700; line-height: 1.1; }
+  .sub { color: var(--bs-secondary-color); font-size: .72rem; margin-top: 1px; }
+  .app-main { max-width: 1700px; margin: 0 auto; padding: 1rem 1.1rem 3rem; }
+  .user-chip { display: none; align-items: center; gap: .45rem; color: var(--bs-secondary-color); font-size: .78rem; max-width: 230px; }
+  .user-chip.show { display: inline-flex; }
+  .user-chip .avatar { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, #0d6efd, #6f42c1); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; flex: none; }
+  .user-chip .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .pills .badge { font-size: .72rem; }
+  #refreshRate { width: auto; }
+  .card { border-color: var(--bs-border-color); border-radius: .75rem; min-width: 0; }
+  .card-body { min-width: 0; }
+  .stat-card .card-body { display: flex; flex-direction: column; height: 100%; }
+  .stat-label { font-size: .68rem; text-transform: uppercase; letter-spacing: .04em; color: var(--bs-secondary-color); font-weight: 600; }
+  .stat-value { font-size: 1.65rem; font-weight: 700; line-height: 1.15; margin-top: .15rem; }
+  .stat-hint { font-size: .72rem; color: var(--bs-secondary-color); margin-top: .15rem; }
+  .stat-card .progress { height: 5px; margin-top: auto; padding-top: 0; }
+  .stat-card .progress { margin-top: .5rem; }
+  .legend-dot { width: .65rem; height: .65rem; border-radius: .2rem; display: inline-block; flex: none; }
+  .chart-wrap svg { display: block; width: 100%; height: auto; overflow: visible; }
+  #pipelineChart { max-width: 220px; margin: 0 auto; }
+  .chart-grid { stroke: var(--chart-grid); stroke-width: 1; }
+  .chart-axis-text { fill: var(--chart-axis); font-size: 10px; font-family: inherit; }
+  .chart-value-text { fill: var(--bs-body-color); font-size: 10px; font-weight: 600; font-family: inherit; }
+  .chart-empty-text { fill: var(--chart-axis); font-size: 12px; font-family: inherit; }
+  .bar-texts { fill: var(--chart-blue); }
+  .bar-closed { fill: var(--chart-green); }
+  .bar-replies { fill: var(--chart-purple); }
+  .bar-booked { fill: var(--chart-green); }
+  .chart-track { stroke: var(--chart-track); }
+  .chart-donut { stroke: var(--chart-green); }
+  .donut-main { fill: var(--bs-body-color); font-size: 22px; font-weight: 700; font-family: inherit; }
+  .donut-sub { fill: var(--chart-axis); font-size: 10px; font-family: inherit; }
+  .table { --bs-table-bg: transparent; --bs-table-color: var(--bs-body-color); --bs-table-border-color: var(--bs-border-color); --bs-table-hover-bg: rgba(125,160,200,.08); --bs-table-hover-color: var(--bs-body-color); margin-bottom: 0; font-size: .82rem; }
+  .table > thead th { color: var(--bs-secondary-color); font-size: .68rem; font-weight: 600; text-transform: uppercase; letter-spacing: .03em; white-space: nowrap; }
+  .table > tbody td { vertical-align: top; overflow-wrap: anywhere; }
+  .table tr.today td { background-color: rgba(77,163,255,.08); }
+  .table-responsive { max-width: 100%; }
+  #appointments .table { min-width: 600px; }
+  #replies .table { min-width: 640px; }
+  #orderSearchResults .table { min-width: 960px; }
+  #voiceCalls .table { min-width: 560px; }
+  #reschedRequests .table, #humanIssues .table, #customerReplies .table { min-width: 600px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .78rem; }
+  .subhead { font-size: .72rem; font-weight: 600; color: var(--bs-secondary-color); text-transform: uppercase; letter-spacing: .03em; margin: 0 0 .35rem; }
+  .report { background: var(--bs-tertiary-bg); border: 1px solid var(--bs-border-color); border-radius: .5rem; padding: .6rem .75rem; white-space: pre-wrap; word-break: break-word; font-size: .78rem; line-height: 1.45; margin-top: .5rem; }
+  .report.err { color: var(--chart-red); }
+  .run { margin-bottom: .9rem; }
   .run:last-child { margin-bottom: 0; }
-  .run-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 6px; }
-  .run-title { font-weight: 700; }
-  .run-meta { color: var(--muted); font-size: 12px; }
-  .small { font-size: 12px; color: var(--muted); }
-  .err { color: var(--bad); }
-  .banner { background: rgba(242,109,109,.12); border: 1px solid rgba(242,109,109,.4); color: #ffd1d1; border-radius: 10px; padding: 10px 14px; }
-  .banner.hidden { display: none; }
-  .banner.ok { background: rgba(55,201,138,.12); border: 1px solid rgba(55,201,138,.4); color: #d1ffe6; }
-  details summary { cursor: pointer; color: var(--muted); font-weight: 600; }
-  pre#logs { margin: 12px 0 0; max-height: 420px; overflow: auto; background: #0c1116; border: 1px solid var(--border); border-radius: 8px; padding: 12px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; line-height: 1.45; white-space: pre-wrap; }
-  .split { display: flex; flex-direction: column; gap: 10px; }
-  .kv { display: flex; justify-content: space-between; gap: 10px; padding: 4px 0; border-bottom: 1px dashed rgba(42,54,68,.6); }
+  .err { color: var(--chart-red); }
+  .ok-text { color: var(--chart-green); }
+  .empty { color: var(--bs-secondary-color); padding: .4rem 0; }
+  .kv { display: flex; justify-content: space-between; gap: .6rem; padding: .3rem 0; border-bottom: 1px dashed var(--bs-border-color); font-size: .82rem; }
   .kv:last-child { border-bottom: none; }
-  a { color: var(--accent); }
-  .input { background: var(--panel2); border: 1px solid var(--border); color: var(--text); border-radius: 8px; padding: 8px 10px; font-size: 13px; font-family: inherit; }
-  .input:focus { outline: none; border-color: var(--accent); }
-  textarea.input { resize: vertical; }
-  .searchbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 10px; }
-  .searchbar .input { flex: 1 1 240px; min-width: 180px; }
-  .btn.small { padding: 4px 9px; font-size: 12px; }
-  .batchbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: end; margin-top: 12px; padding-top: 12px; border-top: 1px solid rgba(42,54,68,.6); }
-  .batchbar .fld { display: flex; flex-direction: column; gap: 4px; min-width: 0; max-width: 100%; }
-  .batchbar .fld label { font-size: 11.5px; color: var(--muted); font-weight: 600; }
-  .batchbar .input { min-width: 0; max-width: 100%; }
-  .batcharrow { color: var(--muted); font-weight: 700; padding-bottom: 9px; }
-  #batchPreview { margin-top: 8px; }
-  .modalwrap { position: fixed; inset: 0; background: rgba(4,8,12,.72); display: none; align-items: center; justify-content: center; z-index: 50; padding: 16px; }
-  .modalwrap.show { display: flex; }
-  .modal { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; max-width: 520px; width: 100%; max-height: calc(100vh - 32px); overflow-y: auto; padding: 20px 22px; box-shadow: 0 18px 50px rgba(0,0,0,.5); }
-  .modal h2 { margin: 0 0 6px; font-size: 17px; }
-  .modal .meta { color: var(--muted); font-size: 13px; margin-bottom: 14px; line-height: 1.5; }
-  .modal .row2 { display: flex; gap: 10px; flex-wrap: wrap; }
-  .modal .fld { display: flex; flex-direction: column; gap: 4px; flex: 1 1 180px; min-width: 0; }
-  .modal .fld label { font-size: 12px; color: var(--muted); font-weight: 600; }
-  .modal .actions2 { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
-  .modal .preview { margin-top: 10px; font-size: 13px; }
-  .modal .hint { margin-top: 10px; font-size: 12px; color: var(--muted); line-height: 1.5; }
-  @media (max-width: 700px) { header { position: static; } main { padding: 14px; } .grid.two { grid-template-columns: 1fr; } .card { overflow-x: auto; } }
+  details summary { cursor: pointer; color: var(--bs-secondary-color); font-weight: 600; }
+  pre#logs { margin: .5rem 0 0; max-height: 420px; overflow: auto; background: var(--bs-tertiary-bg); border: 1px solid var(--bs-border-color); border-radius: .5rem; padding: .75rem; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: .75rem; line-height: 1.45; white-space: pre-wrap; }
+  .batchbar { border-top: 1px solid var(--bs-border-color); }
+  .form-label { color: var(--bs-secondary-color); }
+  .modal .hint { font-size: .78rem; color: var(--bs-secondary-color); line-height: 1.5; }
+  .modal.show { display: block; }
+  .modal-backdrop.show { opacity: .6; }
+  .btn-resched { white-space: nowrap; }
+  @media (max-width: 860px) {
+    .app-nav.sticky-top { position: static !important; }
+  }
+  @media (max-width: 700px) {
+    .app-main { padding: .75rem .75rem 2rem; }
+    .sub { max-width: 250px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  }
+  @media (max-width: 420px) {
+    .stat-value { font-size: 1.4rem; }
+    .stat-label { letter-spacing: 0; font-size: .63rem; }
+    .stat-hint { font-size: .68rem; }
+  }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <div class="logo">NI</div>
-    <div>
-      <h1>NIIS Scheduling Automation</h1>
-      <div class="sub" id="clock">Loading…</div>
-    </div>
-  </div>
-  <div class="actions">
-    <span class="userchip" id="userChip"><span class="avatar" id="userAvatar">?</span><span class="who" id="userWho"></span></span>
-    <button class="btn ghost" id="btnLogout" style="display:none" title="Sign out">Sign out</button>
-    <span class="pills" id="pills"></span>
-    <button class="btn warn" id="btnPause">Pause</button>
-    <button class="btn ok" id="btnResume">Resume</button>
-    <button class="btn ghost" id="btnAlertsOn">Alerts on</button>
-    <button class="btn ghost" id="btnAlertsOff">Alerts off</button>
-    <button class="btn ghost" id="btnRefresh">Refresh</button>
-  </div>
-</header>
-<main>
-  <div id="banner" class="banner hidden"></div>
-  <section class="stats" id="stats"></section>
-  <div class="grid two">
-    <section class="card">
-      <h2>Latest runs</h2>
-      <div id="runs"></div>
-    </section>
-    <section class="card">
-      <h2>Upcoming appointments</h2>
-      <div id="appointments"></div>
-      <div class="batchbar" id="batchBar">
-        <div class="fld"><label for="batchDate">Appointments on</label><input class="input" type="date" id="batchDate"></div>
-        <div class="fld"><label for="batchFrom">From</label><input class="input" type="time" id="batchFrom" step="1800" value="09:00"></div>
-        <div class="fld"><label for="batchTo">To (exclusive)</label><input class="input" type="time" id="batchTo" step="1800" value="12:00"></div>
-        <button class="btn warn" type="button" id="btnBatchMove">Ask these customers</button>
+<nav class="navbar app-nav sticky-top px-3 py-2">
+  <div class="container-fluid app-nav-inner px-0">
+    <div class="d-flex align-items-center gap-2">
+      <div class="brand-badge">NI</div>
+      <div>
+        <div class="navbar-brand mb-0 p-0">NIIS Scheduling Automation</div>
+        <div class="sub" id="clock">Loading…</div>
       </div>
-      <div class="small muted" style="margin-top:6px">Texts each customer in that window asking them to pick a new time (3 open Tue/Thu options). Nothing moves until they reply.</div>
-      <div id="batchPreview" class="small"></div>
-    </section>
-  </div>
-  <section class="card" id="reschedCard" style="display:none">
-    <h2>Reschedule requests</h2>
-    <div id="reschedRequests"></div>
-  </section>
-  <section class="card" id="humanIssuesCard" style="display:none">
-    <h2>Human interventions</h2>
-    <div class="small muted" style="margin-bottom:8px">Threads where a human (Matt/Trevor) already replied — the automation does not answer over them. Mark each as resolved once you've handled it.</div>
-    <div id="humanIssues"></div>
-  </section>
-  <section class="card" id="customerRepliesCard" style="display:none">
-    <h2>Customer replies &amp; tapbacks needing human review</h2>
-    <div class="small muted">Threads where the automation could not parse the reply automatically and needs a human to step in. Mark each as resolved once handled.</div>
-    <div id="customerReplies"></div>
-  </section>
-  <section class="card" id="voiceCard" style="display:none">
-    <h2>Phone agent</h2>
-    <div class="small muted">Inbound calls to the scheduling line are handled by the voice agent when nobody answers the human transfer, and new Google Voice voicemails can be called back automatically. Type a number below to have the same agent call them now.</div>
-    <form id="voiceCallForm" class="searchbar" style="margin-top:10px">
-      <input id="voiceCallPhone" class="input" type="tel" inputmode="tel" placeholder="Phone number, e.g. (440) 555-1212" autocomplete="off" maxlength="20" aria-label="Phone number to call">
-      <button class="btn ok" type="submit" id="btnVoiceCall">Call with agent</button>
-    </form>
-    <div id="voiceCallNotice" class="small muted" style="display:none"></div>
-    <div id="voiceCallStatus" class="small"></div>
-    <div id="voiceCalls"></div>
-  </section>
-  <section class="card">
-    <h2>NIIS order search</h2>
-    <form id="orderSearchForm" class="searchbar">
-      <select id="orderSearchType" class="input" aria-label="Search by">
-        <option value="orderid">Order ID</option>
-        <option value="lastname">Last Name</option>
-        <option value="locationaddress">Address</option>
-        <option value="policy">Policy</option>
+    </div>
+    <div class="d-flex flex-wrap align-items-center gap-2 ms-auto">
+      <span class="user-chip" id="userChip"><span class="avatar" id="userAvatar">?</span><span class="who" id="userWho"></span></span>
+      <button class="btn btn-sm btn-outline-secondary" id="btnLogout" style="display:none" title="Sign out">Sign out</button>
+      <span class="pills d-inline-flex align-items-center gap-1" id="pills"></span>
+      <button class="btn btn-sm btn-outline-warning" id="btnPause">Pause</button>
+      <button class="btn btn-sm btn-outline-success" id="btnResume">Resume</button>
+      <button class="btn btn-sm btn-outline-secondary" id="btnAlertsOn">Alerts on</button>
+      <button class="btn btn-sm btn-outline-secondary" id="btnAlertsOff">Alerts off</button>
+      <button class="btn btn-sm btn-outline-primary" id="btnRefresh">Refresh</button>
+      <select id="refreshRate" class="form-select form-select-sm" aria-label="Auto-refresh interval" title="Auto-refresh interval">
+        <option value="10">10s</option>
+        <option value="20">20s</option>
+        <option value="60">60s</option>
+        <option value="0">Off</option>
       </select>
-      <input id="orderSearchQ" class="input" type="text" placeholder="Order id, last name, address, or policy" autocomplete="off" maxlength="80">
-      <button class="btn ok" type="submit" id="btnOrderSearch">Search</button>
-      <button class="btn ghost" type="button" id="btnOrderClear">Clear</button>
-    </form>
-    <div id="orderSearchMeta" class="small"></div>
-    <div id="orderSearchResults" style="margin-top:8px"></div>
-  </section>
-  <section class="card">
-    <h2>Manual Contact Info</h2>
-    <form id="manualContactForm">
-      <div class="searchbar">
-        <input class="input" type="text" id="manualContactOrderId" placeholder="Order ID">
-        <button class="btn ok" type="submit" id="manualContactSave">Save Contact Info</button>
-      </div>
-      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(220px,100%),1fr));gap:8px;max-width:960px">
-        <div>
-          <label class="small muted">Alt phone</label>
-          <input class="input" type="text" id="manualContactPhone" placeholder="e.g. (330) 200-0000">
-        </div>
-        <div>
-          <label class="small muted">Email</label>
-          <input class="input" type="text" id="manualContactEmail" placeholder="e.g. info@propertymanager.com">
-        </div>
-        <div>
-          <label class="small muted">Preferred contact</label>
-          <input class="input" type="text" id="manualContactPreferred" placeholder="e.g. call, text, email">
-        </div>
-        <div style="grid-column:1/-1">
-          <label class="small muted">Notes (property manager / tenant info)</label>
-          <input class="input" type="text" id="manualContactNotes" placeholder="e.g. Property manager is ABC at 555-123-4567">
+      <button class="btn btn-sm btn-outline-secondary" id="btnTheme" title="Switch theme"><span id="themeIcon">☾</span> <span id="themeLabel">Dark</span></button>
+    </div>
+  </div>
+</nav>
+<main class="container-fluid app-main">
+  <div id="banner" class="alert alert-danger d-none" role="alert"></div>
+
+  <section class="row row-cols-2 row-cols-md-3 row-cols-lg-4 row-cols-xl-5 g-3 mb-3" id="stats"></section>
+
+  <section class="row g-3 mb-3">
+    <div class="col-12 col-lg-4">
+      <div class="card h-100">
+        <div class="card-body">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <h2 class="card-title h6 mb-0">Pipeline scheduled</h2>
+            <span class="small text-body-secondary">booked ÷ (booked + queue)</span>
+          </div>
+          <div id="pipelineChart" class="chart-wrap"></div>
+          <div id="pipelineLegend" class="mt-2 small"></div>
+          <div class="small text-body-secondary mt-2">Upcoming appointments compared with unscheduled NIIS orders reported by the latest automation run.</div>
         </div>
       </div>
-    </form>
-    <div id="manualContactResults" class="small muted"></div>
-    <div class="small muted">
-      <p>Enter contact information for an order to manually specify phone, email, and preferred contact method (overrides NIIS details).</p>
+    </div>
+    <div class="col-12 col-lg-8">
+      <div class="card h-100">
+        <div class="card-body">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <h2 class="card-title h6 mb-0">Activity — last 14 days</h2>
+            <div class="d-flex flex-wrap gap-3 small text-body-secondary">
+              <span class="d-inline-flex align-items-center gap-1"><span class="legend-dot" style="background:var(--chart-blue)"></span>Texts</span>
+              <span class="d-inline-flex align-items-center gap-1"><span class="legend-dot" style="background:var(--chart-green)"></span>Closed</span>
+              <span class="d-inline-flex align-items-center gap-1"><span class="legend-dot" style="background:var(--chart-purple)"></span>Replies</span>
+            </div>
+          </div>
+          <div id="activityTotals" class="d-flex flex-wrap gap-2 small mb-2"></div>
+          <div id="activityChart" class="chart-wrap"></div>
+        </div>
+      </div>
     </div>
   </section>
-  <section class="card">
-    <h2>Replies &amp; held conversations</h2>
-    <div id="replies"></div>
+
+  <section class="row g-3 mb-3">
+    <div class="col-12 col-lg-7">
+      <div class="card h-100">
+        <div class="card-body">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <h2 class="card-title h6 mb-0">Upcoming appointments by week</h2>
+            <span class="small text-body-secondary">week beginning Monday · next 6 weeks</span>
+          </div>
+          <div id="weeklyChart" class="chart-wrap"></div>
+        </div>
+      </div>
+    </div>
+    <div class="col-12 col-lg-5">
+      <div class="card h-100">
+        <div class="card-body">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <h2 class="card-title h6 mb-0">Reply outcomes</h2>
+            <span class="small text-body-secondary" id="replySummary"></span>
+          </div>
+          <div id="replyChart" class="mt-2"></div>
+        </div>
+      </div>
+    </div>
   </section>
-  <div class="grid two">
-    <section class="card">
-      <h2>Texts sent today</h2>
-      <div id="texted"></div>
-    </section>
-    <section class="card">
-      <h2>Pending attempt logs &amp; opt-outs</h2>
-      <div id="pending"></div>
-    </section>
-  </div>
-  <section class="card">
-    <details>
-      <summary>Recent automation log</summary>
-      <pre id="logs"></pre>
-    </details>
+
+  <section class="row g-3 mb-3">
+    <div class="col-12 col-xl-6">
+      <div class="card h-100">
+        <div class="card-body">
+          <h2 class="card-title h6 mb-3">Latest runs</h2>
+          <div id="runs"></div>
+        </div>
+      </div>
+    </div>
+    <div class="col-12 col-xl-6">
+      <div class="card h-100">
+        <div class="card-body">
+          <h2 class="card-title h6 mb-3">Upcoming appointments</h2>
+          <div id="appointments"></div>
+          <div class="batchbar mt-3 pt-3" id="batchBar">
+            <div class="row g-2 align-items-end">
+              <div class="col-6 col-md-3">
+                <label class="form-label small mb-1" for="batchDate">Appointments on</label>
+                <input class="form-control form-control-sm" type="date" id="batchDate">
+              </div>
+              <div class="col-3 col-md-2">
+                <label class="form-label small mb-1" for="batchFrom">From</label>
+                <input class="form-control form-control-sm" type="time" id="batchFrom" step="1800" value="09:00">
+              </div>
+              <div class="col-3 col-md-2">
+                <label class="form-label small mb-1" for="batchTo">To (exclusive)</label>
+                <input class="form-control form-control-sm" type="time" id="batchTo" step="1800" value="12:00">
+              </div>
+              <div class="col-12 col-md-5">
+                <button class="btn btn-sm btn-warning w-100" type="button" id="btnBatchMove" disabled>Ask these customers</button>
+              </div>
+            </div>
+            <div class="small text-body-secondary mt-2">Texts each customer in that window asking them to pick a new time (3 open Tue/Thu options). Nothing moves until they reply.</div>
+            <div id="batchPreview" class="small mt-2"></div>
+          </div>
+        </div>
+      </div>
+    </div>
   </section>
-  <section class="card">
-    <h2>Settings</h2>
-    <form id="settingsForm" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(min(280px,100%),1fr));gap:16px;max-width:960px">
-      <div>
-        <label class="small muted">Automation paused</label>
-        <select id="settingPaused" class="input">
-          <option value="false">Running</option>
-          <option value="true">Paused</option>
-        </select>
+
+  <section class="card mb-3 d-none" id="reschedCard">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-3">Reschedule requests</h2>
+      <div id="reschedRequests"></div>
+    </div>
+  </section>
+
+  <section class="card mb-3 d-none" id="humanIssuesCard">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-1">Human interventions</h2>
+      <div class="small text-body-secondary mb-3">Threads where a human (Matt/Trevor) already replied — the automation does not answer over them. Mark each as resolved once you've handled it.</div>
+      <div id="humanIssues"></div>
+    </div>
+  </section>
+
+  <section class="card mb-3 d-none" id="customerRepliesCard">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-1">Customer replies &amp; tapbacks needing human review</h2>
+      <div class="small text-body-secondary mb-3">Threads where the automation could not parse the reply automatically and needs a human to step in. Mark each as resolved once handled.</div>
+      <div id="customerReplies"></div>
+    </div>
+  </section>
+
+  <section class="card mb-3 d-none" id="voiceCard">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-1">Phone agent</h2>
+      <div class="small text-body-secondary mb-3">Inbound calls to the scheduling line are handled by the voice agent when nobody answers the human transfer, and new Google Voice voicemails can be called back automatically. Type a number below to have the same agent call them now.</div>
+      <form id="voiceCallForm" class="row g-2 align-items-center" style="max-width:640px">
+        <div class="col-12 col-sm">
+          <input id="voiceCallPhone" class="form-control form-control-sm" type="tel" inputmode="tel" placeholder="Phone number, e.g. (440) 555-1212" autocomplete="off" maxlength="20" aria-label="Phone number to call">
+        </div>
+        <div class="col-12 col-sm-auto">
+          <button class="btn btn-sm btn-success w-100" type="submit" id="btnVoiceCall">Call with agent</button>
+        </div>
+      </form>
+      <div id="voiceCallNotice" class="small text-body-secondary mt-2" style="display:none"></div>
+      <div id="voiceCallStatus" class="small mt-2"></div>
+      <div id="voiceCalls"></div>
+    </div>
+  </section>
+
+  <section class="card mb-3">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-2">NIIS order search</h2>
+      <form id="orderSearchForm" class="row g-2 align-items-center">
+        <div class="col-6 col-md-2">
+          <select id="orderSearchType" class="form-select form-select-sm" aria-label="Search by">
+            <option value="orderid">Order ID</option>
+            <option value="lastname">Last Name</option>
+            <option value="locationaddress">Address</option>
+            <option value="policy">Policy</option>
+          </select>
+        </div>
+        <div class="col-12 col-md">
+          <input id="orderSearchQ" class="form-control form-control-sm" type="text" placeholder="Order id, last name, address, or policy" autocomplete="off" maxlength="80">
+        </div>
+        <div class="col-12 col-md-auto d-flex gap-2">
+          <button class="btn btn-sm btn-success" type="submit" id="btnOrderSearch">Search</button>
+          <button class="btn btn-sm btn-outline-secondary" type="button" id="btnOrderClear">Clear</button>
+        </div>
+      </form>
+      <div id="orderSearchMeta" class="small text-body-secondary mt-2"></div>
+      <div id="orderSearchResults" class="mt-2"></div>
+    </div>
+  </section>
+
+  <section class="card mb-3">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-2">Manual Contact Info</h2>
+      <form id="manualContactForm">
+        <div class="row g-2">
+          <div class="col-12 col-md-4">
+            <label class="form-label small mb-1" for="manualContactOrderId">Order ID</label>
+            <div class="d-flex gap-2">
+              <input class="form-control form-control-sm" type="text" id="manualContactOrderId" placeholder="Order ID">
+              <button class="btn btn-sm btn-success text-nowrap" type="submit" id="manualContactSave">Save Contact Info</button>
+            </div>
+          </div>
+          <div class="col-12 col-md-4">
+            <label class="form-label small mb-1" for="manualContactPhone">Alt phone</label>
+            <input class="form-control form-control-sm" type="text" id="manualContactPhone" placeholder="e.g. (330) 200-0000">
+          </div>
+          <div class="col-12 col-md-4">
+            <label class="form-label small mb-1" for="manualContactEmail">Email</label>
+            <input class="form-control form-control-sm" type="text" id="manualContactEmail" placeholder="e.g. info@propertymanager.com">
+          </div>
+          <div class="col-12 col-md-4">
+            <label class="form-label small mb-1" for="manualContactPreferred">Preferred contact</label>
+            <input class="form-control form-control-sm" type="text" id="manualContactPreferred" placeholder="e.g. call, text, email">
+          </div>
+          <div class="col-12 col-md-8">
+            <label class="form-label small mb-1" for="manualContactNotes">Notes (property manager / tenant info)</label>
+            <input class="form-control form-control-sm" type="text" id="manualContactNotes" placeholder="e.g. Property manager is ABC at 555-123-4567">
+          </div>
+        </div>
+      </form>
+      <div id="manualContactResults" class="small mt-2"></div>
+      <p class="small text-body-secondary mt-2 mb-0">Enter contact information for an order to manually specify phone, email, and preferred contact method (overrides NIIS details).</p>
+    </div>
+  </section>
+
+  <section class="card mb-3">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-3">Replies &amp; held conversations</h2>
+      <div id="replies"></div>
+    </div>
+  </section>
+
+  <section class="row g-3 mb-3">
+    <div class="col-12 col-xl-6">
+      <div class="card h-100">
+        <div class="card-body">
+          <h2 class="card-title h6 mb-3">Texts sent today</h2>
+          <div id="texted"></div>
+        </div>
       </div>
-      <div>
-        <label class="small muted">Alerts</label>
-        <select id="settingAlerts" class="input">
-          <option value="false">On</option>
-          <option value="true">Off</option>
-        </select>
+    </div>
+    <div class="col-12 col-xl-6">
+      <div class="card h-100">
+        <div class="card-body">
+          <h2 class="card-title h6 mb-3">Pending attempt logs &amp; opt-outs</h2>
+          <div id="pending"></div>
+        </div>
       </div>
-      <div style="grid-column:1/-1">
-        <label class="small muted">Agenda phones (comma-separated, E.164 without +)</label>
-        <input id="settingAgendaPhones" class="input" type="text" placeholder="e.g. 15551234567,12165092893">
+    </div>
+  </section>
+
+  <section class="card mb-3">
+    <div class="card-body">
+      <div class="d-flex justify-content-between align-items-center gap-2">
+        <h2 class="card-title h6 mb-0">Automation log</h2>
+        <button class="btn btn-sm btn-outline-secondary" type="button" id="btnCopyLogs">Copy log</button>
       </div>
-      <div style="grid-column:1/-1">
-        <label class="small muted">Voice human number (rings first before agent, E.164 without +)</label>
-        <input id="settingVoiceHuman" class="input" type="text" placeholder="e.g. 14407240536">
-      </div>
-      <div>
-        <label class="small muted">Post-call GV SMS</label>
-        <select id="settingVoiceSms" class="input">
-          <option value="true">Enabled</option>
-          <option value="false">Disabled</option>
-        </select>
-      </div>
-      <div style="grid-column:1/-1">
-        <label class="small muted">Conflict exempt orders (comma-separated order/event IDs)</label>
-        <input id="settingConflictExempt" class="input" type="text" placeholder="e.g. 7480446,evt_abc123">
-      </div>
-      <div style="grid-column:1/-1;display:flex;gap:8px;align-items:end">
-        <button class="btn ok" type="submit" id="btnSettingsSave">Save settings</button>
-        <span id="settingsStatus" class="small"></span>
-      </div>
-    </form>
-    <div class="small muted" style="margin-top:8px">
-      Settings are stored in <code>state/settings.json</code> and take effect on the next automation run (no container restart needed). Env variables provide defaults when a setting is empty.
+      <details class="mt-2" id="logsDetails">
+        <summary>Recent automation output</summary>
+        <pre id="logs"></pre>
+      </details>
+    </div>
+  </section>
+
+  <section class="card mb-3">
+    <div class="card-body">
+      <h2 class="card-title h6 mb-1">Settings</h2>
+      <div class="small text-body-secondary mb-3">Stored in <code>state/settings.json</code> and applied on the next automation run (no container restart needed). Environment variables provide defaults when a setting is empty.</div>
+      <form id="settingsForm">
+        <div class="row g-3" style="max-width:1100px">
+          <div class="col-12 col-md-6 col-lg-4">
+            <label class="form-label small mb-1" for="settingPaused">Automation</label>
+            <select id="settingPaused" class="form-select form-select-sm">
+              <option value="false">Running</option>
+              <option value="true">Paused</option>
+            </select>
+          </div>
+          <div class="col-12 col-md-6 col-lg-4">
+            <label class="form-label small mb-1" for="settingAlerts">Alerts</label>
+            <select id="settingAlerts" class="form-select form-select-sm">
+              <option value="false">On</option>
+              <option value="true">Off</option>
+            </select>
+          </div>
+          <div class="col-12 col-md-6 col-lg-4">
+            <label class="form-label small mb-1" for="settingReminders">Appointment reminders</label>
+            <select id="settingReminders" class="form-select form-select-sm">
+              <option value="true">Enabled</option>
+              <option value="false">Disabled</option>
+            </select>
+          </div>
+          <div class="col-12 col-md-4">
+            <label class="form-label small mb-1" for="settingMaxTexts">Max texts per run</label>
+            <input id="settingMaxTexts" class="form-control form-control-sm" type="number" min="0" max="500" step="1" placeholder="40">
+          </div>
+          <div class="col-12 col-md-4">
+            <label class="form-label small mb-1" for="settingMaxCloses">Max close-outs per run</label>
+            <input id="settingMaxCloses" class="form-control form-control-sm" type="number" min="0" max="100" step="1" placeholder="1">
+          </div>
+          <div class="col-12 col-md-4">
+            <label class="form-label small mb-1" for="settingMaxReplyReads">Max replies per run</label>
+            <input id="settingMaxReplyReads" class="form-control form-control-sm" type="number" min="0" max="100" step="1" placeholder="5">
+          </div>
+          <div class="col-12 col-md-6 col-lg-4">
+            <label class="form-label small mb-1" for="settingVoiceSms">Post-call GV SMS</label>
+            <select id="settingVoiceSms" class="form-select form-select-sm">
+              <option value="true">Enabled</option>
+              <option value="false">Disabled</option>
+            </select>
+          </div>
+          <div class="col-12 col-lg-8">
+            <label class="form-label small mb-1" for="settingAgendaPhones">Agenda phones (comma-separated, E.164 without +)</label>
+            <input id="settingAgendaPhones" class="form-control form-control-sm" type="text" placeholder="e.g. 15551234567,12165092893">
+          </div>
+          <div class="col-12 col-lg-6">
+            <label class="form-label small mb-1" for="settingVoiceHuman">Voice human number (rings first before agent, E.164 without +)</label>
+            <input id="settingVoiceHuman" class="form-control form-control-sm" type="text" placeholder="e.g. 14407240536">
+          </div>
+          <div class="col-12 col-lg-6">
+            <label class="form-label small mb-1" for="settingConflictExempt">Conflict exempt orders (comma-separated order/event IDs)</label>
+            <input id="settingConflictExempt" class="form-control form-control-sm" type="text" placeholder="e.g. 7480446,evt_abc123">
+          </div>
+          <div class="col-12 d-flex flex-wrap align-items-center gap-2">
+            <button class="btn btn-sm btn-success" type="submit" id="btnSettingsSave">Save settings</button>
+            <span id="settingsStatus" class="small"></span>
+          </div>
+        </div>
+      </form>
     </div>
   </section>
 </main>
-<div class="modalwrap" id="rsModal" role="dialog" aria-modal="true" aria-labelledby="rsTitle">
-  <div class="modal">
-    <h2 id="rsTitle">Reschedule appointment</h2>
-    <div class="meta" id="rsMeta"></div>
-    <div class="preview">Text the customer asking them to pick a new time? They'll get <strong>3 open Tue/Thu options</strong> and reply with a number (or another time). The appointment does <strong>not</strong> move until they reply.</div>
-    <div class="hint">Offers honor the usual rules — Tue/Thu 9–5, 30-minute visit, at least 2 hours ahead, no same-day, and drive-time conflicts with nearby appointments. Skipped automatically (with a note here) if the customer opted out or a human already messaged them.</div>
-    <div id="rsError" class="err small" style="margin-top:8px"></div>
-    <div class="actions2">
-      <button class="btn ghost" type="button" id="rsCancel">Cancel</button>
-      <button class="btn ok" type="button" id="rsConfirm">Text customer options</button>
+
+<div class="modal fade" id="rsModal" tabindex="-1" aria-labelledby="rsTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title fs-5" id="rsTitle">Reschedule appointment</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="text-body-secondary small mb-3" id="rsMeta"></div>
+        <div class="small">Text the customer asking them to pick a new time? They'll get <strong>3 open Tue/Thu options</strong> and reply with a number (or another time). The appointment does <strong>not</strong> move until they reply.</div>
+        <div class="hint mt-2">Offers honor the usual rules — Tue/Thu 9–5, 30-minute visit, at least 2 hours ahead, no same-day, and drive-time conflicts with nearby appointments. Skipped automatically (with a note here) if the customer opted out or a human already messaged them.</div>
+        <div id="rsError" class="err small mt-2"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-sm btn-outline-secondary" type="button" id="rsCancel">Cancel</button>
+        <button class="btn btn-sm btn-success" type="button" id="rsConfirm">Text customer options</button>
+      </div>
     </div>
   </div>
 </div>
+
+<script src="/vendor/bootstrap.bundle.min.js"></script>
 <script>
 (function () {
   var summary = null;
   var loading = false;
+  var refreshTimer = null;
+  var refreshSec = 20;
+  var rsModalInst = null;
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -324,28 +522,225 @@
     if (d.length !== 10) return esc(p || '—');
     return '(' + d.slice(0, 3) + ') ' + d.slice(3, 6) + '-' + d.slice(6);
   }
+  function fmtDayShort(ds) {
+    var p = String(ds || '').split('-').map(Number);
+    if (p.length !== 3 || !isFinite(p[0]) || !isFinite(p[1]) || !isFinite(p[2])) return String(ds || '');
+    return p[1] + '/' + p[2];
+  }
   function actionBadge(action) {
     var map = {
-      booked: ['Booked', 'good'],
+      booked: ['Booked', 'success'],
       proposed: ['Times proposed', 'info'],
-      manual: ['Needs manual', 'warn'],
-      'booked-manual': ['Booked (manual follow-up)', 'warn'],
-      optout: ['Opted out', 'bad'],
-      error: ['Error', 'bad'],
-      'propose-failed': ['Text failed', 'bad']
+      rescheduled: ['Rescheduled', 'info'],
+      manual: ['Needs manual', 'warning'],
+      'booked-manual': ['Booked (manual follow-up)', 'warning'],
+      optout: ['Opted out', 'danger'],
+      error: ['Error', 'danger'],
+      'propose-failed': ['Text failed', 'danger']
     };
-    var v = map[action] || [action || 'Unknown', 'muted'];
-    return '<span class="badge ' + v[1] + '">' + esc(v[0]) + '</span>';
+    var v = map[action] || [action || 'Unknown', 'secondary'];
+    return '<span class="badge text-bg-' + v[1] + '">' + esc(v[0]) + '</span>';
+  }
+  function statusKeyToBootstrap(k) {
+    return { good: 'success', warn: 'warning', bad: 'danger', info: 'info', muted: 'secondary', purple: 'primary' }[k] || 'secondary';
+  }
+  function showBanner(msg, ok) {
+    var b = $('banner');
+    b.textContent = msg;
+    b.className = 'alert ' + (ok ? 'alert-success' : 'alert-danger');
+  }
+  function hideBanner() {
+    var b = $('banner');
+    if (b) b.classList.add('d-none');
+  }
+  function refreshLabel() {
+    return refreshSec > 0 ? refreshSec + 's' : 'off';
+  }
+  function applyTheme(theme, save) {
+    var t = (theme === 'light') ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-bs-theme', t);
+    if ($('themeIcon')) $('themeIcon').textContent = t === 'dark' ? '☾' : '☀';
+    if ($('themeLabel')) $('themeLabel').textContent = t === 'dark' ? 'Dark' : 'Light';
+    if ($('btnTheme')) $('btnTheme').title = 'Switch to ' + (t === 'dark' ? 'light' : 'dark') + ' mode';
+    if (save) {
+      try { localStorage.setItem('niis-theme', t); } catch (e) {}
+    }
+  }
+
+  /* ---------- Charts (inline SVG, theme-aware via CSS variables) ---------- */
+  function renderPipelineChart(s) {
+    var box = $('pipelineChart');
+    var legend = $('pipelineLegend');
+    var sc = s.scheduled || {};
+    var rate = (typeof sc.rate === 'number' && isFinite(sc.rate)) ? sc.rate : null;
+    if (rate == null) {
+      box.innerHTML = '<div class="text-body-secondary small py-5 text-center">Queue count is not available yet — it appears after the next automation report.</div>';
+      legend.innerHTML = '';
+      return;
+    }
+    var pct = Math.max(0, Math.min(100, rate));
+    var r = 54;
+    var circ = 2 * Math.PI * r;
+    var dash = (pct / 100) * circ;
+    var pctText = pct.toFixed(1).replace(/\.0$/, '') + '%';
+    box.innerHTML = '<svg viewBox="0 0 160 160" role="img" aria-label="' + esc(pctText + ' of the active pipeline is scheduled') + '">' +
+      '<circle class="chart-track" cx="80" cy="80" r="' + r + '" fill="none" stroke-width="16"></circle>' +
+      '<circle class="chart-donut" cx="80" cy="80" r="' + r + '" fill="none" stroke-width="16" stroke-linecap="round" stroke-dasharray="' + dash.toFixed(1) + ' ' + circ.toFixed(1) + '" transform="rotate(-90 80 80)"></circle>' +
+      '<text class="donut-main" x="80" y="83" text-anchor="middle">' + esc(pctText) + '</text>' +
+      '<text class="donut-sub" x="80" y="99" text-anchor="middle">scheduled</text>' +
+      '</svg>';
+    legend.innerHTML =
+      '<div class="d-flex justify-content-between align-items-center gap-2 py-1"><span class="d-inline-flex align-items-center gap-2"><span class="legend-dot" style="background:var(--chart-green)"></span>Scheduled appointments</span><strong>' + esc(sc.booked == null ? '—' : sc.booked) + '</strong></div>' +
+      '<div class="d-flex justify-content-between align-items-center gap-2 py-1"><span class="d-inline-flex align-items-center gap-2"><span class="legend-dot" style="background:var(--chart-track)"></span>Still in queue</span><strong>' + esc(sc.queue == null ? '—' : sc.queue) + '</strong></div>' +
+      (sc.activeTotal != null ? '<div class="d-flex justify-content-between align-items-center gap-2 border-top mt-1 pt-2 text-body-secondary"><span>Active pipeline</span><span>' + esc(sc.activeTotal) + '</span></div>' : '');
+  }
+
+  function renderActivityChart(s) {
+    var box = $('activityChart');
+    var totalsBox = $('activityTotals');
+    var data = Array.isArray(s.activityDaily) ? s.activityDaily : [];
+    if (!data.length) {
+      box.innerHTML = '<div class="empty small py-4 text-center">No activity data available.</div>';
+      totalsBox.innerHTML = '';
+      return;
+    }
+    var totals = { texts: 0, closed: 0, replies: 0 };
+    var maxVal = 0;
+    data.forEach(function (d) {
+      var tx = Number(d.texts) || 0, cl = Number(d.closed) || 0, rp = Number(d.replies) || 0;
+      totals.texts += tx; totals.closed += cl; totals.replies += rp;
+      maxVal = Math.max(maxVal, tx, cl, rp);
+    });
+    totalsBox.innerHTML =
+      '<span class="badge rounded-pill text-bg-secondary"><span class="legend-dot me-1" style="background:var(--chart-blue)"></span>Texts ' + totals.texts + '</span>' +
+      '<span class="badge rounded-pill text-bg-secondary"><span class="legend-dot me-1" style="background:var(--chart-green)"></span>Closed ' + totals.closed + '</span>' +
+      '<span class="badge rounded-pill text-bg-secondary"><span class="legend-dot me-1" style="background:var(--chart-purple)"></span>Replies ' + totals.replies + '</span>';
+    var W = 700, H = 240, L = 36, R = 10, T = 16, B = 30;
+    var plotW = W - L - R, plotH = H - T - B;
+    var max = Math.max(4, Math.ceil(maxVal / 4) * 4);
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Activity chart for the last 14 days">';
+    for (var t = 0; t <= 4; t++) {
+      var y = T + plotH - (plotH * t / 4);
+      svg += '<line class="chart-grid" x1="' + L + '" y1="' + y.toFixed(1) + '" x2="' + (W - R) + '" y2="' + y.toFixed(1) + '"></line>';
+      svg += '<text class="chart-axis-text" x="' + (L - 5) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end">' + Math.round(max * t / 4) + '</text>';
+    }
+    var groupW = plotW / data.length;
+    var barW = Math.max(3, Math.min(10, (groupW - 8) / 3));
+    data.forEach(function (d, i) {
+      var cx = L + i * groupW + groupW / 2;
+      var startX = cx - (3 * barW + 4) / 2;
+      var vals = [
+        { v: Number(d.texts) || 0, cls: 'bar-texts', label: 'Texts' },
+        { v: Number(d.closed) || 0, cls: 'bar-closed', label: 'Closed' },
+        { v: Number(d.replies) || 0, cls: 'bar-replies', label: 'Replies' }
+      ];
+      vals.forEach(function (b, j) {
+        var h = b.v / max * plotH;
+        var x = startX + j * (barW + 2);
+        var by = T + plotH - h;
+        svg += '<rect class="' + b.cls + '" x="' + x.toFixed(1) + '" y="' + by.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(0, h).toFixed(1) + '" rx="2"><title>' + esc(b.label + ' ' + d.date + ': ' + b.v) + '</title></rect>';
+      });
+      if (i % 2 === 0) {
+        svg += '<text class="chart-axis-text" x="' + cx.toFixed(1) + '" y="' + (H - 9) + '" text-anchor="middle">' + esc(fmtDayShort(d.date)) + '</text>';
+      }
+    });
+    if (!maxVal) {
+      svg += '<text class="chart-empty-text" x="' + (L + plotW / 2) + '" y="' + (T + plotH / 2) + '" text-anchor="middle">No texts, close-outs, or replies in the last 14 days.</text>';
+    }
+    svg += '</svg>';
+    box.innerHTML = svg;
+  }
+
+  function renderWeeklyChart(s) {
+    var box = $('weeklyChart');
+    var data = Array.isArray(s.appointmentsByWeek) ? s.appointmentsByWeek : [];
+    if (!data.length) {
+      box.innerHTML = '<div class="empty small py-4 text-center">No appointment schedule data.</div>';
+      return;
+    }
+    var maxVal = 0;
+    data.forEach(function (d) { maxVal = Math.max(maxVal, Number(d.count) || 0); });
+    var W = 700, H = 220, L = 36, R = 10, T = 20, B = 30;
+    var plotW = W - L - R, plotH = H - T - B;
+    var max = Math.max(4, Math.ceil(maxVal / 4) * 4);
+    var svg = '<svg viewBox="0 0 ' + W + ' ' + H + '" role="img" aria-label="Upcoming appointments by week">';
+    for (var t = 0; t <= 4; t++) {
+      var y = T + plotH - (plotH * t / 4);
+      svg += '<line class="chart-grid" x1="' + L + '" y1="' + y.toFixed(1) + '" x2="' + (W - R) + '" y2="' + y.toFixed(1) + '"></line>';
+      svg += '<text class="chart-axis-text" x="' + (L - 5) + '" y="' + (y + 3).toFixed(1) + '" text-anchor="end">' + Math.round(max * t / 4) + '</text>';
+    }
+    var groupW = plotW / data.length;
+    var barW = Math.min(52, Math.max(12, groupW * 0.5));
+    data.forEach(function (d, i) {
+      var count = Number(d.count) || 0;
+      var cx = L + i * groupW + groupW / 2;
+      var h = count / max * plotH;
+      var y = T + plotH - h;
+      svg += '<rect class="bar-booked" x="' + (cx - barW / 2).toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + barW.toFixed(1) + '" height="' + Math.max(0, h).toFixed(1) + '" rx="4"><title>' + esc('Week of ' + d.weekStart + ': ' + count) + '</title></rect>';
+      if (count > 0) svg += '<text class="chart-value-text" x="' + cx.toFixed(1) + '" y="' + (y - 5).toFixed(1) + '" text-anchor="middle">' + count + '</text>';
+      svg += '<text class="chart-axis-text" x="' + cx.toFixed(1) + '" y="' + (H - 9) + '" text-anchor="middle">' + esc(fmtDayShort(d.weekStart)) + '</text>';
+    });
+    if (!maxVal) {
+      svg += '<text class="chart-empty-text" x="' + (L + plotW / 2) + '" y="' + (T + plotH / 2) + '" text-anchor="middle">No upcoming appointments in the next 6 weeks.</text>';
+    }
+    svg += '</svg>';
+    box.innerHTML = svg;
+  }
+
+  function renderReplyOutcomes(s) {
+    var box = $('replyChart');
+    var map = s.replyActions || {};
+    var total = 0;
+    Object.keys(map).forEach(function (k) { total += Number(map[k]) || 0; });
+    if ($('replySummary')) $('replySummary').textContent = total ? (total + ' repl' + (total === 1 ? 'y' : 'ies')) : '';
+    if (!total) {
+      box.innerHTML = '<div class="empty small py-3">No replies recorded yet.</div>';
+      return;
+    }
+    var defs = [
+      ['booked', 'Booked', 'var(--chart-green)'],
+      ['proposed', 'Times proposed', 'var(--chart-blue)'],
+      ['rescheduled', 'Rescheduled', 'var(--chart-cyan)'],
+      ['manual', 'Needs manual', 'var(--chart-amber)'],
+      ['booked-manual', 'Booked (manual follow-up)', 'var(--chart-amber)'],
+      ['optout', 'Opted out', 'var(--chart-red)'],
+      ['error', 'Error', 'var(--chart-red)'],
+      ['propose-failed', 'Text failed', 'var(--chart-red)']
+    ];
+    var seen = {};
+    var rows = [];
+    defs.forEach(function (d) {
+      seen[d[0]] = true;
+      if (map[d[0]]) rows.push({ label: d[1], color: d[2], count: Number(map[d[0]]) || 0 });
+    });
+    Object.keys(map).forEach(function (k) {
+      if (!seen[k] && map[k]) rows.push({ label: k, color: 'var(--chart-purple)', count: Number(map[k]) || 0 });
+    });
+    var max = Math.max.apply(null, rows.map(function (r) { return r.count; })) || 1;
+    box.innerHTML = rows.map(function (r) {
+      var width = Math.round(r.count / max * 100);
+      var share = Math.round(r.count / total * 100);
+      return '<div class="mb-2"><div class="d-flex justify-content-between small mb-1"><span>' + esc(r.label) + '</span><span class="text-body-secondary">' + r.count + ' · ' + share + '%</span></div>' +
+        '<div class="progress" role="progressbar" aria-label="' + esc(r.label) + '" aria-valuenow="' + r.count + '" aria-valuemin="0" aria-valuemax="' + max + '" style="height:8px">' +
+        '<div class="progress-bar" style="width:' + width + '%;background:' + r.color + '"></div></div></div>';
+    }).join('');
+  }
+
+  function renderCharts(s) {
+    renderPipelineChart(s);
+    renderActivityChart(s);
+    renderWeeklyChart(s);
+    renderReplyOutcomes(s);
   }
 
   function render() {
     if (!summary) return;
     var s = summary;
-    $('clock').textContent = 'Today ' + s.today + ' · ' + s.hhmm + ' ET · updated ' + fmtTs(s.now) + ' · auto-refresh 20s';
+    $('clock').textContent = 'Today ' + s.today + ' · ' + s.hhmm + ' ET · updated ' + fmtTs(s.now) + ' · auto-refresh ' + refreshLabel();
 
     $('pills').innerHTML =
-      '<span class="pill ' + (s.paused ? 'warn' : 'good') + '">' + (s.paused ? 'Paused' : 'Running') + '</span>' +
-      '<span class="pill ' + (s.alertsOff ? 'muted' : 'good') + '">Alerts ' + (s.alertsOff ? 'off' : 'on') + '</span>';
+      '<span class="badge rounded-pill ' + (s.paused ? 'text-bg-warning' : 'text-bg-success') + '">' + (s.paused ? 'Paused' : 'Running') + '</span>' +
+      '<span class="badge rounded-pill ' + (s.alertsOff ? 'text-bg-secondary' : 'text-bg-success') + '">Alerts ' + (s.alertsOff ? 'off' : 'on') + '</span>';
 
     var chip = $('userChip');
     if (s.user) {
@@ -366,245 +761,264 @@
     $('btnAlertsOn').disabled = !s.alertsOff;
     $('btnAlertsOff').disabled = s.alertsOff;
 
-    var c = s.counts;
-    var coldRole = s.roles.cold || {};
-    var queue = coldRole.queueNow != null ? coldRole.queueNow : (coldRole.queueStart != null ? coldRole.queueStart : null);
+    var c = s.counts || {};
+    var coldRole = (s.roles && s.roles.cold) || {};
+    var replyRole = (s.roles && s.roles.reply) || {};
+    var queue = (s.queue != null) ? s.queue : (coldRole.queueNow != null ? coldRole.queueNow : (replyRole.queueNow != null ? replyRole.queueNow : null));
+    var sched = s.scheduled || {};
+    var schedRate = (typeof sched.rate === 'number' && isFinite(sched.rate)) ? sched.rate : null;
+    var schedLabel = schedRate == null ? '—' : (schedRate.toFixed(1).replace(/\.0$/, '') + '%');
     var stats = [
-      ['Queue', queue == null ? '—' : queue, 'unscheduled orders'],
-      ['Texts today', c.textedToday, 'cold outreach' + (c.voicemailsToday ? ' · ' + c.voicemailsToday + ' voicemail' : '')],
-      ['Appointments', c.appointmentsUpcoming, c.appointmentsToday + ' today'],
-      ['Appointments scheduled', c.appointmentsUpcoming / (c.appointmentsTotal || 1) * 100 + '%', 'of total upcoming appointments'],
-      ['Reminders today', c.remindersToday + ' / ' + c.appointmentsToday, 'day-of texts sent'],
-      ['Calls today', c.voiceCallsToday || 0, (c.voiceCallsTotal || 0) + ' recent calls'],
-      ['Needs attention', c.manualReplies, 'held replies'],
-      ['Booked via replies', c.bookedReplies, 'all time in state'],
-      ['Pending logs', c.pendingLogs, 'attempts to retry'],
-      ['Opt-outs', c.optOut, 'numbers']
+      {
+        label: 'Pipeline scheduled',
+        value: schedLabel,
+        hint: (sched.booked != null && sched.activeTotal != null) ? (sched.booked + ' booked / ' + sched.activeTotal + ' active') : 'booked vs queue',
+        progress: schedRate
+      },
+      { label: 'Queue', value: queue == null ? '—' : queue, hint: 'unscheduled NIIS orders' },
+      { label: 'Appointments', value: c.appointmentsUpcoming == null ? '—' : c.appointmentsUpcoming, hint: (c.appointmentsToday || 0) + ' today' },
+      { label: 'Texts today', value: c.textedToday == null ? '—' : c.textedToday, hint: 'cold outreach' + (c.textedTotal != null ? ' · ' + c.textedTotal + ' all time' : '') + (c.voicemailsToday ? ' · ' + c.voicemailsToday + ' voicemail' : '') },
+      { label: 'Needs attention', value: c.manualReplies == null ? '—' : c.manualReplies, hint: 'held replies' },
+      { label: 'Booked via replies', value: c.bookedReplies == null ? '—' : c.bookedReplies, hint: 'all time · ' + (c.replies || 0) + ' replies' },
+      { label: 'Reminders today', value: (c.remindersToday || 0) + ' / ' + (c.appointmentsToday || 0), hint: 'day-of texts sent' },
+      { label: 'Calls today', value: c.voiceCallsToday || 0, hint: (c.voiceCallsTotal || 0) + ' recent calls' },
+      { label: 'Pending logs', value: c.pendingLogs == null ? '—' : c.pendingLogs, hint: 'attempts to retry' },
+      { label: 'Opt-outs', value: c.optOut == null ? '—' : c.optOut, hint: 'numbers' }
     ];
     $('stats').innerHTML = stats.map(function (x) {
-      return '<div class="stat"><div class="label">' + esc(x[0]) + '</div><div class="value">' + esc(x[1]) + '</div><div class="hint">' + esc(x[2]) + '</div></div>';
+      var progress = '';
+      if (x.progress != null) {
+        var w = Math.max(0, Math.min(100, x.progress));
+        progress = '<div class="progress" role="progressbar" aria-label="Pipeline scheduled percentage" aria-valuenow="' + w + '" aria-valuemin="0" aria-valuemax="100"><div class="progress-bar bg-success" style="width:' + w + '%"></div></div>';
+      }
+      return '<div class="col"><div class="card h-100 stat-card"><div class="card-body p-3">' +
+        '<div class="stat-label">' + esc(x.label) + '</div>' +
+        '<div class="stat-value">' + esc(x.value) + '</div>' +
+        '<div class="stat-hint">' + esc(x.hint) + '</div>' + progress + '</div></div></div>';
     }).join('');
 
     /* Latest runs */
     var runHtml = ['cold', 'reply'].map(function (role) {
-      var r = s.roles[role] || {};
+      var r = (s.roles && s.roles[role]) || {};
       var title = role === 'cold' ? 'Cold texting + close-outs' : 'Replies + booking + reminders';
       var meta = [];
       if (r.lastRunAt) meta.push('last run ' + fmtTs(r.lastRunAt));
       if (r.durationSec != null) meta.push(r.durationSec + 's');
       var badge = r.lastRunAt
-        ? (r.ok ? '<span class="badge good">OK</span>' : '<span class="badge bad">Error</span>')
-        : '<span class="badge muted">No run yet</span>';
+        ? (r.ok ? '<span class="badge text-bg-success">OK</span>' : '<span class="badge text-bg-danger">Error</span>')
+        : '<span class="badge text-bg-secondary">No run yet</span>';
       if (r.reportAt && r.report && r.lastRunAt && r.reportAt !== r.lastRunAt) meta.push('report ' + fmtTs(r.reportAt));
       var body = '';
       if (r.error) body += '<div class="report err">' + esc(r.error) + '</div>';
-      if (r.report) body += '<div class="report" style="margin-top:8px">' + esc(r.report) + '</div>';
-      else if (!r.error) body += '<div class="small" style="margin-top:6px">No report yet for this role.</div>';
-      return '<div class="run"><div class="run-head"><span class="run-title">' + esc(title) + '</span>' + badge +
-        '<span class="run-meta">' + esc(meta.join(' · ')) + '</span></div>' + body + '</div>';
+      if (r.report) body += '<div class="report">' + esc(r.report) + '</div>';
+      else if (!r.error) body += '<div class="small text-body-secondary mt-1">No report yet for this role.</div>';
+      return '<div class="run"><div class="d-flex flex-wrap align-items-center gap-2 mb-1"><span class="fw-semibold">' + esc(title) + '</span>' + badge +
+        '<span class="small text-body-secondary">' + esc(meta.join(' · ')) + '</span></div>' + body + '</div>';
     }).join('');
     $('runs').innerHTML = runHtml;
 
     /* Appointments */
     if (s.calendar && s.calendar.error) {
-      $('appointments').innerHTML = '<div class="banner">Calendar error: ' + esc(s.calendar.error) + '</div>';
-    } else if (!s.appointments.length) {
-      $('appointments').innerHTML = '<div class="empty">No upcoming USAA inspection appointments on the calendar.</div>';
+      $('appointments').innerHTML = '<div class="alert alert-danger small py-2 mb-0">Calendar error: ' + esc(s.calendar.error) + '</div>';
+    } else if (!s.appointments || !s.appointments.length) {
+      $('appointments').innerHTML = '<div class="empty small">No upcoming USAA inspection appointments on the calendar.</div>';
     } else {
       var rows = s.appointments.map(function (a) {
         var cls = a.isToday ? ' class="today"' : '';
-        var when = esc(a.etDate) + '<div class="small">' + esc(a.etTime) + '</div>';
-        if (a.isToday) when = '<span class="badge info">Today</span> ' + when;
+        var when = esc(a.etDate) + '<div class="small text-body-secondary">' + esc(a.etTime) + '</div>';
+        if (a.isToday) when = '<span class="badge text-bg-info">Today</span> ' + when;
         var loc = esc(a.location || '—');
         var order = a.orderId ? '<span class="mono">' + esc(a.orderId) + '</span>' : '—';
         var rem;
-        if (a.reminderSent) rem = '<span class="badge good">Sent</span> <span class="small">' + fmtTs(a.reminderAt) + '</span>';
-        else if (a.isPast) rem = '<span class="badge muted">Past</span>';
-        else if (a.isToday) rem = '<span class="badge warn">Pending</span>';
-        else rem = '<span class="badge muted">Day of</span>';
+        if (a.reminderSent) rem = '<span class="badge text-bg-success">Sent</span> <span class="small text-body-secondary">' + fmtTs(a.reminderAt) + '</span>';
+        else if (a.isPast) rem = '<span class="badge text-bg-secondary">Past</span>';
+        else if (a.isToday) rem = '<span class="badge text-bg-warning">Pending</span>';
+        else rem = '<span class="badge text-bg-secondary">Day of</span>';
         var act;
-        if (a.isPast) act = '<span class="small muted">—</span>';
-        else if (a.id) act = '<button type="button" class="btn small warn btn-resched" data-order="' + esc(a.orderId || '') + '" data-event="' + esc(a.id) + '" data-loc="' + esc(a.location || '') + '" data-start="' + esc(a.start || '') + '" data-phone="' + esc(a.phone || '') + '" title="Ask the customer to pick a new time">Reschedule</button>';
-        else act = '<span class="small muted">—</span>';
-        return '<tr' + cls + '><td>' + when + '</td><td>' + order + '</td><td>' + loc + '</td><td>' + rem + '</td><td>' + act + '</td></tr>';
+        if (a.isPast) act = '<span class="small text-body-secondary">—</span>';
+        else if (a.id) act = '<button type="button" class="btn btn-sm btn-outline-warning btn-resched" data-order="' + esc(a.orderId || '') + '" data-event="' + esc(a.id) + '" data-loc="' + esc(a.location || '') + '" data-start="' + esc(a.start || '') + '" data-phone="' + esc(a.phone || '') + '" title="Ask the customer to pick a new time">Reschedule</button>';
+        else act = '<span class="small text-body-secondary">—</span>';
+        return '<tr' + cls + '><td class="text-nowrap">' + when + '</td><td>' + order + '</td><td>' + loc + '</td><td>' + rem + '</td><td class="text-end">' + act + '</td></tr>';
       }).join('');
-      $('appointments').innerHTML = '<table><thead><tr><th>When</th><th>Order</th><th>Address</th><th>Reminder</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
+      $('appointments').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>When</th><th>Order</th><th>Address</th><th>Reminder</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>';
     }
 
     /* Reschedule requests */
     var rreq = s.rescheduleRequests || [];
+    var rcard = $('reschedCard');
     if (rreq.length) {
-      $('reschedCard').style.display = '';
-      var rmap = { pending: ['Pending — runs next reply check', 'warn'], done: ['Done', 'good'], error: ['Failed', 'bad'] };
-      $('reschedRequests').innerHTML = '<table><thead><tr><th>Order / event</th><th>Kind</th><th>Status</th><th>Requested</th><th>Result</th></tr></thead><tbody>' +
+      rcard.classList.remove('d-none');
+      var rmap = { pending: ['Pending — runs next reply check', 'warning'], done: ['Done', 'success'], error: ['Failed', 'danger'] };
+      $('reschedRequests').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order / event</th><th>Kind</th><th>Status</th><th>Requested</th><th>Result</th></tr></thead><tbody>' +
         rreq.map(function (r) {
-          var st = rmap[r.status] || [r.status || '?', 'muted'];
+          var st = rmap[r.status] || [r.status || '?', 'secondary'];
           var who = r.orderId ? '<span class="mono">' + esc(r.orderId) + '</span>' : '<span class="small">calendar event</span>';
-          if (r.location) who += '<div class="small">' + esc(r.location) + '</div>';
+          if (r.location) who += '<div class="small text-body-secondary">' + esc(r.location) + '</div>';
           var kindLabel = (r.kind === 'move' ? 'exact move' : 'ask customer') + ' · ' + (r.source === 'batch' ? 'batch' : 'single');
-          return '<tr><td>' + who + '</td><td>' + esc(kindLabel) + (r.by ? '<div class="small">' + esc(r.by) + '</div>' : '') + '</td>' +
-            '<td><span class="badge ' + st[1] + '">' + esc(st[0]) + '</span></td>' +
-            '<td>' + fmtTs(r.requestedAt) + '</td><td>' + (r.message ? esc(r.message) : '<span class="small">—</span>') +
-            (r.finishedAt ? '<div class="small">' + fmtTs(r.finishedAt) + '</div>' : '') + '</td></tr>';
-        }).join('') + '</tbody></table>';
+          return '<tr><td>' + who + '</td><td>' + esc(kindLabel) + (r.by ? '<div class="small text-body-secondary">' + esc(r.by) + '</div>' : '') + '</td>' +
+            '<td><span class="badge text-bg-' + st[1] + '">' + esc(st[0]) + '</span></td>' +
+            '<td class="text-nowrap">' + fmtTs(r.requestedAt) + '</td><td>' + (r.message ? esc(r.message) : '<span class="small text-body-secondary">—</span>') +
+            (r.finishedAt ? '<div class="small text-body-secondary">' + fmtTs(r.finishedAt) + '</div>' : '') + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
     } else {
-      $('reschedCard').style.display = 'none';
+      rcard.classList.add('d-none');
     }
+
     /* Human interventions */
     var hreq = (s.humanIssues || []).filter(function (h) { return !h.resolved; });
+    var hcard = $('humanIssuesCard');
     if (hreq.length) {
-      $('humanIssuesCard').style.display = '';
-      $('humanIssues').innerHTML = '<table><thead><tr><th>Order</th><th>Human message</th><th>Status</th><th></th></tr></thead><tbody>' +
+      hcard.classList.remove('d-none');
+      $('humanIssues').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order</th><th>Human message</th><th>Status</th><th></th></tr></thead><tbody>' +
         hreq.map(function (h) {
           return '<tr><td class="mono">' + esc(h.orderId || 'unknown') + '</td><td>' + esc(h.text) + '</td>' +
-            '<td><span class="badge warn">Needs handling</span></td>' +
-            '<td><button type="button" class="btn small ok" data-issue="' + esc(h.id) + '">Mark resolved</button></td></tr>';
-        }).join('') + '</tbody></table>';
+            '<td><span class="badge text-bg-warning">Needs handling</span></td>' +
+            '<td class="text-end"><button type="button" class="btn btn-sm btn-outline-success" data-issue="' + esc(h.id) + '">Mark resolved</button></td></tr>';
+        }).join('') + '</tbody></table></div>';
     } else {
-      $('humanIssuesCard').style.display = 'none';
+      hcard.classList.add('d-none');
     }
-     
+
     /* Customer replies & tapbacks needing human review */
-    var creq = (s.customerReplies || []).filter(function (c) { return !c.resolved; });
+    var creq = (s.customerReplies || []).filter(function (c2) { return !c2.resolved; });
+    var ccard = $('customerRepliesCard');
     if (creq.length) {
-      $('customerRepliesCard').style.display = '';
-      $('customerReplies').innerHTML = '<table><thead><tr><th>Order</th><th>Customer message</th><th>Status</th><th></th></tr></thead><tbody>' +
-        creq.map(function (c) {
-          return '<tr><td class="mono">' + esc(c.orderId || 'unknown') + '</td><td>' + esc(c.text) + '</td>' +
-            '<td><span class="badge warn">Needs handling</span></td>' +
-            '<td><button type="button" class="btn small ok" data-issue="' + esc(c.id) + '">Mark resolved</button></td></tr>';
-        }).join('') + '</tbody></table>';
+      ccard.classList.remove('d-none');
+      $('customerReplies').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order</th><th>Customer message</th><th>Status</th><th></th></tr></thead><tbody>' +
+        creq.map(function (c2) {
+          return '<tr><td class="mono">' + esc(c2.orderId || 'unknown') + '</td><td>' + esc(c2.text) + '</td>' +
+            '<td><span class="badge text-bg-warning">Needs handling</span></td>' +
+            '<td class="text-end"><button type="button" class="btn btn-sm btn-outline-success" data-issue="' + esc(c2.id) + '">Mark resolved</button></td></tr>';
+        }).join('') + '</tbody></table></div>';
     } else {
-      $('customerRepliesCard').style.display = 'none';
+      ccard.classList.add('d-none');
     }
-    
-    updateBatchPreview();
 
     /* Phone agent calls */
     var vcalls = s.voiceCalls || [];
     var vcallCfg = s.voiceCall || {};
-    $('voiceCard').style.display = '';
+    $('voiceCard').classList.remove('d-none');
     $('voiceCallForm').style.display = vcallCfg.configured ? '' : 'none';
     $('voiceCallNotice').style.display = vcallCfg.configured ? 'none' : '';
     if (!vcallCfg.configured) {
       $('voiceCallNotice').textContent = 'Manual calling is not configured yet. Add TWILIO_ACCOUNT_SID, TWILIO_AUTH_TOKEN, TWILIO_FROM_NUMBER (or TWILIO_CALLER_ID), and VOICE_PUBLIC_URL to the web service environment.';
     }
     if (!vcalls.length) {
-      $('voiceCalls').innerHTML = '<div class="empty">No agent calls yet.</div>';
+      $('voiceCalls').innerHTML = '<div class="empty small mt-2">No agent calls yet.</div>';
     } else {
       var vcrows = vcalls.map(function (vc) {
         var status = vc.outcome || vc.status || vc.stage || '';
-        var badgeCls = /booked|texted|confirmed|completed/.test(status) ? 'good' :
-          /cancel|no-input|error|failed/.test(status) ? 'bad' : 'info';
+        var badgeCls = /booked|texted|confirmed|completed/.test(status) ? 'success' :
+          /cancel|no-input|error|failed/.test(status) ? 'danger' : 'info';
         var detail = [];
         if (vc.intent) detail.push('<div><strong>Intent:</strong> ' + esc(vc.intent) + '</div>');
         if (vc.address) detail.push('<div><strong>Address:</strong> ' + esc(vc.address) + '</div>');
         if (vc.availability) detail.push('<div><strong>Availability:</strong> ' + esc(vc.availability) + '</div>');
         if (vc.transcript && vc.transcript.length) {
           var last = vc.transcript[vc.transcript.length - 1];
-          if (last && last.said) detail.push('<div class="small muted">Last answer: ' + esc(String(last.said).slice(0, 180)) + '</div>');
+          if (last && last.said) detail.push('<div class="text-body-secondary">Last answer: ' + esc(String(last.said).slice(0, 180)) + '</div>');
         }
-        if (vc.smsQueued || vc.smsSent) detail.push('<div class="small">SMS queued from Google Voice</div>');
-        if (vc.booking && vc.booking.startMs) detail.push('<div class="small"><strong>Booked:</strong> ' + esc(fmtSlot(new Date(vc.booking.startMs).toISOString())) + (vc.orderId ? ' · order ' + esc(vc.orderId) : '') + '</div>');
-        return '<tr><td>' + fmtPhone(vc.from || '') + '</td><td>' + fmtTs(vc.at || vc.startedAt) + '</td><td>' +
-          '<span class="badge ' + badgeCls + '">' + esc(status || 'call') + '</span></td><td>' +
-          (detail.join('') || '<span class="small">—</span>') + '</td></tr>';
+        if (vc.smsQueued || vc.smsSent) detail.push('<div>SMS queued from Google Voice</div>');
+        if (vc.booking && vc.booking.startMs) detail.push('<div><strong>Booked:</strong> ' + esc(fmtSlot(new Date(vc.booking.startMs).toISOString())) + (vc.orderId ? ' · order ' + esc(vc.orderId) : '') + '</div>');
+        return '<tr><td>' + fmtPhone(vc.from || '') + '</td><td class="text-nowrap">' + fmtTs(vc.at || vc.startedAt) + '</td><td>' +
+          '<span class="badge text-bg-' + badgeCls + '">' + esc(status || 'call') + '</span></td><td class="small">' +
+          (detail.join('') || '<span class="text-body-secondary">—</span>') + '</td></tr>';
       }).join('');
-      $('voiceCalls').innerHTML = '<table style="margin-top:8px"><thead><tr><th>Caller</th><th>When</th><th>Outcome</th><th>Details</th></tr></thead><tbody>' + vcrows + '</tbody></table>';
+      $('voiceCalls').innerHTML = '<div class="table-responsive mt-2"><table class="table table-sm table-hover align-middle"><thead><tr><th>Caller</th><th>When</th><th>Outcome</th><th>Details</th></tr></thead><tbody>' + vcrows + '</tbody></table></div>';
     }
 
     /* Replies */
-    if (!s.replies.length) {
-      $('replies').innerHTML = '<div class="empty">No customer replies recorded yet.</div>';
+    if (!s.replies || !s.replies.length) {
+      $('replies').innerHTML = '<div class="empty small">No customer replies recorded yet.</div>';
     } else {
       var rrows = s.replies.map(function (r) {
-        var detail = '';
+        var detail = [];
         if (r.booked && r.booked.start) {
-          detail = '<div>Booked: <strong>' + esc(fmtSlot(r.booked.start)) + '</strong></div>';
-          if (r.textOk === false) detail += '<div class="err small">Confirmation text failed</div>';
+          detail.push('Booked: <strong>' + esc(fmtSlot(r.booked.start)) + '</strong>');
+          if (r.textOk === false) detail.push('<span class="err">Confirmation text failed</span>');
         } else if (r.slots && r.slots.length) {
-          detail = r.slots.map(function (x, i) { return '<div class="small">' + (i + 1) + ') ' + esc(fmtSlot(x)) + '</div>'; }).join('');
+          r.slots.forEach(function (x, i) { detail.push((i + 1) + ') ' + esc(fmtSlot(x))); });
         }
-        if (r.contactPhone) detail += '<div class="small">Alt contact: ' + fmtPhone(r.contactPhone) + '</div>';
-        if (r.contactEmail) detail += '<div class="small">Email: ' + esc(r.contactEmail) + '</div>';
-        if (r.err) detail += '<div class="err small">' + esc(r.err) + '</div>';
+        if (r.contactPhone) detail.push('Alt contact: ' + fmtPhone(r.contactPhone));
+        if (r.contactEmail) detail.push('Email: ' + esc(r.contactEmail));
+        if (r.err) detail.push('<span class="err">' + esc(r.err) + '</span>');
         return '<tr><td class="mono">' + esc(r.id) + '</td><td>' + actionBadge(r.action) + '</td><td>' +
-          (r.text ? '“' + esc(r.text) + '”' : '<span class="small">—</span>') + '</td><td>' +
-          fmtTs(r.at) + '</td><td>' + (detail || '<span class="small">—</span>') + '</td></tr>';
+          (r.text ? '“' + esc(r.text) + '”' : '<span class="small text-body-secondary">—</span>') + '</td><td class="text-nowrap">' +
+          fmtTs(r.at) + '</td><td>' + (detail.length ? detail.map(function (x) { return '<div class="small">' + x + '</div>'; }).join('') : '<span class="small text-body-secondary">—</span>') + '</td></tr>';
       }).join('');
-      $('replies').innerHTML = '<table><thead><tr><th>Order</th><th>Status</th><th>Customer message</th><th>Handled</th><th>Times / booking</th><th>Email</th></tr></thead><tbody>' + rrows + '</tbody></table>';
+      $('replies').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order</th><th>Status</th><th>Customer message</th><th>Handled</th><th>Booking / contact</th></tr></thead><tbody>' + rrows + '</tbody></table></div>';
     }
 
     /* Texts today */
-    if (!s.textedToday.length) {
-      $('texted').innerHTML = '<div class="empty">No cold texts sent today yet.</div>';
+    if (!s.textedToday || !s.textedToday.length) {
+      $('texted').innerHTML = '<div class="empty small">No cold texts sent today yet.</div>';
     } else {
       var trows = s.textedToday.map(function (t) {
-        return '<tr><td class="mono">' + esc(t.id) + '</td><td>' + fmtPhone(t.phone) + '</td><td>' + fmtTs(t.ts) + '</td></tr>';
+        return '<tr><td class="mono">' + esc(t.id) + '</td><td>' + fmtPhone(t.phone) + '</td><td class="text-nowrap">' + fmtTs(t.ts) + '</td></tr>';
       }).join('');
-      $('texted').innerHTML = '<table><thead><tr><th>Order</th><th>Phone</th><th>Sent</th></tr></thead><tbody>' + trows + '</tbody></table>';
+      $('texted').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>Order</th><th>Phone</th><th>Sent</th></tr></thead><tbody>' + trows + '</tbody></table></div>';
     }
     if (s.voicemails && s.voicemails.length) {
       var vrows = s.voicemails.map(function (v) {
-        return '<tr><td class="mono">' + esc(v.id) + '</td><td>' + fmtPhone(v.phone) + '</td><td>' + fmtTs(v.ts) + '</td></tr>';
+        return '<tr><td class="mono">' + esc(v.id) + '</td><td>' + fmtPhone(v.phone) + '</td><td class="text-nowrap">' + fmtTs(v.ts) + '</td></tr>';
       }).join('');
-      $('texted').innerHTML += '<h3 style="margin:14px 0 6px;font-size:13px;color:var(--muted);font-weight:600">Slybroadcast voicemails (recent)</h3>' +
-        '<table><thead><tr><th>Order</th><th>Phone</th><th>Sent</th></tr></thead><tbody>' + vrows + '</tbody></table>';
+      $('texted').innerHTML += '<h3 class="subhead mt-3 mb-2">Slybroadcast voicemails (recent)</h3><div class="table-responsive"><table class="table table-sm table-hover"><thead><tr><th>Order</th><th>Phone</th><th>Sent</th></tr></thead><tbody>' + vrows + '</tbody></table></div>';
     }
 
     /* Pending logs + opt-outs */
     var ph = '';
-    ph += '<h3 style="margin:0 0 6px;font-size:13px;color:var(--muted);font-weight:600">Pending attempt logs</h3>';
-    if (!s.pendingLogs.length) ph += '<div class="empty">None — all attempts logged.</div>';
+    ph += '<h3 class="subhead">Pending attempt logs</h3>';
+    if (!s.pendingLogs || !s.pendingLogs.length) ph += '<div class="empty small">None — all attempts logged.</div>';
     else {
       ph += s.pendingLogs.map(function (p) {
-        return '<div class="kv"><span class="mono">' + esc(p.id) + ' <span class="badge muted">' + esc(p.role) + '</span></span><span class="small">' + fmtTs(p.ts || p.date) + '</span></div>';
+        return '<div class="kv"><span class="mono">' + esc(p.id) + ' <span class="badge text-bg-secondary">' + esc(p.role) + '</span></span><span class="small text-body-secondary">' + fmtTs(p.ts || p.date) + '</span></div>';
       }).join('');
     }
-    ph += '<h3 style="margin:16px 0 6px;font-size:13px;color:var(--muted);font-weight:600">Opt-out numbers</h3>';
-    if (!s.optOut.length) ph += '<div class="empty">None.</div>';
+    ph += '<h3 class="subhead mt-3">Opt-out numbers</h3>';
+    if (!s.optOut || !s.optOut.length) ph += '<div class="empty small">None.</div>';
     else {
       ph += s.optOut.map(function (o) {
-        return '<div class="kv"><span>' + fmtPhone(o.key) + '</span><span class="small">' + esc(o.date || '') + '</span></div>';
+        return '<div class="kv"><span>' + fmtPhone(o.key) + '</span><span class="small text-body-secondary">' + esc(o.date || '') + '</span></div>';
       }).join('');
     }
     $('pending').innerHTML = ph;
 
     $('logs').textContent = (s.logs || []).join('\n') || 'No log lines yet.';
+
+    renderCharts(s);
+    updateBatchPreview();
   }
 
   function renderOrderResults(j) {
     if (!j.orders || !j.orders.length) {
       $('orderSearchMeta').textContent = '0 results for “' + j.query + '”.';
-      $('orderSearchResults').innerHTML = '<div class="empty">No matching NIIS orders.</div>';
+      $('orderSearchResults').innerHTML = '<div class="empty small">No matching NIIS orders.</div>';
       return;
     }
     var rows = j.orders.map(function (o) {
-      var status = '<span class="badge ' + esc(o.statusKey || 'muted') + '">' + esc(o.status || '') + '</span>';
-      if (o.appointment) status += '<div class="small">Appt: ' + esc(o.appointment) + '</div>';
+      var statusCls = statusKeyToBootstrap(o.statusKey);
+      var status = '<span class="badge text-bg-' + statusCls + '">' + esc(o.status || '') + '</span>';
+      if (o.appointment) status += '<div class="small text-body-secondary">Appt: ' + esc(o.appointment) + '</div>';
       var auto = [];
       if (o.automation) {
-        if (o.automation.bookedStart) auto.push('<span class="badge good">Booked</span> ' + esc(fmtSlot(o.automation.bookedStart)));
-        else if (o.automation.replyAction) auto.push('<span class="badge info">Reply: ' + esc(o.automation.replyAction) + '</span>');
-        if (o.automation.textedToday) auto.push('<span class="badge info">Texted today</span>');
-        else if (o.automation.lastTextDate) auto.push('<span class="small">Last text ' + esc(o.automation.lastTextDate) + '</span>');
+        if (o.automation.bookedStart) auto.push('<span class="badge text-bg-success">Booked</span> ' + esc(fmtSlot(o.automation.bookedStart)));
+        else if (o.automation.replyAction) auto.push('<span class="badge text-bg-info">Reply: ' + esc(o.automation.replyAction) + '</span>');
+        if (o.automation.textedToday) auto.push('<span class="badge text-bg-info">Texted today</span>');
+        else if (o.automation.lastTextDate) auto.push('<span class="small text-body-secondary">Last text ' + esc(o.automation.lastTextDate) + '</span>');
         if (o.automation.replyText) auto.push('<div class="small">“' + esc(o.automation.replyText) + '”</div>');
       }
       var deferred = o.automation && o.automation.deferredUntil ? (o.automation.deferredUntil.until ? (o.automation.deferredUntil.date || '') : null) : null;
       return '<tr><td class="mono">' + esc(o.id) + '</td><td>' + esc(o.name || '—') +
-        '<div class="small">' + esc(o.policy || '') + '</div></td><td>' + esc(o.address || '—') +
-        '<div class="small">' + esc(o.city || '') + '</div></td><td>' + esc(o.dueDate || '—') +
-        '<div class="small">' + esc(o.daysActive ? o.daysActive + ' days' : '') + (o.report ? ' ' + esc(o.report) : '') + '</div></td><td>' +
-        status + '</td><td>' + (auto.length ? auto.join(' ') : '<span class="small">—</span>') + '</td>' +
-        (deferred ? '<td><span class="badge warn">Deferred</span> ' + esc(deferred) + '</td>' :
-         '<td></td>') +
-        '<td>' + (deferred
-          ? ''
-          : '<button class="btn tiny ok" data-order="' + esc(o.id) + '" data-action="defer">Defer</button>') + '</td>' +
+        '<div class="small text-body-secondary">' + esc(o.policy || '') + '</div></td><td>' + esc(o.address || '—') +
+        '<div class="small text-body-secondary">' + esc(o.city || '') + '</div></td><td class="text-nowrap">' + esc(o.dueDate || '—') +
+        '<div class="small text-body-secondary">' + esc(o.daysActive ? o.daysActive + ' days' : '') + (o.report ? ' ' + esc(o.report) : '') + '</div></td><td>' +
+        status + '</td><td>' + (auto.length ? auto.join(' ') : '<span class="small text-body-secondary">—</span>') + '</td>' +
+        (deferred ? '<td><span class="badge text-bg-warning">Deferred</span> ' + esc(deferred) + '</td>' : '<td></td>') +
+        '<td class="text-end">' + (deferred ? '' : '<button class="btn btn-sm btn-outline-success" data-order="' + esc(o.id) + '" data-action="defer">Defer</button>') + '</td>' +
         '</tr>';
     }).join('');
     $('orderSearchMeta').textContent = j.total + ' result' + (j.total === 1 ? '' : 's') + (j.cached ? ' · cached' : '') + ' · ' + fmtTs(j.searchedAt);
-    $('orderSearchResults').innerHTML = '<table><thead><tr><th>Order</th><th>Name / Policy</th><th>Address</th><th>Due</th><th>NIIS status</th><th>Automation</th><th>Deferred</th><th></th></tr></thead><tbody>' + rows + '</tbody></table>';
+    $('orderSearchResults').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order</th><th>Name / Policy</th><th>Address</th><th>Due</th><th>NIIS status</th><th>Automation</th><th>Deferred</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>';
   }
 
   async function runOrderSearch(fresh) {
@@ -612,7 +1026,7 @@
     var type = $('orderSearchType').value;
     if (!q) {
       $('orderSearchMeta').textContent = '';
-      $('orderSearchResults').innerHTML = '<div class="empty">Enter an order id, last name, address, or policy to search NIIS.</div>';
+      $('orderSearchResults').innerHTML = '<div class="empty small">Enter an order id, last name, address, or policy to search NIIS.</div>';
       return;
     }
     $('btnOrderSearch').disabled = true;
@@ -643,12 +1057,10 @@
       if (!r.ok) throw new Error('HTTP ' + r.status);
       summary = await r.json();
       try { sessionStorage.removeItem('niis_login_redirect'); } catch (e) {}
-      $('banner').classList.add('hidden');
+      hideBanner();
       render();
     } catch (e) {
-      var b = $('banner');
-      b.textContent = 'Could not load dashboard: ' + (e && e.message ? e.message : e);
-      b.classList.remove('hidden');
+      showBanner('Could not load dashboard: ' + (e && e.message ? e.message : e), false);
     } finally {
       loading = false;
     }
@@ -666,18 +1078,65 @@
       await load();
       loadSettings();
     } catch (e) {
-      var b = $('banner');
-      b.textContent = 'Action failed: ' + (e && e.message ? e.message : e);
-      b.classList.remove('hidden');
+      showBanner('Action failed: ' + (e && e.message ? e.message : e), false);
     }
   }
 
+  function setRefresh(sec, save) {
+    refreshSec = sec;
+    if (refreshTimer) { clearInterval(refreshTimer); refreshTimer = null; }
+    if (sec > 0) refreshTimer = setInterval(load, sec * 1000);
+    if (save) { try { localStorage.setItem('niis-refresh', String(sec)); } catch (e) {} }
+  }
+  function initRefresh() {
+    var raw = null;
+    try { raw = localStorage.getItem('niis-refresh'); } catch (e) {}
+    var stored = (raw === null || raw === '') ? 20 : Number(raw);
+    if ([10, 20, 60, 0].indexOf(stored) === -1) stored = 20;
+    $('refreshRate').value = String(stored);
+    setRefresh(stored, false);
+  }
+
+  /* ---------- Navbar + theme + log controls ---------- */
   $('btnPause').addEventListener('click', function () { control('pause'); });
   $('btnResume').addEventListener('click', function () { control('resume'); });
   $('btnAlertsOn').addEventListener('click', function () { control('alerts-on'); });
   $('btnAlertsOff').addEventListener('click', function () { control('alerts-off'); });
   $('btnRefresh').addEventListener('click', load);
   $('btnLogout').addEventListener('click', function () { window.location.href = '/auth/logout'; });
+  $('btnTheme').addEventListener('click', function () {
+    var cur = document.documentElement.getAttribute('data-bs-theme') === 'light' ? 'light' : 'dark';
+    applyTheme(cur === 'light' ? 'dark' : 'light', true);
+  });
+  $('refreshRate').addEventListener('change', function () {
+    var v = Number($('refreshRate').value);
+    if (!isFinite(v)) v = 20;
+    setRefresh(v, true);
+    if (summary) render();
+  });
+  $('btnCopyLogs').addEventListener('click', async function () {
+    var text = $('logs').textContent || '';
+    var btn = $('btnCopyLogs');
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand('copy');
+        document.body.removeChild(ta);
+      }
+      btn.textContent = 'Copied';
+      setTimeout(function () { btn.textContent = 'Copy log'; }, 1500);
+    } catch (e) {
+      showBanner('Could not copy log: ' + (e && e.message ? e.message : e), false);
+    }
+  });
+
   document.addEventListener('click', function (ev) {
     var b = ev.target && ev.target.closest ? ev.target.closest('[data-issue]') : null;
     if (b) resolveIssue(b.getAttribute('data-issue'));
@@ -704,6 +1163,7 @@
       }).catch(function (e) { showBanner('Error: ' + (e && e.message ? e.message : e), false); });
     }
   });
+
   $('voiceCallForm').addEventListener('submit', async function (ev) {
     ev.preventDefault();
     var phone = $('voiceCallPhone').value.trim();
@@ -716,9 +1176,9 @@
     try {
       var j = await postJson('/api/voice/call', { phone: phone });
       $('voiceCallPhone').value = '';
-      $('voiceCallStatus').innerHTML = '<span class="badge good">Calling</span> ' + esc(j.display || phone) +
+      $('voiceCallStatus').innerHTML = '<span class="badge text-bg-success">Calling</span> ' + esc(j.display || phone) +
         (j.callerId ? ' from ' + fmtPhone(j.callerId) : '') +
-        (j.callerIdFallback ? ' <span class="badge warn">caller ID fallback</span>' : '') +
+        (j.callerIdFallback ? ' <span class="badge text-bg-warning">caller ID fallback</span>' : '') +
         '. The agent takes over when they answer; watch the call list below.';
       showBanner('Agent is calling ' + (j.display || phone) + '. Watch Phone agent for the transcript and outcome.', true);
       await load();
@@ -735,14 +1195,10 @@
     $('orderSearchMeta').textContent = '';
     $('orderSearchResults').innerHTML = '';
   });
+
   /* ---------- Reschedule (single + batch by date/time range) ---------- */
   var currentRs = null;
 
-  function showBanner(msg, ok) {
-    var b = $('banner');
-    b.textContent = msg;
-    b.className = 'banner' + (ok ? ' ok' : '');
-  }
   function etWall(ms) {
     var parts = new Intl.DateTimeFormat('en-US', {
       timeZone: 'America/New_York', weekday: 'short', year: 'numeric', month: '2-digit',
@@ -785,11 +1241,20 @@
       (startIso ? '<br>Currently: <strong>' + esc(fmtSlot(startIso)) + '</strong>' : '');
     $('rsError').textContent = '';
     $('rsConfirm').disabled = false;
-    $('rsModal').classList.add('show');
-    try { $('rsConfirm').focus(); } catch (e) {}
+    if (rsModalInst) {
+      rsModalInst.show();
+    } else {
+      $('rsModal').classList.add('show');
+      $('rsModal').style.display = 'block';
+      try { $('rsConfirm').focus(); } catch (e) {}
+    }
   }
   function closeReschedule() {
-    $('rsModal').classList.remove('show');
+    if (rsModalInst) rsModalInst.hide();
+    else {
+      $('rsModal').classList.remove('show');
+      $('rsModal').style.display = 'none';
+    }
     currentRs = null;
   }
 
@@ -871,7 +1336,7 @@
     var r = batchMatches();
     if (r.err) { box.innerHTML = '<span class="err">' + esc(r.err) + '</span>'; $('btnBatchMove').disabled = true; return; }
     if (!r.matches.length) {
-      box.innerHTML = 'No upcoming appointments in that window.';
+      box.innerHTML = '<span class="text-body-secondary">No upcoming appointments in that window.</span>';
       $('btnBatchMove').disabled = true;
       return;
     }
@@ -879,8 +1344,8 @@
     var lines = r.matches.slice(0, 8).map(function (a) {
       return '<div>' + apptLabel(a) + ': ' + esc(fmtSlot(a.start)) + (a.phone ? ' · ' + esc(a.phone) : '') + ' — will be asked to pick a new time</div>';
     });
-    if (r.matches.length > 8) lines.push('<div class="small">and ' + (r.matches.length - 8) + ' more…</div>');
-    box.innerHTML = '<strong>Will text ' + r.matches.length + ' customer(s)</strong> asking each to pick a new time (3 open Tue/Thu options each). Appointments stay put until they reply:<div style="margin-top:4px">' + lines.join('') + '</div>';
+    if (r.matches.length > 8) lines.push('<div class="text-body-secondary">and ' + (r.matches.length - 8) + ' more…</div>');
+    box.innerHTML = '<strong>Will text ' + r.matches.length + ' customer(s)</strong> asking each to pick a new time (3 open Tue/Thu options each). Appointments stay put until they reply:<div class="mt-1">' + lines.join('') + '</div>';
   }
   async function submitBatch() {
     var r = batchMatches();
@@ -900,14 +1365,18 @@
     }
   }
 
+  rsModalInst = (window.bootstrap && window.bootstrap.Modal) ? new window.bootstrap.Modal($('rsModal')) : null;
+  if (rsModalInst) {
+    $('rsModal').addEventListener('shown.bs.modal', function () {
+      try { $('rsConfirm').focus(); } catch (e) {}
+    });
+  }
   $('appointments').addEventListener('click', function (ev) {
     var b = ev.target && ev.target.closest ? ev.target.closest('.btn-resched') : null;
     if (b) openReschedule(b);
   });
   $('rsCancel').addEventListener('click', closeReschedule);
   $('rsConfirm').addEventListener('click', submitReschedule);
-  $('rsModal').addEventListener('click', function (ev) { if (ev.target === $('rsModal')) closeReschedule(); });
-  document.addEventListener('keydown', function (ev) { if (ev.key === 'Escape') closeReschedule(); });
   ['batchDate', 'batchFrom', 'batchTo'].forEach(function (id) {
     $(id).addEventListener('input', updateBatchPreview);
   });
@@ -937,6 +1406,7 @@
         });
         var j = await r.json();
         if (!r.ok || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+        $('manualContactResults').className = 'small mt-2 ok-text';
         $('manualContactResults').textContent = 'Contact info saved for order ' + orderId + '.';
       } catch (e) {
         showBanner('Failed: ' + (e && e.message ? e.message : e), false);
@@ -947,11 +1417,31 @@
   /* ---------- Settings form handling ---------- */
   var settingPaused = $('settingPaused');
   var settingAlerts = $('settingAlerts');
+  var settingReminders = $('settingReminders');
+  var settingMaxTexts = $('settingMaxTexts');
+  var settingMaxCloses = $('settingMaxCloses');
+  var settingMaxReplyReads = $('settingMaxReplyReads');
   var settingAgendaPhones = $('settingAgendaPhones');
   var settingVoiceHuman = $('settingVoiceHuman');
   var settingVoiceSms = $('settingVoiceSms');
   var settingConflictExempt = $('settingConflictExempt');
   var settingsStatus = $('settingsStatus');
+
+  function applySettings(s) {
+    if (!settingPaused || !settingAlerts) return;
+    settingPaused.value = (s.paused !== undefined) ? String(!!s.paused) : 'false';
+    settingAlerts.value = (s.alertsOff !== undefined) ? String(!!s.alertsOff) : 'false';
+    settingAgendaPhones.value = s.agendaPhones || '';
+    settingVoiceHuman.value = s.voiceHumanNumber || '';
+    settingVoiceSms.value = (s.voiceSmsLink !== undefined && s.voiceSmsLink !== null)
+      ? (s.voiceSmsLink === false || s.voiceSmsLink === 'false' || s.voiceSmsLink === '0' ? 'false' : 'true')
+      : 'true';
+    settingConflictExempt.value = s.conflictExemptOrders || '';
+    settingMaxTexts.value = (s.maxTexts !== undefined && s.maxTexts !== null) ? s.maxTexts : '';
+    settingMaxCloses.value = (s.maxCloses !== undefined && s.maxCloses !== null) ? s.maxCloses : '';
+    settingMaxReplyReads.value = (s.maxReplyReads !== undefined && s.maxReplyReads !== null) ? s.maxReplyReads : '';
+    settingReminders.value = (s.remindersEnabled === false || s.remindersEnabled === 'false' || s.remindersEnabled === 0 || s.remindersEnabled === '0') ? 'false' : 'true';
+  }
 
   async function loadSettings() {
     if (!settingPaused || !settingAlerts) return;
@@ -960,15 +1450,7 @@
       if (!r.ok) return;
       var data = await r.json();
       if (!data || !data.ok || !data.settings) return;
-      var s = data.settings;
-      settingPaused.value = (s.paused !== undefined) ? String(!!s.paused) : 'false';
-      settingAlerts.value = (s.alertsOff !== undefined) ? String(!!s.alertsOff) : 'false';
-      settingAgendaPhones.value = s.agendaPhones || '';
-      settingVoiceHuman.value = s.voiceHumanNumber || '';
-      settingVoiceSms.value = (s.voiceSmsLink !== undefined && s.voiceSmsLink !== null)
-        ? (s.voiceSmsLink === false || s.voiceSmsLink === 'false' || s.voiceSmsLink === '0' ? 'false' : 'true')
-        : 'true';
-      settingConflictExempt.value = s.conflictExemptOrders || '';
+      applySettings(data.settings);
     } catch (e) {
       console.error('Failed to load settings:', e);
     }
@@ -976,36 +1458,68 @@
 
   async function saveSettings() {
     if (!settingPaused || !settingAlerts) return;
-    var payload = {
-      paused: settingPaused.value === 'true',
-      alertsOff: settingAlerts.value === 'true',
-      agendaPhones: settingAgendaPhones.value,
-      voiceHumanNumber: settingVoiceHuman.value,
-      voiceSmsLink: settingVoiceSms.value === 'true',
-      conflictExemptOrders: settingConflictExempt.value
-    };
+    var payload;
+    try {
+      payload = {
+        paused: settingPaused.value === 'true',
+        alertsOff: settingAlerts.value === 'true',
+        agendaPhones: settingAgendaPhones.value,
+        voiceHumanNumber: settingVoiceHuman.value,
+        voiceSmsLink: settingVoiceSms.value === 'true',
+        conflictExemptOrders: settingConflictExempt.value,
+        remindersEnabled: settingReminders.value === 'true'
+      };
+      [
+        ['maxTexts', 'Max texts per run', 0, 500, settingMaxTexts],
+        ['maxCloses', 'Max close-outs per run', 0, 100, settingMaxCloses],
+        ['maxReplyReads', 'Max replies per run', 0, 100, settingMaxReplyReads]
+      ].forEach(function (f) {
+        var raw = String(f[4].value || '').trim();
+        if (raw === '') { payload[f[0]] = ''; return; }
+        var n = Number(raw);
+        if (!isFinite(n) || n < f[2] || n > f[3]) throw new Error(f[1] + ' must be between ' + f[2] + ' and ' + f[3] + '.');
+        payload[f[0]] = Math.floor(n);
+      });
+    } catch (e) {
+      if (settingsStatus) {
+        settingsStatus.className = 'small err';
+        settingsStatus.textContent = e && e.message ? e.message : String(e);
+      }
+      return;
+    }
     try {
       var r = await fetch('/api/settings', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      var j = await r.json();
+      var j = {};
+      try { j = await r.json(); } catch (e2) {}
+      if (!r.ok || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
       if (settingsStatus) {
-        settingsStatus.textContent = j && j.ok ? 'Saved' : 'Save failed: ' + ((j && j.error) || 'unknown');
-        setTimeout(function () { if (settingsStatus) settingsStatus.textContent = ''; }, 4000);
+        settingsStatus.className = 'small ok-text';
+        settingsStatus.textContent = 'Saved';
+        settingsStatus._tok = (settingsStatus._tok || 0) + 1;
+        var tok = settingsStatus._tok;
+        setTimeout(function () {
+          if (settingsStatus && settingsStatus._tok === tok) settingsStatus.textContent = '';
+        }, 4000);
       }
-      if (j && j.ok) await load();
+      if (j.settings) applySettings(j.settings);
+      await load();
     } catch (e) {
-      if (settingsStatus) settingsStatus.textContent = 'Error: ' + (e && e.message ? e.message : e);
+      if (settingsStatus) {
+        settingsStatus.className = 'small err';
+        settingsStatus.textContent = 'Error: ' + (e && e.message ? e.message : e);
+      }
     }
   }
 
   if (settingPaused && settingAlerts) {
-    ['settingPaused', 'settingAlerts', 'settingVoiceSms'].forEach(function (id) {
+    ['settingPaused', 'settingAlerts', 'settingVoiceSms', 'settingReminders'].forEach(function (id) {
       $(id).addEventListener('change', saveSettings);
     });
-    ['settingAgendaPhones', 'settingVoiceHuman', 'settingConflictExempt'].forEach(function (id) {
+    ['settingAgendaPhones', 'settingVoiceHuman', 'settingConflictExempt', 'settingMaxTexts', 'settingMaxCloses', 'settingMaxReplyReads'].forEach(function (id) {
       $(id).addEventListener('change', saveSettings);
     });
     var settingsForm = $('settingsForm');
@@ -1015,11 +1529,12 @@
         saveSettings();
       });
     }
-    loadSettings();
   }
 
+  applyTheme(document.documentElement.getAttribute('data-bs-theme') || 'dark', false);
+  initRefresh();
+  loadSettings();
   load();
-  setInterval(load, 20000);
 })();
 </script>
 </body>

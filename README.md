@@ -100,8 +100,14 @@ reminder texts.
   calendar-link appointments work too, with or without an order id.
   Shows queue/last run reports,
   today's texts, replies, offered/booked times, upcoming calendar appointments with
-  addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/
-  resume the automation and toggle alerts. Includes a live **NIIS order search** (by order
+  addresses, reminder status, pending logs, opt-outs, and recent log lines. The UI uses
+  locally vendored **Bootstrap 5** (`vendor/`, no CDN) with a **dark/light theme toggle**
+  (persisted in `localStorage`, defaults to the system preference), KPI cards, and
+  theme-aware **charts**: pipeline scheduled percentage (`upcoming appointments ÷
+  (upcoming + queue from the latest report)`), 14-day activity (texts / close-outs /
+  replies), upcoming appointments by week, and reply outcomes. Auto-refresh is
+  selectable (10s / 20s / 60s / off) and the automation log has a Copy button. Buttons
+  pause/resume the automation and toggle alerts. Includes a live **NIIS order search** (by order
   id, last name, address, or policy; direct HTTP login session) with NIIS status,
   appointment time, and automation history. A **Customer replies & tapbacks needing human review**
   card lists manual replies that need attention with **Mark resolved** buttons, and
@@ -167,12 +173,16 @@ runtime settings without editing `.env` or restarting containers:
 |---------|---------|
 | **Automation paused** | Pause / resume the automation (also via pause/resume buttons) |
 | **Alerts** | Turn Telegram alerts on or off |
+| **Appointment reminders** | Enable / disable day-of reminder texts (`remindersEnabled`, default on) |
+| **Max texts per run** | Cap cold texts per run (default 40; clear the field to reset to the default) |
+| **Max close-outs per run** | Cap cold close-outs per run (default 1) |
+| **Max replies per run** | Cap reply reads per run (default 5) |
 | **Agenda phones** | Comma-separated GV numbers for the morning agenda (overrides `AGENDA_PHONE`) |
 | **Voice human number** | Number to ring first before the voice agent (overrides `VOICE_HUMAN_NUMBER`) |
 | **Post-call GV SMS** | Enable / disable Google Voice SMS after agent calls (overrides `VOICE_SMS_LINK`) |
 | **Conflict exempt orders** | Comma-separated order/event IDs skipped by the conflict scanner (overrides `CONFLICT_EXEMPT_ORDERS`) |
 
-Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Web UI changes made while a reply run is in flight (pause/alerts, deferrals, resolved items, reschedule requests) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders? }`).
+Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Numeric fields (`maxTexts`, `maxCloses`, `maxReplyReads`) sent as an empty string reset that stored override to its default. Web UI changes made while a reply run is in flight (pause/alerts, deferrals, resolved items, reschedule requests) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled? }`).
 
 Also note: when a human message is detected in a Google Voice thread (after the automation's last template message), the thread is recorded as human-handled and a Telegram alert is sent — the order is **not** auto-flagged into hard manual hold state; you decide via `/resolve`, `/close`, or `/reply`.
 
@@ -185,8 +195,9 @@ Also note: when a human message is detected in a Google Voice thread (after the 
   substitutes `.env` values in memory only.
 - `shim.js` — Playwright-backed implementation of the `tools.browser.*` API used by the
   automation source.
-- `web.js` + `web_ui.html` + `voice.js` — password-protected dashboard server and UI
-  (summary, controls, NIIS order search, recent phone-agent calls)
+- `web.js` + `web_ui.html` + `voice.js` + `vendor/` — password-protected dashboard server
+  and Bootstrap 5 UI (summary metrics/charts, controls, settings, NIIS order search,
+  recent phone-agent calls; Bootstrap CSS/JS is served locally from `/vendor/*`)
   plus Twilio voice webhooks at `/voice/*` for the inbound phone agent.
 - `.github/workflows/docker.yml` — builds and publishes the image to GitHub Container
   Registry (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`).
@@ -305,13 +316,16 @@ ssh niis "docker logs --tail 50 niis-automation"
 ```
 
 > **Gotcha:** `docker compose pull` sometimes stalls on the large Chromium layer on this host.  
-> Fast workaround — rebuild a thin layer that only copies the changed JS/HTML files:
+> Fast workaround — rebuild a thin layer that only copies the changed files (include
+> `vendor/` on the VM whenever the dashboard assets change):
 >
 > ```dockerfile
 > FROM ghcr.io/midsummerred32/niis-scheduling-automation:latest
-> COPY --chown=node:node app.js automation_source.js web.js web_ui.html ./
+> COPY --chown=node:node app.js automation_source.js web.js web_ui.html voice.js ./
+> COPY --chown=node:node vendor ./vendor
 > ```
 > ```bash
+> scp -r vendor niis:~/niis-automation/
 > ssh niis "cd ~/niis-automation && docker build -t ghcr.io/midsummerred32/niis-scheduling-automation:latest -f Dockerfile.thin . && docker compose up -d --no-build"
 > ```
 > (`docker compose up -d` alone keeps the old image — always pull or rebuild.)

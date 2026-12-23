@@ -16,6 +16,7 @@ const STATE_DIR = process.env.STATE_DIR || path.join(__dirname, 'state');
 const LOG_DIR = process.env.LOG_DIR || path.join(__dirname, 'logs');
 const LOG_FILE = path.join(LOG_DIR, 'automation.log');
 const UI_FILE = path.join(__dirname, 'web_ui.html');
+const VENDOR_DIR = path.join(__dirname, 'vendor');
 const WEB_USER = process.env.WEB_USER || 'admin';
 const WEB_PASSWORD = process.env.WEB_PASSWORD || '';
 const NIIS_USER = process.env.NIIS_USER || '';
@@ -513,6 +514,42 @@ function parseReports(report) {
   return res;
 }
 
+function addDaysToDate(dateStr, days) {
+  const p = String(dateStr || '').split('-').map(Number);
+  const d = new Date(Date.UTC(p[0] || 1970, (p[1] || 1) - 1, p[2] || 1));
+  d.setUTCDate(d.getUTCDate() + days);
+  return d.toISOString().slice(0, 10);
+}
+function mondayOfDate(dateStr) {
+  const p = String(dateStr || '').split('-').map(Number);
+  const d = new Date(Date.UTC(p[0] || 1970, (p[1] || 1) - 1, p[2] || 1));
+  const dow = d.getUTCDay();
+  d.setUTCDate(d.getUTCDate() - ((dow + 6) % 7));
+  return d.toISOString().slice(0, 10);
+}
+function boolFromSetting(v, fallback) {
+  if (v === undefined || v === null || v === '') return fallback;
+  return !(v === false || v === 'false' || v === 0 || v === '0');
+}
+function currentUiSettings() {
+  const settings = readJson(path.join(STATE_DIR, 'settings.json')) || {};
+  const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
+  return {
+    paused: !!reply.paused,
+    alertsOff: !!reply.alertsOff,
+    agendaPhones: settings.agendaPhones || process.env.AGENDA_PHONE || '',
+    voiceHumanNumber: settings.voiceHumanNumber || process.env.VOICE_HUMAN_NUMBER || '',
+    voiceSmsLink: settings.voiceSmsLink !== undefined
+      ? !!settings.voiceSmsLink
+      : (String(process.env.VOICE_SMS_LINK === undefined ? '1' : process.env.VOICE_SMS_LINK) !== '0'),
+    conflictExemptOrders: settings.conflictExemptOrders || process.env.CONFLICT_EXEMPT_ORDERS || '',
+    maxTexts: settings.maxTexts !== undefined && settings.maxTexts !== '' && isFinite(Number(settings.maxTexts)) ? Number(settings.maxTexts) : 40,
+    maxCloses: settings.maxCloses !== undefined && settings.maxCloses !== '' && isFinite(Number(settings.maxCloses)) ? Number(settings.maxCloses) : 1,
+    maxReplyReads: settings.maxReplyReads !== undefined && settings.maxReplyReads !== '' && isFinite(Number(settings.maxReplyReads)) ? Number(settings.maxReplyReads) : 5,
+    remindersEnabled: boolFromSetting(settings.remindersEnabled, true)
+  };
+}
+
 /* ---------- manual phone-agent call (dashboard) ---------- */
 function voiceDigits(raw) {
   var d = String(raw || '').replace(/\D/g, '');
@@ -690,6 +727,71 @@ async function buildSummary(user) {
 
   const voiceCalls = voice.readCalls().slice(-20).reverse();
 
+  const coldInfo = roleInfo('cold');
+  const replyInfo = roleInfo('reply');
+  const queueCandidates = [coldInfo.queueNow, coldInfo.queueStart, replyInfo.queueNow, replyInfo.queueStart]
+    .filter(function (v) { return typeof v === 'number' && isFinite(v); });
+  const queueCount = queueCandidates.length ? queueCandidates[0] : null;
+  const upcomingAppointments = appointments.filter(function (a) { return !a.isPast; });
+  const activeTotal = upcomingAppointments.length + (queueCount || 0);
+  const scheduledRate = (queueCount != null && activeTotal > 0)
+    ? Math.round((upcomingAppointments.length / activeTotal) * 1000) / 10
+    : null;
+
+  const apptWeekCounts = {};
+  upcomingAppointments.forEach(function (a) {
+    if (!a.etDate) return;
+    const wk = mondayOfDate(a.etDate);
+    apptWeekCounts[wk] = (apptWeekCounts[wk] || 0) + 1;
+  });
+  const appointmentsByWeek = [];
+  const firstWeek = mondayOfDate(et.today);
+  for (let i = 0; i < 6; i++) {
+    const ws = addDaysToDate(firstWeek, i * 7);
+    appointmentsByWeek.push({ weekStart: ws, count: apptWeekCounts[ws] || 0 });
+  }
+
+  const textsByDate = {};
+  const closedByDate = {};
+  const repliesByDate = {};
+  Object.keys(cold.texted || {}).forEach(function (id) {
+    const v = cold.texted[id] || {};
+    if (v.date) textsByDate[v.date] = (textsByDate[v.date] || 0) + 1;
+  });
+  Object.keys(cold.closed || {}).forEach(function (id) {
+    const v = cold.closed[id] || {};
+    if (v.date) closedByDate[v.date] = (closedByDate[v.date] || 0) + 1;
+  });
+  Object.keys(reply.replies || {}).forEach(function (id) {
+    const v = reply.replies[id] || {};
+    const ms = Date.parse(v.at || '');
+    if (!isNaN(ms)) {
+      const ds = etDate(ms);
+      repliesByDate[ds] = (repliesByDate[ds] || 0) + 1;
+    }
+  });
+  const activityDaily = [];
+  for (let i = 13; i >= 0; i--) {
+    const ds = addDaysToDate(et.today, -i);
+    activityDaily.push({
+      date: ds,
+      texts: textsByDate[ds] || 0,
+      closed: closedByDate[ds] || 0,
+      replies: repliesByDate[ds] || 0
+    });
+  }
+
+  const replyActions = {};
+  replies.forEach(function (r) {
+    const a = r.action || 'unknown';
+    replyActions[a] = (replyActions[a] || 0) + 1;
+  });
+  let contactsCount = 0;
+  try {
+    const cs = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'contacts.json'), 'utf8') || '[]');
+    contactsCount = Array.isArray(cs) ? cs.length : 0;
+  } catch (e) {}
+
   return {
     now: new Date(now).toISOString(),
     today: et.today,
@@ -706,15 +808,31 @@ async function buildSummary(user) {
       replies: replies.length,
       manualReplies: replies.filter(function (r) { return r.action === 'manual' || r.action === 'error' || r.action === 'propose-failed' || r.action === 'booked-manual'; }).length,
       bookedReplies: replies.filter(function (r) { return r.action === 'booked' && r.booked; }).length,
-      appointmentsUpcoming: appointments.filter(function (a) { return !a.isPast; }).length,
+      appointmentsUpcoming: upcomingAppointments.length,
       appointmentsToday: appointments.filter(function (a) { return a.isToday; }).length,
       appointmentsTotal: appointments.length,
+      scheduledCount: upcomingAppointments.length,
+      scheduledRate: scheduledRate,
+      activeTotal: activeTotal,
+      queue: queueCount,
+      textedTotal: Object.keys(cold.texted || {}).length,
+      contactsCount: contactsCount,
       remindersToday: appointments.filter(function (a) { return a.isToday && a.reminderSent; }).length,
       voicemailsToday: voicemails.filter(function (v) { return v.date === et.today; }).length,
       voiceCallsToday: voiceCalls.filter(function (c) { var ms = Date.parse(c.at || c.startedAt || ''); return !isNaN(ms) && etDate(ms) === et.today; }).length,
       voiceCallsTotal: voiceCalls.length
     },
-    roles: { cold: roleInfo('cold'), reply: roleInfo('reply') },
+    roles: { cold: coldInfo, reply: replyInfo },
+    queue: queueCount,
+    scheduled: {
+      rate: scheduledRate,
+      booked: upcomingAppointments.length,
+      queue: queueCount,
+      activeTotal: activeTotal
+    },
+    appointmentsByWeek: appointmentsByWeek,
+    activityDaily: activityDaily,
+    replyActions: replyActions,
     textedToday: textedToday,
     voicemails: voicemails.slice(0, 10),
     recentClosed: recentClosed,
@@ -1314,6 +1432,19 @@ const server = http.createServer(async function (req, res) {
       const html = fs.readFileSync(UI_FILE, 'utf8');
       return send(res, 200, 'text/html; charset=utf-8', html);
     }
+    if (req.method === 'GET' && url.pathname.indexOf('/vendor/') === 0) {
+      const allowed = {
+        '/vendor/bootstrap.min.css': ['bootstrap.min.css', 'text/css; charset=utf-8'],
+        '/vendor/bootstrap.bundle.min.js': ['bootstrap.bundle.min.js', 'text/javascript; charset=utf-8']
+      };
+      const hit = allowed[url.pathname];
+      if (!hit) return send(res, 404, 'text/plain', 'Not found');
+      try {
+        return send(res, 200, hit[1], fs.readFileSync(path.join(VENDOR_DIR, hit[0])));
+      } catch (e) {
+        return send(res, 404, 'text/plain', 'Not found');
+      }
+    }
     if (req.method === 'GET' && url.pathname === '/api/summary') {
       const summary = await buildSummary(user);
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify(summary));
@@ -1520,19 +1651,7 @@ const server = http.createServer(async function (req, res) {
      * without a container restart. Read first, then reply.json for
      * pause/alerts flags that are already used there. */
     if (req.method === 'GET' && url.pathname === '/api/settings') {
-      const settings = readJson(path.join(STATE_DIR, 'settings.json')) || {};
-      const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
-      const envDefaults = {
-        paused: !!reply.paused,
-        alertsOff: !!reply.alertsOff,
-        agendaPhones: settings.agendaPhones || process.env.AGENDA_PHONE || '',
-        voiceHumanNumber: settings.voiceHumanNumber || process.env.VOICE_HUMAN_NUMBER || '',
-        voiceSmsLink: settings.voiceSmsLink !== undefined
-          ? !!settings.voiceSmsLink
-          : (String(process.env.VOICE_SMS_LINK === undefined ? '1' : process.env.VOICE_SMS_LINK) !== '0'),
-        conflictExemptOrders: settings.conflictExemptOrders || process.env.CONFLICT_EXEMPT_ORDERS || ''
-      };
-      return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: envDefaults }));
+      return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: currentUiSettings() }));
     }
 
     if (req.method === 'POST' && url.pathname === '/api/settings') {
@@ -1558,6 +1677,21 @@ const server = http.createServer(async function (req, res) {
       if (body.conflictExemptOrders !== undefined) {
         settings.conflictExemptOrders = String(body.conflictExemptOrders).trim();
       }
+      for (const [field, label, min, max] of [['maxTexts', 'Max texts per run', 0, 500], ['maxCloses', 'Max close-outs per run', 0, 100], ['maxReplyReads', 'Max replies per run', 0, 100]]) {
+        if (body[field] === undefined) continue;
+        if (body[field] === '' || body[field] === null) {
+          delete settings[field];
+          continue;
+        }
+        const n = Number(body[field]);
+        if (!isFinite(n) || n < min || n > max) {
+          return send(res, 400, 'application/json', JSON.stringify({ ok: false, error: label + ' must be a number between ' + min + ' and ' + max + '.' }));
+        }
+        settings[field] = Math.floor(n);
+      }
+      if (body.remindersEnabled !== undefined) {
+        settings.remindersEnabled = body.remindersEnabled === true || body.remindersEnabled === 'true';
+      }
 
       writeJsonAtomic(path.join(STATE_DIR, 'settings.json'), settings);
       writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply);
@@ -1569,15 +1703,12 @@ const server = http.createServer(async function (req, res) {
       if (body.voiceHumanNumber !== undefined) changed.push('voiceHumanNumber=' + settings.voiceHumanNumber);
       if (body.voiceSmsLink !== undefined) changed.push('voiceSmsLink=' + settings.voiceSmsLink);
       if (body.conflictExemptOrders !== undefined) changed.push('conflictExemptOrders=' + settings.conflictExemptOrders);
+      if (body.maxTexts !== undefined) changed.push('maxTexts=' + (settings.maxTexts !== undefined ? settings.maxTexts : 'default'));
+      if (body.maxCloses !== undefined) changed.push('maxCloses=' + (settings.maxCloses !== undefined ? settings.maxCloses : 'default'));
+      if (body.maxReplyReads !== undefined) changed.push('maxReplyReads=' + (settings.maxReplyReads !== undefined ? settings.maxReplyReads : 'default'));
+      if (body.remindersEnabled !== undefined) changed.push('remindersEnabled=' + settings.remindersEnabled);
       appendLog('WEB UI: settings updated (' + changed.join(', ') + ')');
-      return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: {
-        paused: !!reply.paused,
-        alertsOff: !!reply.alertsOff,
-        agendaPhones: settings.agendaPhones,
-        voiceHumanNumber: settings.voiceHumanNumber,
-        voiceSmsLink: settings.voiceSmsLink,
-        conflictExemptOrders: settings.conflictExemptOrders
-      } }));
+      return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: currentUiSettings() }));
     }
 
     return send(res, 404, 'text/plain', 'Not found');

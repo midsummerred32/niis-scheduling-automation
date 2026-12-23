@@ -180,12 +180,13 @@ address is available (Gmail API via OAuth).
 | `app.js` | Docker runner: Playwright persistent context, `.env` → `ARGS` wiring, scheduler tick loop (cold on `:00/:10/…`, reply every 2 s), `MODE=once`/`MODE=login`. Writes `state/runtime.json`. |
 | `automation_source.js` | Shared automation source (both roles). Credential placeholders (`__NIIS_USER__` etc.) substituted from env at runtime by `app.js`. **Source of truth for behavior.** |
 | `shim.js` | `createTools` — minimal browser tool surface (`tools.browser.*`) used by `automation_source.js`. |
-| `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/voice/call`, `/api/feature-request`, plus Twilio webhooks at `/voice/*`. |
-| `web_ui.html` | Dashboard UI: order search, Phone agent manual-call form, reschedule controls, defer badges, recent calls, queue reports. |
+| `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/voice/call`, `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/feature-request`, `/vendor/*` (local Bootstrap assets), plus Twilio webhooks at `/voice/*`. |
+| `web_ui.html` | Bootstrap 5 dashboard UI: dark/light theme, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, appointments by week, reply outcomes), order search, Phone agent manual-call form, reschedule controls, defer badges, settings, recent calls, queue reports. |
+| `vendor/` | Locally vendored Bootstrap 5.3.3 (`bootstrap.min.css`, `bootstrap.bundle.min.js`) served from `/vendor/*` — no CDN dependency. |
 | `voice.js` | Inbound phone agent + Twilio webhooks (`/voice/incoming`, `/voice/fallback`, `/voice/callback`, `/voice/manual`, `/voice/step`, `/voice/status`, `/voice/sms`). Talks to reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`. |
 | `.env.example` | Placeholder config template (never real secrets). Real `.env` lives only on the production VM, mode `600`. |
 | `.github/workflows/docker.yml` | Builds/pushes image to GHCR (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`) on push to `main`. |
-| `Dockerfile` / `Dockerfile.thin` | Chromium + Playwright image; thin layer for fast deploys of changed JS/HTML files only. |
+| `Dockerfile` / `Dockerfile.thin` | Chromium + Playwright image; thin layer for fast deploys of changed JS/HTML/vendor files only. |
 | `docker-compose.yml` | `niis-automation` + `niis-web` services. |
 | `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |
 | `logs/` | `automation.log` — scheduler logs. |
@@ -271,12 +272,19 @@ ssh niis "cd ~/niis-automation && docker compose pull && docker compose up -d"
 ```
 
 ### Fast deploy workaround (thin layer, avoids stalled Chromium layer pull)
+```dockerfile
+FROM ghcr.io/midsummerred32/niis-scheduling-automation:latest
+COPY --chown=node:node app.js automation_source.js web.js web_ui.html voice.js ./
+COPY --chown=node:node vendor ./vendor
+```
 ```bash
+scp -r vendor niis:~/niis-automation/
 ssh niis "cd ~/niis-automation && \
   docker build -t ghcr.io/midsummerred32/niis-scheduling-automation:latest -f Dockerfile.thin . && \
   docker compose up -d --no-build"
 ```
-(`docker compose up -d` alone keeps the old image — always pull or rebuild.)
+(`docker compose up -d` alone keeps the old image — always pull or rebuild. Copy
+`vendor/` to the VM and include it in `Dockerfile.thin` whenever dashboard assets change.)
 
 ### Dry run (no texts/logs, throwaway state)
 ```bash
@@ -308,6 +316,33 @@ pushing — only placeholders may appear in the repo.
 
 ---
 
+## Dashboard UI
+
+The dashboard (`web_ui.html`, served by `web.js`) is built on **Bootstrap 5.3**, vendored
+locally under `vendor/` and served at `/vendor/bootstrap.min.css` and
+`/vendor/bootstrap.bundle.min.js` (no external CDN).
+
+- **Theme:** dark (default) or light via the navbar toggle, persisted in
+  `localStorage` (`niis-theme`) and initialized from `prefers-color-scheme`. All charts use
+  CSS variables so they recolor with the theme.
+- **KPI cards:** pipeline scheduled %, queue, upcoming appointments, texts today, needs
+  attention, booked via replies, reminders today, calls today, pending logs, opt-outs.
+- **Pipeline scheduled %** = `upcoming appointments ÷ (upcoming appointments + queue)` from
+  the latest automation report (`scheduled.rate` in `/api/summary`, `0–100`, one decimal).
+  The queue is the unscheduled NIIS order count parsed from the reply report; the card and
+  donut show booked, in-queue, and active totals so the percentage has a clear denominator.
+- **Charts (inline SVG, no chart library):**
+  - Pipeline scheduled donut (scheduled vs queue).
+  - Activity — last 14 days: daily cold texts, close-outs, and replies from state
+    (`activityDaily`).
+  - Upcoming appointments by week (next 6 weeks, Monday starts; `appointmentsByWeek`).
+  - Reply outcomes: counts by reply action (`replyActions`).
+- **Controls:** auto-refresh interval (10s / 20s / 60s / off, persisted in
+  `localStorage` as `niis-refresh`), Refresh, Pause/Resume, Alerts on/off, Copy log,
+  Sign out, and the existing Settings, reschedule, order search, Phone agent, and Manual
+  Contact Info cards. Wide tables scroll inside their cards (`.table-responsive`) rather
+  than widening the page.
+
 ## Settings (web UI)
 
 The dashboard has a **Settings** card (at the bottom, below "Recent automation log") where you can
@@ -319,20 +354,25 @@ automation run (no container restart needed). The voice settings
 apply immediately; the human number is normalized to E.164 when dialed. Web UI
 changes made while a reply run is in flight (pause/alerts, deferrals, resolved
 items, reschedule requests) are merged back into state rather than overwritten.
-Env variables provide defaults when a setting is empty.
+Env variables provide defaults when a setting is empty. Numeric fields sent as an empty
+string reset that stored override to the default.
 
 | Setting | Purpose |
 |---------|---------|
 | Automation paused | Pause / resume the automation (also via pause/resume buttons) |
 | Alerts | Turn Telegram alerts on or off |
+| Appointment reminders | Enable / disable day-of reminder texts (`remindersEnabled`, default on) |
+| Max texts per run | Cap cold texts per run (`maxTexts`, default 40) |
+| Max close-outs per run | Cap cold close-outs per run (`maxCloses`, default 1) |
+| Max replies per run | Cap reply reads per run (`maxReplyReads`, default 5) |
 | Agenda phones | Comma-separated GV numbers for the morning agenda (overrides AGENDA_PHONE) |
 | Voice human number | Number to ring first before the voice agent (overrides VOICE_HUMAN_NUMBER) |
 | Post-call GV SMS | Enable / disable Google Voice SMS after agent calls (overrides VOICE_SMS_LINK) |
 | Conflict exempt orders | Comma-separated order/event IDs skipped by the conflict scanner (overrides CONFLICT_EXEMPT_ORDERS) |
 
 API endpoints:
-- GET /api/settings — returns current settings (defaults filled from env; `voiceSmsLink` returned as boolean)
-- POST /api/settings — accepts JSON: { paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders? } and writes state/settings.json plus reply.json for pause/alerts flags
+- GET /api/settings — returns current settings (defaults filled from env; `voiceSmsLink` and `remindersEnabled` returned as booleans, numeric caps as numbers)
+- POST /api/settings — accepts JSON: { paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled? } and writes state/settings.json plus reply.json for pause/alerts flags
 
 ### Human message detection
 When a human sends a different message in a GV thread after the automation's last

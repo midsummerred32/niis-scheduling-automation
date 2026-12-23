@@ -65,8 +65,8 @@ const CUYAHOGA = new Set(("CLEVELAND|LAKEWOOD|PARMA|PARMA HEIGHTS|EUCLID|CLEVELA
 const IN = (typeof input !== "undefined" && input) ? input : {};
 const ARGS = IN.args || {};
 const DRY = !!ARGS.dryRun;
-const MAX_TEXTS = (ARGS.maxTexts == null) ? 40 : Number(ARGS.maxTexts);
-const MAX_CLOSES = (ARGS.maxCloses == null) ? 1 : Number(ARGS.maxCloses);
+let MAX_TEXTS = (ARGS.maxTexts == null) ? 40 : Number(ARGS.maxTexts);
+let MAX_CLOSES = (ARGS.maxCloses == null) ? 1 : Number(ARGS.maxCloses);
 /* Email config for sending outreach to insured customers. Uses Gmail API via OAuth.
  * If credentials are provided, enable email outreach. */
 const EMAIL_FROM = String(ARGS.emailFrom || "");
@@ -91,7 +91,7 @@ const ROLE = String(ARGS.role || "all").toLowerCase();
 const IS_REPLY = ROLE === "reply";
 const IS_COLD = ROLE === "cold";
 const PEER_NAME = String(ARGS.peer || "NIIS Reply Handling");
-const MAX_REPLY_READS = (ARGS.maxReplyReads == null) ? (IS_REPLY ? 5 : 2) : Number(ARGS.maxReplyReads);
+let MAX_REPLY_READS = (ARGS.maxReplyReads == null) ? (IS_REPLY ? 5 : 2) : Number(ARGS.maxReplyReads);
 /* Telegram command bot (optional): args.telegramToken + args.telegramChats
  * (comma-separated chat ids allowed to issue commands / receive alerts).
  * The reply job polls commands each run; both jobs mirror attention alerts
@@ -197,6 +197,20 @@ function readSettingsFile() {
   try { return JSON.parse(__fs.readFileSync(sfile, "utf8") || "{}"); } catch (e) { return {}; }
 }
 var UI_SETTINGS = readSettingsFile();
+function uiIntSetting(key, current, min, max) {
+  if (UI_SETTINGS[key] === undefined || UI_SETTINGS[key] === null || UI_SETTINGS[key] === "") return current;
+  var n = Number(UI_SETTINGS[key]);
+  if (!isFinite(n)) return current;
+  return Math.max(min, Math.min(max, Math.floor(n)));
+}
+MAX_TEXTS = uiIntSetting("maxTexts", MAX_TEXTS, 0, 500);
+MAX_CLOSES = uiIntSetting("maxCloses", MAX_CLOSES, 0, 100);
+MAX_REPLY_READS = uiIntSetting("maxReplyReads", MAX_REPLY_READS, 0, 100);
+let REMINDERS_ENABLED = true;
+if (UI_SETTINGS.remindersEnabled !== undefined && UI_SETTINGS.remindersEnabled !== null && UI_SETTINGS.remindersEnabled !== "") {
+  REMINDERS_ENABLED = !(UI_SETTINGS.remindersEnabled === false || UI_SETTINGS.remindersEnabled === "false" ||
+    UI_SETTINGS.remindersEnabled === 0 || UI_SETTINGS.remindersEnabled === "0");
+}
 if (UI_SETTINGS.agendaPhones && String(UI_SETTINGS.agendaPhones).trim()) {
   AGENDA_PHONES = String(UI_SETTINGS.agendaPhones).split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 }
@@ -2200,7 +2214,7 @@ async function gcalTodayAppointments() {
  * in-window reply run (appointments are still future today per the start
  * check below). */
 async function sendAppointmentReminders() {
-  if (DRY || ST.paused) return;
+  if (DRY || ST.paused || !REMINDERS_ENABLED) return;
   var remClock = etClock(NOW);
   if (remClock.hh < 7 || remClock.hh > 18) return;
   if (ST.reminderCheckAt && (NOW - ST.reminderCheckAt) < 60000) return;

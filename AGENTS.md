@@ -64,9 +64,10 @@ The Docker scheduler is the production owner. State is per-role JSON on disk
 |---|---|
 | `automation_source.js` | The automation (both roles). Built into a function by `app.js`; placeholders substituted from env. **Source of truth for behavior.** |
 | `app.js` | Docker runner: Playwright persistent context, env→`ARGS` wiring, scheduler tick loop, `MODE=once`/`MODE=login`. |
-| `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/voice/call` (manual agent call), `/api/feature-request`, `/voice/*` (Twilio webhooks, not session-gated). |
+| `web.js` | Dashboard server (port **8787**, Basic Auth). `/api/summary`, `/api/orders` (NIIS search), `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/voice/call` (manual agent call), `/vendor/*` (local Bootstrap assets), `/api/feature-request`, `/voice/*` (Twilio webhooks, not session-gated). |
 | `voice.js` | Inbound phone agent (Twilio webhooks). GV forwards to a Twilio number; rings `VOICE_HUMAN_NUMBER`, then a speech-driven agent (Gather input=speech + Polly TTS) collects the address, offers real open Tue/Thu slots, books on the calendar, and queues post-call SMS for Google Voice. `/voice/callback` connects an answered outbound voicemail callback straight to the agent (no human ring); `/voice/manual` does the same for dashboard-placed calls. Talks to the reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`; logs calls to `state/voice_calls.json`. |
-| `web_ui.html` | Dashboard frontend (incl. order search and Phone agent manual-call form). |
+| `web_ui.html` | Bootstrap 5 dashboard frontend: dark/light theme toggle, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, weekly appointments, reply outcomes), order search, Phone agent manual-call form, reschedule, settings, auto-refresh interval, copy log. |
+| `vendor/` | Locally vendored Bootstrap 5.3.3 assets (`bootstrap.min.css`, `bootstrap.bundle.min.js`); `web.js` serves them from `/vendor/*`. |
 | `shim.js` | `createTools` — minimal browser tool surface used by `automation_source.js`. |
 | `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |
 | `Dockerfile` | Node ≥20 + Playwright/Chromium image. |
@@ -191,9 +192,13 @@ here (`data/ state/ logs/`). The old generalized `docker` host copy was stopped 
    ```dockerfile
    FROM ghcr.io/midsummerred32/niis-scheduling-automation:latest
    COPY --chown=node:node app.js automation_source.js web.js web_ui.html voice.js ./
+   COPY --chown=node:node vendor ./vendor
    ```
    Build it, tag as `...:latest`, then `docker compose up -d --no-build`. (`docker
-   compose up -d` alone keeps the old image — always pull or rebuild.)
+   compose up -d` alone keeps the old image — always pull or rebuild.) Copy `vendor/`
+   to `~/niis-automation/` and keep the `vendor` COPY line in `Dockerfile.thin`
+   whenever dashboard assets change; `/vendor/*` otherwise 404s and the UI loses its
+   Bootstrap styling.
 4. Verify: `docker compose ps` (both services up), `logs/automation.log` shows
    `Scheduler starting (weekdays all day; cold 7:00-18:00 ET, reply all day; ...)`,
    and the next tick reports `ok: true` in `state/runtime.json`.
