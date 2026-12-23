@@ -231,20 +231,6 @@
     </section>
   </div>
   <section class="card">
-    <h2>Request a feature</h2>
-    <form id="featureForm">
-      <div style="display:flex;flex-direction:column;gap:8px;max-width:760px">
-        <input id="featureTitle" class="input" type="text" maxlength="200" placeholder="Short title (e.g. Add a text template editor)" autocomplete="off">
-        <textarea id="featureDetails" class="input" rows="2" maxlength="4000" placeholder="What would you like the dashboard or automation to do?"></textarea>
-        <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:center">
-          <button class="btn ok" type="submit" id="btnFeatureSubmit">Submit request</button>
-          <span id="featureStatus" class="small"></span>
-        </div>
-      </div>
-    </form>
-    <div id="featureRecent" style="margin-top:12px"></div>
-  </section>
-  <section class="card">
     <details>
       <summary>Recent automation log</summary>
       <pre id="logs"></pre>
@@ -566,16 +552,6 @@
         '<table><thead><tr><th>Order</th><th>Phone</th><th>Sent</th></tr></thead><tbody>' + vrows + '</tbody></table>';
     }
 
-    /* Feature requests */
-    var freq = s.featureRequests || [];
-    if (!freq.length) {
-      $('featureRecent').innerHTML = '<div class="small">No feature requests yet.</div>';
-    } else {
-      $('featureRecent').innerHTML = '<div class="small" style="margin-bottom:4px">Recent requests</div>' + freq.map(function (x) {
-        return '<div class="kv"><span>' + esc(x.title) + (x.details ? ' <span class="small">— ' + esc(String(x.details).slice(0, 140)) + '</span>' : '') + '</span><span class="small">' + fmtTs(x.createdAt) + '</span></div>';
-      }).join('');
-    }
-
     /* Pending logs + opt-outs */
     var ph = '';
     ph += '<h3 style="margin:0 0 6px;font-size:13px;color:var(--muted);font-weight:600">Pending attempt logs</h3>';
@@ -759,37 +735,6 @@
     $('orderSearchMeta').textContent = '';
     $('orderSearchResults').innerHTML = '';
   });
-  $('featureForm').addEventListener('submit', async function (ev) {
-    ev.preventDefault();
-    var title = $('featureTitle').value.trim();
-    var details = $('featureDetails').value.trim();
-    if (!title && !details) {
-      $('featureStatus').innerHTML = '<span class="err">Enter a title or description.</span>';
-      return;
-    }
-    $('btnFeatureSubmit').disabled = true;
-    $('featureStatus').textContent = 'Saving…';
-    try {
-      var r = await fetch('/api/feature-request', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ title: title, details: details })
-      });
-      var j = await r.json();
-      if (!r.ok || !j.ok) throw new Error(j.error || ('HTTP ' + r.status));
-      $('featureTitle').value = '';
-      $('featureDetails').value = '';
-      $('featureStatus').innerHTML = '<span class="badge good">Saved</span> ' + esc(j.request.id) +
-        (j.notified ? ' · Telegram notified' : '') +
-        ' · <a href="' + esc(j.githubIssueUrl) + '" target="_blank" rel="noopener">Open as GitHub issue</a>';
-      await load();
-    } catch (e) {
-      $('featureStatus').innerHTML = '<span class="err">' + esc(e && e.message ? e.message : e) + '</span>';
-    } finally {
-      $('btnFeatureSubmit').disabled = false;
-    }
-  });
-
   /* ---------- Reschedule (single + batch by date/time range) ---------- */
   var currentRs = null;
 

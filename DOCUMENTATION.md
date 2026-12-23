@@ -181,7 +181,7 @@ address is available (Gmail API via OAuth).
 | `automation_source.js` | Shared automation source (both roles). Credential placeholders (`__NIIS_USER__` etc.) substituted from env at runtime by `app.js`. **Source of truth for behavior.** |
 | `shim.js` | `createTools` — minimal browser tool surface (`tools.browser.*`) used by `automation_source.js`. |
 | `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/voice/call`, `/api/feature-request`, plus Twilio webhooks at `/voice/*`. |
-| `web_ui.html` | Dashboard UI: order search, Phone agent manual-call form, reschedule controls, defer badges, recent calls, queue reports, feature-request form. |
+| `web_ui.html` | Dashboard UI: order search, Phone agent manual-call form, reschedule controls, defer badges, recent calls, queue reports. |
 | `voice.js` | Inbound phone agent + Twilio webhooks (`/voice/incoming`, `/voice/fallback`, `/voice/callback`, `/voice/manual`, `/voice/step`, `/voice/status`, `/voice/sms`). Talks to reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`. |
 | `.env.example` | Placeholder config template (never real secrets). Real `.env` lives only on the production VM, mode `600`. |
 | `.github/workflows/docker.yml` | Builds/pushes image to GHCR (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`) on push to `main`. |
@@ -310,7 +310,7 @@ pushing — only placeholders may appear in the repo.
 
 ## Settings (web UI)
 
-The dashboard has a **Settings** card (below "Request a feature") where you can
+The dashboard has a **Settings** card (at the bottom, below "Recent automation log") where you can
 adjust runtime settings without editing `.env` or restarting containers.
 
 Settings are stored in `state/settings.json` and take effect on the next

@@ -103,9 +103,7 @@ reminder texts.
   addresses, reminder status, pending logs, opt-outs, and recent log lines. Buttons pause/
   resume the automation and toggle alerts. Includes a live **NIIS order search** (by order
   id, last name, address, or policy; direct HTTP login session) with NIIS status,
-  appointment time, and automation history, plus a **Request a feature** form that saves
-  to `state/feature_requests.json`, notifies Telegram (if configured), and offers an
-  “Open as GitHub issue” link. A **Customer replies & tapbacks needing human review**
+  appointment time, and automation history. A **Customer replies & tapbacks needing human review**
   card lists manual replies that need attention with **Mark resolved** buttons, and
   reaction-only tapback messages are skipped rather than escalated. Order search rows
   carry a defer badge with **Defer** / **Undo** controls.
@@ -162,7 +160,7 @@ bookings still apply.
 
 ## Settings (web UI)
 
-The dashboard has a **Settings** card (below "Request a feature") for adjusting
+The dashboard has a **Settings** card (at the bottom, below "Recent automation log") for adjusting
 runtime settings without editing `.env` or restarting containers:
 
 | Setting | Purpose |
@@ -188,7 +186,7 @@ Also note: when a human message is detected in a Google Voice thread (after the 
 - `shim.js` — Playwright-backed implementation of the `tools.browser.*` API used by the
   automation source.
 - `web.js` + `web_ui.html` + `voice.js` — password-protected dashboard server and UI
-  (summary, controls, NIIS order search, feature requests, recent phone-agent calls)
+  (summary, controls, NIIS order search, recent phone-agent calls)
   plus Twilio voice webhooks at `/voice/*` for the inbound phone agent.
 - `.github/workflows/docker.yml` — builds and publishes the image to GitHub Container
   Registry (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`).

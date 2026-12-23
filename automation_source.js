@@ -1387,7 +1387,15 @@ async function sendEmail(to, subject, text) {
       method: "POST",
       headers: { Authorization: "Bearer " + tok, "Content-Type": "application/json" },
       body: JSON.stringify({
-        raw: Buffer.from(`From: "${EMAIL_FROM}"<br>To: ${to}<br>Subject: ${subject}<br><br>${text}`).toString('base64')
+        raw: Buffer.from([
+          "From: " + EMAIL_FROM,
+          "To: " + to,
+          "Subject: " + subject,
+          "MIME-Version: 1.0",
+          "Content-Type: text/plain; charset=UTF-8",
+          "",
+          String(text || "")
+        ].join("\r\n")).toString("base64url")
       }),
       signal: reqSignal(15000)
     });
@@ -1403,8 +1411,8 @@ async function sendSchedulingEmail(o, email) {
   if (ST.emailsSent[o.id]) return true;
   var subject = "NIIS Scheduling - County Booking";
   var body = `You have a NIIS scheduling appointment:
-  Date: ${formatDate(o.start)}
-  Time: ${formatTime(o.start)}
+  Date: ${fmtDay(o.start)}
+  Time: ${fmtTime(o.start)}
   Location: ${o.location || "TBD"}
   Book here: ${LINKS.summit}
 
