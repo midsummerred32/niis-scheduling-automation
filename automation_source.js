@@ -1433,10 +1433,10 @@ async function sendSchedulingEmail(o, email) {
   if (!EMAIL_GMAIL_CLIENT_ID || !EMAIL_GMAIL_CLIENT_SECRET || !EMAIL_GMAIL_REFRESH) return false;
   if (ST.emailsSent[o.id]) return true;
   var subject = "NIIS Scheduling - County Booking";
+  var addr = o.location || [o.address, o.city].filter(Boolean).join(", ") || "your property";
+  var when = o.start ? "  Date: " + fmtDay(o.start) + "\n  Time: " + fmtTime(o.start) + "\n" : "";
   var body = `You have a NIIS scheduling appointment:
-  Date: ${fmtDay(o.start)}
-  Time: ${fmtTime(o.start)}
-  Location: ${o.location || "TBD"}
+${when}  Location: ${addr}
   Book here: ${LINKS.summit}
 
   Reply to this email to defer, reschedule, or cancel.`;
@@ -4274,6 +4274,7 @@ const STATS = {
   queueAfter: null,
   relogged: false,
   sent: [],
+  emails: [],
   logged: [],
   already: [],
   replied: [],
@@ -4993,13 +4994,11 @@ try {
 
       /* Send scheduling email if order has email (involve email as primary or secondary contact) */
       var orderEmail = (contactMethod === "email" ? contactValue : (o.email || (rb && rb.contactEmail) || (special && special.email)));
-      if (orderEmail && !(oDefer && oDefer > NOW) && !isOptOut(o, contactValue || d) && !(rb && rb.booked) && !replyHold(rb)) {
+      if (orderEmail && !ST.emailsSent[o.id] && !isOptOut(o, contactValue || digitsOf(o.phone)) && !(rb && rb.booked) && !replyHold(rb)) {
         var emailSent = await sendSchedulingEmail(o, orderEmail);
         if (emailSent) {
           ST.emailsSent[o.id] = { date: ET.today, ts: new Date(NOW).toISOString() };
-          logQueued.push(o.id + "(email sent)");
-          ST.contactStep[o.id] = "emailSent";
-          continue; /* move to next step on next run */
+          STATS.emails.push(o.id);
         }
       }
 
@@ -5309,6 +5308,7 @@ try {
   if (STATS.relogged) P.push("NIIS session had expired - signed in automatically.");
   if (!IS_REPLY) {
     P.push("Texts sent: " + STATS.sent.length + (STATS.sent.length ? " (" + STATS.sent.slice(0, 40).join(", ") + ")" : ""));
+    if (STATS.emails.length) P.push("Emails sent: " + STATS.emails.length + " (" + STATS.emails.slice(0, 20).join(", ") + ")");
     if (STATS.voicemails.length) P.push("Voicemails sent: " + STATS.voicemails.length + " (" + STATS.voicemails.slice(0, 20).join(", ") + ")");
     P.push("Attempts logged: " + STATS.logged.length);
     P.push("Close-outs: " + STATS.closed.length + (STATS.closed.length ? " (" + STATS.closed.join(", ") + ")" : ""));
@@ -5374,7 +5374,7 @@ try {
   try { await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
   try { await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
 
-  var didWork = STATS.sent.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.conflictRescheduled.length;
+  var didWork = STATS.sent.length || STATS.emails.length || STATS.voicemails.length || STATS.logged.length || STATS.closed.length || STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.conflictRescheduled.length;
   var handledReply = STATS.replyBooked.length || STATS.replyProposed.length || STATS.replyRescheduled.length || STATS.replyRescheduleProposed.length || STATS.replyManual.length || STATS.replyDeferred.length || STATS.optedOut.length || STATS.replyDeadEnd.length || STATS.reminders.length || STATS.voicemailCallbacks.length || STATS.voicemailCallbackErrors.length || STATS.selfBookedSynced.length || STATS.selfBookedManual.length || STATS.humanHold.length || STATS.conflictRescheduled.length || STATS.conflictsManual.length;
   var sinceReport = NOW - (ST.lastReportTs || 0);
   var shouldReport = DRY || STATS.errors.length || STATS.relogged;
