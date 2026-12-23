@@ -47,9 +47,9 @@ const MAX_CALLS = 300;
 const AUTH_TOKEN = String(process.env.TWILIO_AUTH_TOKEN || '');
 const PUBLIC_URL = String(process.env.VOICE_PUBLIC_URL || '').replace(/\/+$/, '');
 const HUMAN_NUMBER = String(process.env.VOICE_HUMAN_NUMBER || '');
-const TRY_HUMAN = String(process.env.VOICE_TRY_HUMAN || '1') !== '0' && !!HUMAN_NUMBER;
 const HUMAN_TIMEOUT = Math.max(5, Number(process.env.VOICE_HUMAN_TIMEOUT || 15) || 15);
 const SEND_SMS = String(process.env.VOICE_SMS_LINK || '1') !== '0';
+const SETTINGS_FILE = path.join(STATE_DIR, 'settings.json');
 const BRIDGE_WAIT_MS = Math.max(3000, Number(process.env.VOICE_BRIDGE_WAIT_MS || 9000) || 9000);
 const TG_TOKEN = String(process.env.TELEGRAM_TOKEN || '');
 const TG_CHATS = String(process.env.TELEGRAM_CHATS || '')
@@ -122,6 +122,43 @@ function validSignature(req, url, params) {
     const b = Buffer.from(provided);
     return a.length === b.length && crypto.timingSafeEqual(a, b);
   } catch (e) { return false; }
+}
+
+function readUiSettings() {
+  try {
+    const obj = JSON.parse(fs.readFileSync(SETTINGS_FILE, 'utf8') || '{}');
+    return obj && typeof obj === 'object' ? obj : {};
+  } catch (e) { return {}; }
+}
+
+function smsLinkEnabled() {
+  const s = readUiSettings();
+  if (s.voiceSmsLink !== undefined && s.voiceSmsLink !== null && s.voiceSmsLink !== '') {
+    return !(s.voiceSmsLink === false || s.voiceSmsLink === 'false' || s.voiceSmsLink === 0 || s.voiceSmsLink === '0');
+  }
+  return SEND_SMS;
+}
+
+function normalizeDialNumber(value) {
+  const raw = String(value == null ? '' : value).trim();
+  if (!raw) return '';
+  const d = raw.replace(/\D/g, '');
+  if (!d) return '';
+  if (raw.charAt(0) === '+') return '+' + d;
+  if (d.length === 10) return '+1' + d;
+  if (d.length === 11 && d.charAt(0) === '1') return '+' + d;
+  return '+' + d;
+}
+
+function humanRouting() {
+  const s = readUiSettings();
+  const configured = (s.voiceHumanNumber && String(s.voiceHumanNumber).trim()) || HUMAN_NUMBER;
+  const number = normalizeDialNumber(configured);
+  return {
+    tryHuman: String(process.env.VOICE_TRY_HUMAN || '1') !== '0' && !!number,
+    number: number,
+    timeout: HUMAN_TIMEOUT
+  };
 }
 
 function readCalls() {
@@ -212,7 +249,7 @@ function digitsOf(p) {
 }
 
 function writeOutbox(item) {
-  if (!SEND_SMS) return false;
+  if (!smsLinkEnabled()) return false;
   const d = digitsOf(item.to);
   if (!d) return false;
   try {
@@ -661,7 +698,7 @@ function reask(res, state) {
 }
 
 async function fallbackPropose(res, state, reason) {
-  const queued = SEND_SMS ? queueAutoPropose(state.from, state.address) : false;
+  const queued = smsLinkEnabled() ? queueAutoPropose(state.from, state.address) : false;
   state.smsQueued = queued;
   const msg = queued
     ? 'I am having trouble with the calendar right now. I will send you a text with a few times to choose from. Thanks for calling.'
@@ -723,7 +760,7 @@ async function handleStep(res, state, params) {
     }, BRIDGE_WAIT_MS);
     if (!resp || !resp.ok) return await fallbackPropose(res, state, (resp && resp.reason) || 'bridge-error');
     if (resp.matched === false) {
-      const queued = SEND_SMS ? queueGvSms(state.from,
+      const queued = smsLinkEnabled() ? queueGvSms(state.from,
         'Thanks for calling the Leavitt United Property Inspections scheduling line about ' + (state.address || 'your property') +
         '. Matt will follow up shortly to help schedule your inspection.') : false;
       state.smsQueued = queued;
@@ -765,7 +802,7 @@ async function handleStep(res, state, params) {
     if (bk && bk.ok) {
       const bookedMs = Number(bk.startMs) || chosenMs;
       state.booking = { orderId: bk.orderId || '', eventId: bk.eventId || '', startMs: bookedMs, confirmText: bk.confirmText || '' };
-      const queued = (SEND_SMS && bk.confirmText && state.from) ? queueGvSms(state.from, bk.confirmText) : false;
+      const queued = (smsLinkEnabled() && bk.confirmText && state.from) ? queueGvSms(state.from, bk.confirmText) : false;
       state.smsQueued = queued;
       return finish(res, state,
         'You are all set for ' + spokenSlot(bookedMs) + ' at ' + (bk.address || state.address) + '. ' +
@@ -774,7 +811,7 @@ async function handleStep(res, state, params) {
     }
     const reason = (bk && bk.reason) || 'error';
     if (reason === 'no-order') {
-      const queued = SEND_SMS ? queueGvSms(state.from,
+      const queued = smsLinkEnabled() ? queueGvSms(state.from,
         'Thanks for calling the Leavitt United Property Inspections scheduling line about ' + (state.address || 'your property') +
         '. Matt will follow up shortly to help schedule your inspection.') : false;
       state.smsQueued = queued;
@@ -850,9 +887,10 @@ async function handle(req, res, url) {
 
   if (route === '/voice/incoming') {
     upsertCall({ sid: sid, from: from, to: to, direction: 'inbound', at: new Date().toISOString(), status: 'incoming' });
-    if (TRY_HUMAN) {
-      sendXml(res, '<Response><Dial timeout="' + HUMAN_TIMEOUT + '" action="/voice/fallback" method="POST">' +
-        esc(HUMAN_NUMBER) + '</Dial></Response>');
+    const hr = humanRouting();
+    if (hr.tryHuman) {
+      sendXml(res, '<Response><Dial timeout="' + hr.timeout + '" action="/voice/fallback" method="POST">' +
+        esc(hr.number) + '</Dial></Response>');
       return;
     }
     newCall(sid, from, { to: to, direction: 'inbound' });

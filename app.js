@@ -45,6 +45,23 @@ function writeState(role, st) {
   fs.renameSync(tmp, stateFile(role));
 }
 
+/* Merge map entries changed on disk (e.g. dashboard defer/resolve) while a
+ * reply run was in flight, without clobbering changes the run made in memory. */
+function mergeExternalMap(target, diskMap, startMap) {
+  const out = (target && typeof target === 'object') ? target : {};
+  const disk = (diskMap && typeof diskMap === 'object') ? diskMap : {};
+  const start = (startMap && typeof startMap === 'object') ? startMap : {};
+  const keys = new Set(Object.keys(disk).concat(Object.keys(start)));
+  keys.forEach(function (k) {
+    const dJson = JSON.stringify(disk[k]);
+    const sJson = JSON.stringify(start[k]);
+    if (dJson === sJson) return;
+    if (Object.prototype.hasOwnProperty.call(disk, k)) out[k] = disk[k];
+    else delete out[k];
+  });
+  return out;
+}
+
 /* Runtime metadata for the web dashboard (last run per role + latest report). */
 const RUNTIME_FILE = path.join(STATE_DIR, 'runtime.json');
 function readRuntime() {
@@ -129,6 +146,10 @@ async function runRole(role, options) {
     const ctx = await getContext();
     const tools = createTools(ctx, { automation: { list: automationList } });
     const state = readState(role);
+    const startPaused = !!state.paused;
+    const startAlertsOff = !!state.alertsOff;
+    const startDeferred = JSON.parse(JSON.stringify(state.deferredUntil || {}));
+    const startResolved = JSON.parse(JSON.stringify(state.resolvedManual || {}));
     const args = {
       role: role,
       agendaPhone: process.env.AGENDA_PHONE || '',
@@ -164,12 +185,17 @@ async function runRole(role, options) {
     if (res && res.state && typeof res.state === 'object') {
       res.state.__runs = (res.state.__runs || 0) + 1;
       if (role === 'reply') {
-        /* The web dashboard may queue reschedule requests into reply.json
-         * while this run was in flight (state was loaded at run start).
-         * Merge any disk-only requests back in so they are not lost;
-         * entries this run processed keep their in-memory status. */
+        /* The web dashboard may edit reply.json while this run is in flight
+         * (pause/alerts, deferrals, resolved issues, reschedule requests).
+         * Merge those disk-only changes back in so they are not lost; entries
+         * this run changed in memory stay intact unless the same field changed
+         * on disk relative to the run's starting snapshot. */
         try {
           const disk = readState('reply');
+          if (!!disk.paused !== startPaused) res.state.paused = !!disk.paused;
+          if (!!disk.alertsOff !== startAlertsOff) res.state.alertsOff = !!disk.alertsOff;
+          res.state.deferredUntil = mergeExternalMap(res.state.deferredUntil, disk.deferredUntil, startDeferred);
+          res.state.resolvedManual = mergeExternalMap(res.state.resolvedManual, disk.resolvedManual, startResolved);
           const diskReqs = Array.isArray(disk.webRescheduleRequests) ? disk.webRescheduleRequests : [];
           if (diskReqs.length) {
             const mem = Array.isArray(res.state.webRescheduleRequests) ? res.state.webRescheduleRequests : [];

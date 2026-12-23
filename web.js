@@ -1474,8 +1474,9 @@ const server = http.createServer(async function (req, res) {
 
     if (req.method === 'POST' && url.pathname.indexOf('/api/orders/') === 0 && url.pathname.indexOf('/contact') === url.pathname.length - 8) {
       const segments = url.pathname.split('/');
-      const orderId = segments[3];
+      const orderId = decodeURIComponent(segments[3] || '');
       try {
+        if (!orderId) throw new Error('Missing order id.');
         const body = await readBody(req);
         const contactsFile = path.join(STATE_DIR, 'contacts.json');
         let contacts = [];
@@ -1495,7 +1496,7 @@ const server = http.createServer(async function (req, res) {
         if (body.preferred_contact !== undefined) entry.preferred_contact = String(body.preferred_contact || '').trim();
         if (body.notes !== undefined) entry.notes = String(body.notes || '').trim();
 
-        fs.writeFileSync(contactsFile, JSON.stringify(contacts, null, 1));
+        writeJsonAtomic(contactsFile, contacts);
         appendLog('WEB UI: saved manual contact info for order ' + orderId);
         return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
       } catch (e) {
@@ -1526,7 +1527,9 @@ const server = http.createServer(async function (req, res) {
         alertsOff: !!reply.alertsOff,
         agendaPhones: settings.agendaPhones || process.env.AGENDA_PHONE || '',
         voiceHumanNumber: settings.voiceHumanNumber || process.env.VOICE_HUMAN_NUMBER || '',
-        voiceSmsLink: settings.voiceSmsLink !== undefined ? settings.voiceSmsLink : (process.env.VOICE_SMS_LINK !== undefined ? process.env.VOICE_SMS_LINK : '1'),
+        voiceSmsLink: settings.voiceSmsLink !== undefined
+          ? !!settings.voiceSmsLink
+          : (String(process.env.VOICE_SMS_LINK === undefined ? '1' : process.env.VOICE_SMS_LINK) !== '0'),
         conflictExemptOrders: settings.conflictExemptOrders || process.env.CONFLICT_EXEMPT_ORDERS || ''
       };
       return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: envDefaults }));

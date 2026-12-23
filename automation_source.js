@@ -153,6 +153,9 @@ function canStart(reserveMs) { return elapsedMs() + (reserveMs || 10000) <= BUDG
 function clampWait(ms, reserveMs) {
   return Math.max(400, Math.min(ms, remainingMs() - (reserveMs || 2000)));
 }
+function sleep(ms) {
+  return new Promise(function (resolve) { setTimeout(resolve, Math.max(0, Number(ms) || 0)); });
+}
 const ST = (IN.state && typeof IN.state === "object") ? IN.state : {};
 if (!ST.texted) ST.texted = {};
 if (!ST.closed) ST.closed = {};
@@ -198,28 +201,34 @@ if (UI_SETTINGS.agendaPhones && String(UI_SETTINGS.agendaPhones).trim()) {
   AGENDA_PHONES = String(UI_SETTINGS.agendaPhones).split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 }
 if (UI_SETTINGS.conflictExemptOrders && String(UI_SETTINGS.conflictExemptOrders).trim()) {
-
-/* Load manually saved contact info from state/contacts.json */
+  CONFLICT_EXEMPT = String(UI_SETTINGS.conflictExemptOrders).split(/[\s,;]+/)
+    .map(function (s) { return s.trim(); }).filter(Boolean);
+}
+/* Load manually saved contact info from state/contacts.json. Non-empty manual
+ * fields override any contact info already stored on the role state. */
 try {
-  var stateDir = (typeof process !== "undefined" && process.env && process.env.STATE_DIR)
+  var contactsStateDir = (typeof process !== "undefined" && process.env && process.env.STATE_DIR)
     ? process.env.STATE_DIR : "/app/state";
-  var contactsPath = __path.join(stateDir, "contacts.json");
+  var contactsPath = __path.join(contactsStateDir, "contacts.json");
   var contactsText = __fs.readFileSync(contactsPath, "utf8");
   var contacts = JSON.parse(contactsText || "[]");
   if (Array.isArray(contacts)) {
     contacts.forEach(function (c) {
-      if (c.id && !ST.contactInfo[c.id]) {
-        ST.contactInfo[c.id] = {
-          phone: c.phone || "",
-          email: c.email || "",
-          preferredContact: c.preferred_contact || "",
-          notes: c.notes || ""
-        };
+      if (!c || !c.id) return;
+      var cur = ST.contactInfo[c.id] || { phone: "", email: "", preferredContact: "", notes: "" };
+      var next = {
+        phone: String(c.phone || cur.phone || ""),
+        email: String(c.email || cur.email || ""),
+        preferredContact: String(c.preferred_contact || cur.preferredContact || ""),
+        notes: String(c.notes || cur.notes || "")
+      };
+      if (next.phone || next.email || next.preferredContact || next.notes) {
+        ST.contactInfo[c.id] = next;
       }
     });
   }
-} catch (e) { console.log("Could not load contacts: " + e); }
-  CONFLICT_EXEMPT = String(UI_SETTINGS.conflictExemptOrders).split(/[\s,;]+/);
+} catch (e) {
+  if (!e || e.code !== "ENOENT") console.log("Could not load contacts: " + e);
 }
 /* ---------- shared state between the two production jobs ---------- */
 /* The cold-text job reads the reply job's saved state (opt-outs, bookings and
@@ -1485,7 +1494,7 @@ function formBody(obj) {
 
 function reqSignal(ms) {
   try {
-    if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) return AbortSignal.timeout(ms || 6000);
+    if (typeof AbortSignal !== "undefined" && AbortSignal.timeout) return AbortSignal.timeout(ms || 15000);
   } catch (e) {}
   return undefined;
 }
