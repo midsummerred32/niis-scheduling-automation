@@ -3,6 +3,8 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="shortcut icon" type="image/x-icon" href="/favicon.ico">
 <title>NIIS Automation Dashboard</title>
 <script>
 (function () {
@@ -162,6 +164,24 @@
   <div id="banner" class="alert alert-danger d-none" role="alert"></div>
 
   <section class="row row-cols-2 row-cols-md-3 row-cols-lg-4 row-cols-xl-5 g-3 mb-3" id="stats"></section>
+
+  <section class="row g-3 mb-3">
+    <div class="col-12 col-lg-4">
+      <div class="card h-100">
+        <div class="card-body">
+          <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
+            <h2 class="card-title h6 mb-0">Contact Pipeline</h2>
+            <span class="badge text-bg-primary">1st text</span>
+            <span class="badge text-bg-secondary">2nd text</span>
+            <span class="badge text-bg-warning">Voicemail</span>
+            <span class="badge text-bg-info">Call</span>
+            <span class="badge text-bg-success">Closeout</span>
+          </div>
+          <div id="pipelineContactBadge" class="d-flex flex-wrap gap-2"></div>
+          <div class="small text-body-secondary mt-2">Orders at each step of text → text → voicemail → call → closeout.</div>
+        </div>
+      </div>
+    </div>
 
   <section class="row g-3 mb-3">
     <div class="col-12 col-lg-4">
@@ -595,6 +615,23 @@
       (sc.activeTotal != null ? '<div class="d-flex justify-content-between align-items-center gap-2 border-top mt-1 pt-2 text-body-secondary"><span>Active pipeline</span><span>' + esc(sc.activeTotal) + '</span></div>' : '');
   }
 
+  function renderPipelineContact(s) {
+    var box = $('pipelineContactBadge');
+    var cs = (s.contactSteps || {});
+    var steps = [
+      ['text1', 'First text', 'text-bg-primary'],
+      ['text2', 'Second text', 'text-bg-secondary'],
+      ['voicemail', 'Voicemail', 'text-bg-warning'],
+      ['call', 'Call', 'text-bg-info'],
+      ['closeout', 'Closeout', 'text-bg-success']
+    ];
+    box.innerHTML = steps.map(function (st) {
+      var n = cs[st[0]] || 0;
+      return '<span class="badge rounded-pill ' + st[2] + ' title="' + esc(st[1]) + ' orders at ' + st[0] + '">' +
+        esc(st[1]) + ' <span class="badge text-bg-dark">' + n + '</span></span>';
+    }).join('');
+  }
+
   function renderActivityChart(s) {
     var box = $('activityChart');
     var totalsBox = $('activityTotals');
@@ -728,6 +765,7 @@
 
   function renderCharts(s) {
     renderPipelineChart(s);
+    renderPipelineContact(s);
     renderActivityChart(s);
     renderWeeklyChart(s);
     renderReplyOutcomes(s);
@@ -1003,6 +1041,15 @@
       if (o.automation) {
         if (o.automation.bookedStart) auto.push('<span class="badge text-bg-success">Booked</span> ' + esc(fmtSlot(o.automation.bookedStart)));
         else if (o.automation.replyAction) auto.push('<span class="badge text-bg-info">Reply: ' + esc(o.automation.replyAction) + '</span>');
+        var stepCls = { text1: 'text-bg-primary', text2: 'text-bg-secondary', voicemail: 'text-bg-warning', call: 'text-bg-info', closeout: 'text-bg-success' };
+        var stepLabel = { text1: '1st text', text2: '2nd text', voicemail: 'Voicemail', call: 'Call', closeout: 'Closeout' };
+        if (o.automation.contactStep) {
+          var sc = stepCls[o.automation.contactStep] || 'text-bg-secondary';
+          auto.push('<span class="badge ' + sc + '" title="Contact sequence step">' + esc(stepLabel[o.automation.contactStep] || o.automation.contactStep) + '</span>');
+        }
+        if (o.automation.contactEmail) auto.push('<span class="badge text-bg-light" title="Alternate contact email">' + esc(o.automation.contactEmail) + '</span>');
+        if (o.automation.emailsSent) auto.push('<span class="badge text-bg-light">Email sent</span>');
+        if (o.automation.voicemails) auto.push('<span class="badge text-bg-warning">Voicemail sent</span>');
         if (o.automation.textedToday) auto.push('<span class="badge text-bg-info">Texted today</span>');
         else if (o.automation.lastTextDate) auto.push('<span class="small text-body-secondary">Last text ' + esc(o.automation.lastTextDate) + '</span>');
         if (o.automation.replyText) auto.push('<div class="small">“' + esc(o.automation.replyText) + '”</div>');

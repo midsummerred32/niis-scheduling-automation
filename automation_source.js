@@ -4828,103 +4828,11 @@ try {
     }
   }
 
-  /* ---- Phase 1: close-outs, before texting, so we never text an order we are closing ---- */
+  /* Close-out bookkeeping shared with the contact sequence closeout below. */
   var closeAttempts = [];
   var closeSet = new Set();
   var closeCount = 0;
 
-  var bookedIds = null;
-  if (IS_COLD) bookedIds = await gcalBookedIds();
-
-  /* Close-outs need ~20 s, so they run on the top-of-hour job only; the other
-   * runs spend their whole budget on texting. */
-  var doCloses = !IS_REPLY && (!IS_COLD || ET.hhmm.slice(3, 5) === "00");
-
-  if (doCloses) for (var ci = 0; ci < queue.length; ci++) {
-    var q = queue[ci];
-    if (q.attempts < 3) continue;
-    var qDefer = deferredUntilMs(q.id);
-    if (qDefer && qDefer > NOW) {
-      var qdLabel = q.id + "(until " + fmtDay(qDefer) + ")";
-      if (STATS.deferredHold.indexOf(qdLabel) < 0) STATS.deferredHold.push(qdLabel);
-      STATS.closeDeferred.push(q.id + "(customer deferred)");
-      continue;
-    }
-    if (q.dnt) continue;
-    if (closeCount >= MAX_CLOSES) { STATS.closeDeferred.push(q.id + "(cap)"); continue; }
-    var qt = ST.texted[q.id];
-    if (qt && qt.date === ET.today) { STATS.closeDeferred.push(q.id + "(texted today)"); continue; }
-    var qvm = ST.voicemails[q.id];
-    if (qvm && qvm.date === ET.today) { STATS.closeDeferred.push(q.id + "(voicemail today)"); continue; }
-    if (repliedSet.has(q.id)) continue;
-    var qrec = replyRec(q.id);
-    if (qrec && qrec.booked) { STATS.closeDeferred.push(q.id + "(booked)"); continue; }
-    if (qrec && qrec.action === "proposed") { STATS.closeDeferred.push(q.id + "(awaiting reply)"); continue; }
-    if (IS_COLD && replyHold(qrec)) { STATS.closeDeferred.push(q.id + "(reply hold)"); continue; }
-    if (IS_COLD && isOptOut(q, digitsOf(q.phone))) { STATS.closeDeferred.push(q.id + "(opt-out)"); continue; }
-    if (IS_COLD && bookedOnCalendar(bookedIds, q.id, q.phone)) { STATS.closeDeferred.push(q.id + "(on calendar)"); continue; }
-
-    /* Wait 24 hours after the last text before close-out so we don't close an
-     * order right after contacting the customer. */
-    var qTexted = ST.texted && ST.texted[q.id];
-    if (qTexted) {
-      var qTextTs = qTexted.ts ? Date.parse(qTexted.ts) : Date.parse(String(qTexted.date || "") + "T00:00:00Z");
-      if (!isNaN(qTextTs) && qTextTs > 0 && NOW - qTextTs < 24 * 3600 * 1000) {
-        var hoursLeft = Math.ceil((24 * 3600 * 1000 - (NOW - qTextTs)) / 3600000);
-        STATS.closeDeferred.push(q.id + "(texted " + hoursLeft + "h ago, waiting 24h)");
-        continue;
-      }
-    }
-
-    if (!canStart(17000)) { STATS.closeDeferred.push(q.id + "(time)"); break; }
-
-    /* Check the attempt history first: opening the GV thread costs ~4 s and is
-     * only worth it for orders that actually pass the 3-attempt / 63 rule. */
-    var rl = await readRecordLog(niisTab, q.id);
-    if (!rl.ok) { STATS.errors.push(q.id + ":recordlog"); continue; }
-    if (rl.total106 < 3 || (rl.last63 !== null && rl.after63 < 3)) {
-      STATS.closeSkipped.push(q.id + "[" + rl.total106 + ";" + (rl.last63 ? rl.after63 + "after63" : "no63") + "]");
-      continue;
-    }
-
-    var qd = digitsOf(q.phone);
-    if (qd) {
-      var t2 = await readThreadCached(gvTab, qd);
-      var st2 = latestInbound(t2);
-      if (st2.inbound) {
-        if (IS_COLD) { STATS.awaitingReply.push(q.id); STATS.closeDeferred.push(q.id + "(customer replied)"); continue; }
-        var fresh2 = await readThread(gvTab, qd);
-        await recordReply(q, fresh2, latestInbound(fresh2));
-        continue;
-      }
-    }
-
-    /* No phone number or other contact info: close out the order with a
-     * "no contact info" comment so it is not re-queued endlessly. */
-    if (!qd) {
-      if (!DRY) {
-        var cr = await closeOrder(niisTab, q.id, "no contact info");
-        closeAttempts.push(q.id);
-        closeSet.add(q.id);
-        closeCount++;
-        ST.closed[q.id] = { date: ET.today, ts: new Date(NOW).toISOString(), url: cr.url || "", reason: "no-contact" };
-      }
-      continue;
-    }
-
-    if (DRY) { STATS.closeSkipped.push(q.id + "(dry)"); continue; }
-
-    var cr = await closeOrder(niisTab, q.id);
-    closeAttempts.push(q.id);
-    closeSet.add(q.id);
-    closeCount++;
-    ST.closed[q.id] = { date: ET.today, ts: new Date(NOW).toISOString(), url: cr.url || "" };
-  }
-
-  if (closeAttempts.length) {
-    await nav(niisTab, NIIS_BASE + "/calendar/schedAppts.cfm");
-    await w(niisTab, 1500);
-  }
 
   /* ---- Phase 2: texts → voicemail → call → closeout sequence ---- */
   /* Per order contact sequence: first text → second text → voicemail → call → closeout.
@@ -4968,6 +4876,15 @@ try {
     }
     if (!contactValue) { STATS.noPhone.push(o.id); continue; }
 
+    // Phone number used for texts/voicemail/call steps: prefer the resolved
+    // contact value (manual/special alt phone), fall back to the order phone.
+    var stepPhone = "";
+    if (contactMethod === "phone" && contactValue) stepPhone = contactValue;
+    else {
+      var altPhone = (special && special.phone) ? special.phone : o.phone;
+      stepPhone = digitsOf(altPhone);
+    }
+
     if (o.dnt) { STATS.dnt.push(o.id); continue; }
     if (contactMethod === "phone") {
       var d = contactValue;
@@ -4984,6 +4901,13 @@ try {
     }
 
     var step = ST.contactStep[o.id] || "text1";
+
+    /* Legacy recovery: orders that already have a first text but are stuck at
+     * "text1" (old buggy sequence) advance to "text2". */
+    if (step === "text1" && ST.texted[o.id]) {
+      ST.contactStep[o.id] = "closeout";
+      step = "text2";
+    }
 
     /* ---- STEP 1: FIRST TEXT ---- */
     if (step === "text1") {
@@ -5004,7 +4928,7 @@ try {
 
       if (!canStart(11000)) { STATS.deferred.push(o.id + "(time)"); break; }
 
-      var d2 = digitsOf(o.phone); /* phone for texting */
+      var d2 = stepPhone; /* phone for texting */
       if (!d2) { STATS.noPhone.push(o.id); continue; }
 
       var th = await readThreadCached(gvTab, d2);
@@ -5041,7 +4965,7 @@ try {
       }
       ST.texted[o.id] = { date: ET.today, phone: d2, ts: new Date(NOW).toISOString() };
       STATS.sent.push(o.id);
-      ST.contactStep[o.id] = "text1";
+      ST.contactStep[o.id] = "closeout";
       if (canStart(9000)) {
         var lr = await logAttempt(niisTab, o.id, "First text sent to " + d2);
         niisTab = lr.tab || niisTab;
@@ -5054,7 +4978,7 @@ try {
 
     /* ---- STEP 2: SECOND TEXT ---- */
     if (step === "text1" || step === "text2") {
-      var d2 = digitsOf(o.phone);
+      var d2 = stepPhone;
       if (!d2) { STATS.noPhone.push(o.id); continue; }
       var prev2 = ST.texted[o.id];
       if (prev2 && prev2.date === ET.today) { STATS.already.push(o.id); continue; }
@@ -5066,7 +4990,7 @@ try {
       if (textTries >= MAX_TEXTS) { STATS.deferred.push(o.id); continue; }
       textTries++;
 
-      if (!canStart(11000)) { STATS.deferred.push(o.id + "(time)"); break; }
+      if (!canStart(11000)) { STATS.deferred.push(o.id + "(time)"); continue; }
 
       var th2 = await readThreadCached(gvTab, d2);
       var stt2 = latestInbound(th2);
@@ -5093,7 +5017,7 @@ try {
       }
       ST.texted[o.id] = { date: ET.today, phone: d2, ts: new Date(NOW).toISOString() };
       STATS.sent.push(o.id);
-      ST.contactStep[o.id] = "text2";
+      ST.contactStep[o.id] = "closeout";
       if (canStart(9000)) {
         var lr2 = await logAttempt(niisTab, o.id, "Second text sent to " + d2);
         niisTab = lr2.tab || niisTab;
@@ -5106,17 +5030,17 @@ try {
 
     /* ---- STEP 3: VOICEMAIL (Slybroadcast ringless voicemail) ---- */
     if (step === "text2" || step === "voicemail") {
-      if (!slyConfigured()) { ST.contactStep[o.id] = "call"; continue; }
-      var d3 = digitsOf(o.phone);
+      if (!slyConfigured()) { ST.contactStep[o.id] = "closeout"; continue; }
+      var d3 = stepPhone;
       if (!d3) { STATS.noPhone.push(o.id); continue; }
       var vprev = ST.voicemails[o.id];
       if (vprev && vprev.date === ET.today) { STATS.already.push(o.id + "(voicemail today)"); continue; }
-      if (!canStart(12000)) { STATS.deferred.push(o.id + "(time)"); break; }
+      if (!canStart(12000)) { STATS.deferred.push(o.id + "(time)"); continue; }
       var vr = await slySendVoicemail(o, d3);
       if (vr.ok) {
         ST.voicemails[o.id] = { date: ET.today, phone: d3, ts: new Date(NOW).toISOString(), sessionId: vr.sessionId || "" };
         STATS.voicemails.push(o.id);
-        ST.contactStep[o.id] = "voicemail";
+        ST.contactStep[o.id] = "closeout";
         if (canStart(9000)) {
           var lvr = await logAttempt(niisTab, o.id, "Left message (Automated Slybroadcast voicemail).");
           niisTab = lvr.tab || niisTab;
@@ -5127,7 +5051,7 @@ try {
         continue;
       }
       STATS.errors.push(o.id + ":voicemail:" + (vr.err || "unverified"));
-      ST.contactStep[o.id] = "call";
+      ST.contactStep[o.id] = "closeout";
       continue; /* fall through to call on next run if Slybroadcast fails */
     }
 
@@ -5137,19 +5061,19 @@ try {
         ST.contactStep[o.id] = "closeout";
         continue;
       }
-      var d4 = digitsOf(o.phone);
+      var d4 = stepPhone;
       if (!d4) { STATS.noPhone.push(o.id); continue; }
       /* Only place calls during business hours */
       if (!isBusinessHoursET(NOW)) {
         STATS.deferred.push(o.id + "(outside business hours)");
-        break;
+        continue;
       }
       if (!canStart(16000)) break;
 
       /* Place Twilio call that connects to phone agent */
       var callResult = await placeTwilioCallback(d4);
       if (callResult.ok) {
-        ST.contactStep[o.id] = "call";
+        ST.contactStep[o.id] = "closeout";
         STATS.voicemailCallbacks.push(o.id + "(manual-outbound-call)");
         /* Log the call attempt */
         if (canStart(9000)) {
@@ -5179,7 +5103,7 @@ try {
         }
       }
 
-      if (!canStart(17000)) { STATS.closeDeferred.push(o.id + "(time)"); break; }
+      if (!canStart(17000)) { STATS.closeDeferred.push(o.id + "(time)"); continue; }
 
       var cr = await closeOrder(niisTab, o.id, "Outreach complete: text → text → voicemail → call. No response. Closing out per client policy.");
       if (cr.ok) {
@@ -5196,7 +5120,7 @@ try {
     }
 
     /* Unknown step - reset to text1 */
-    ST.contactStep[o.id] = "text1";
+    ST.contactStep[o.id] = "closeout";
   }  /* ---- verify texts / attempt logs / close-outs against the live queue ---- */
   STATS.queueAfter = null;
   if (canStart(6000)) {

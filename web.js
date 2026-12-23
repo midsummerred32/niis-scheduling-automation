@@ -416,7 +416,12 @@ async function searchNiisOrders(query, type, fresh) {
           replyAction: rp ? (rp.action || '') : '',
           bookedStart: rp && rp.booked ? (rp.booked.start || '') : '',
           replyText: rp && rp.text ? String(rp.text).slice(0, 120) : '',
-          deferredUntil: du ? { until: du.until || du.date || null, date: du.date || (du.until ? String(du.until).slice(0, 10) : '') } : { until: null, date: '' }
+          deferredUntil: du ? { until: du.until || du.date || null, date: du.date || (du.until ? String(du.until).slice(0, 10) : '') } : { until: null, date: '' },
+          contactStep: ST.contactStep[o.id] || 'text1',
+          contactPhone: ST.contactInfo[o.id] && ST.contactInfo[o.id].phone ? ST.contactInfo[o.id].phone : (o.phone || ''),
+          contactEmail: ST.contactInfo[o.id] && ST.contactInfo[o.id].email ? ST.contactInfo[o.id].email : '',
+          emailsSent: !!ST.emailsSent[o.id],
+          voicemails: !!ST.voicemails[o.id]
         };
       });
       result = {
@@ -792,6 +797,13 @@ async function buildSummary(user) {
     contactsCount = Array.isArray(cs) ? cs.length : 0;
   } catch (e) {}
 
+  // contact pipeline step counts
+  const contactSteps = {text1: 0, text2: 0, voicemail: 0, call: 0, closeout: 0};
+  Object.keys(cold.contactStep || {}).forEach(function (id) {
+    const step = cold.contactStep[id];
+    if (contactSteps.hasOwnProperty(step)) contactSteps[step]++;
+  });
+
   return {
     now: new Date(now).toISOString(),
     today: et.today,
@@ -817,6 +829,7 @@ async function buildSummary(user) {
       queue: queueCount,
       textedTotal: Object.keys(cold.texted || {}).length,
       contactsCount: contactsCount,
+      contactSteps: {text1: 0, text2: 0, voicemail: 0, call: 0, closeout: 0},
       remindersToday: appointments.filter(function (a) { return a.isToday && a.reminderSent; }).length,
       voicemailsToday: voicemails.filter(function (v) { return v.date === et.today; }).length,
       voiceCallsToday: voiceCalls.filter(function (c) { var ms = Date.parse(c.at || c.startedAt || ''); return !isNaN(ms) && etDate(ms) === et.today; }).length,
@@ -833,6 +846,7 @@ async function buildSummary(user) {
     appointmentsByWeek: appointmentsByWeek,
     activityDaily: activityDaily,
     replyActions: replyActions,
+    contactSteps: contactSteps,
     textedToday: textedToday,
     voicemails: voicemails.slice(0, 10),
     recentClosed: recentClosed,
@@ -1411,6 +1425,13 @@ const server = http.createServer(async function (req, res) {
     if (url.pathname === '/auth/logout') {
       return handleLogout(req, res);
     }
+    if (req.method === 'GET' && url.pathname === '/favicon.ico') {
+      try {
+        return send(res, 200, 'image/x-icon', fs.readFileSync(path.join(VENDOR_DIR, 'favicon.ico')));
+      } catch (e) {
+        return send(res, 404, 'text/plain', 'Not found');
+      }
+    }
     const user = getAuthUser(req);
     if (!user) {
       const wantsHtml = String(req.headers.accept || '').indexOf('text/html') >= 0;
@@ -1435,7 +1456,8 @@ const server = http.createServer(async function (req, res) {
     if (req.method === 'GET' && url.pathname.indexOf('/vendor/') === 0) {
       const allowed = {
         '/vendor/bootstrap.min.css': ['bootstrap.min.css', 'text/css; charset=utf-8'],
-        '/vendor/bootstrap.bundle.min.js': ['bootstrap.bundle.min.js', 'text/javascript; charset=utf-8']
+        '/vendor/bootstrap.bundle.min.js': ['bootstrap.bundle.min.js', 'text/javascript; charset=utf-8'],
+        '/vendor/favicon.ico': ['favicon.ico', 'image/x-icon']
       };
       const hit = allowed[url.pathname];
       if (!hit) return send(res, 404, 'text/plain', 'Not found');
