@@ -379,7 +379,8 @@ function msgFor(o) {
   return "Property: " + o.address + ", " + o.city + "\n\n" +
     "Hi, I'm Matt Leavitt, working with USAA Insurance to schedule your homeowner's insurance photos. " +
     "I'll photograph your kitchen, bathrooms, living room, basement mechanical, and home exterior. " +
-    "No bedrooms. It takes 5-10 minutes. " + cta + " Thanks, Matt.";
+    "No bedrooms. It takes 5-10 minutes. " +
+    "If you'd rather just provide a lockbox code, that's OK too — text me the code and no one needs to be home. " + cta + " Thanks, Matt.";
 }
 
 function digitsOf(p) {
