@@ -581,6 +581,99 @@ function pipelineRulesFromSettings() {
     closeoutDelayHours: intSetting('pipelineCloseoutDelayHours', 24, 0, 168)
   };
 }
+/* Build the Human Review queue from reply.json. Items are pending until their
+ * id is present in reply.resolvedManual (set by the dashboard Mark resolved
+ * buttons, /api/human-issues/resolve, /api/customer-replies/resolve, or the
+ * Telegram /resolve command). */
+const REVIEW_CATEGORY_LABELS = {
+  human: 'Human intervention',
+  manual: 'Customer reply',
+  automation: 'Reply issue'
+};
+function collectHumanReview(reply) {
+  reply = reply || {};
+  const resolvedManual = reply.resolvedManual || {};
+  const items = [];
+  const seen = {};
+  function add(it) {
+    const key = it.category + '|' + it.id;
+    if (seen[key]) return;
+    seen[key] = true;
+    const resolvedAt = resolvedManual[it.id] ? String(resolvedManual[it.id]) : '';
+    it.resolved = !!resolvedAt;
+    it.resolvedAt = resolvedAt;
+    it.categoryLabel = REVIEW_CATEGORY_LABELS[it.category] || it.category || 'Review';
+    items.push(it);
+  }
+  Object.keys(reply.humanHold || {}).forEach(function (key) {
+    const raw = reply.humanHold[key];
+    const parts = String(key).split('|');
+    let detail = '';
+    let at = '';
+    if (raw && typeof raw === 'object') {
+      detail = raw.text ? String(raw.text) : '';
+      at = raw.at || raw.ts || '';
+    } else if (typeof raw === 'string') {
+      detail = raw;
+    }
+    add({
+      id: key,
+      orderId: parts[0] || 'unknown',
+      category: 'human',
+      text: parts.slice(1).join('|') || detail,
+      at: at
+    });
+  });
+  Object.keys(reply.replies || {}).forEach(function (id) {
+    const r = reply.replies[id] || {};
+    const action = r.action || '';
+    if (action === 'manual') {
+      if (r.human) return; /* a human already replied in this thread */
+      add({
+        id: id,
+        orderId: id,
+        category: 'manual',
+        text: r.text || '',
+        at: r.at || ''
+      });
+    } else if (action === 'error' || action === 'propose-failed' || action === 'booked-manual') {
+      add({
+        id: id,
+        orderId: id,
+        category: 'automation',
+        text: r.text || '',
+        detail: r.note || r.err || '',
+        at: r.at || ''
+      });
+    }
+  });
+  const pending = items.filter(function (x) { return !x.resolved; });
+  const resolved = items.filter(function (x) { return x.resolved; });
+  pending.sort(function (a, b) {
+    const ta = Date.parse(a.at || '') || 0;
+    const tb = Date.parse(b.at || '') || 0;
+    if (tb !== ta) return tb - ta;
+    return String(b.id).localeCompare(String(a.id));
+  });
+  resolved.sort(function (a, b) {
+    const ta = Date.parse(a.resolvedAt || '') || 0;
+    const tb = Date.parse(b.resolvedAt || '') || 0;
+    if (tb !== ta) return tb - ta;
+    return String(b.id).localeCompare(String(a.id));
+  });
+  const counts = { human: 0, manual: 0, automation: 0 };
+  pending.forEach(function (x) {
+    if (counts[x.category] != null) counts[x.category]++;
+  });
+  return {
+    pending: pending.length,
+    resolved: resolved.length,
+    total: items.length,
+    counts: counts,
+    pendingItems: pending.slice(0, 200),
+    resolvedItems: resolved.slice(0, 100)
+  };
+}
 function currentUiSettings() {
   const settings = readJson(path.join(STATE_DIR, 'settings.json')) || {};
   const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
@@ -871,6 +964,7 @@ async function buildSummary(user) {
     const step = cold.contactStep[id];
     if (contactSteps.hasOwnProperty(step)) contactSteps[step]++;
   });
+  const humanReview = collectHumanReview(reply);
 
   return {
     now: new Date(now).toISOString(),
@@ -882,6 +976,7 @@ async function buildSummary(user) {
     alertsOff: !!reply.alertsOff,
     holiday: holidayName(et.today) || '',
     pipeline: pipelineRulesFromSettings(),
+    review: humanReview,
     counts: {
       textedToday: textedToday.length,
       pendingLogs: pendingLogs.length,
@@ -889,6 +984,7 @@ async function buildSummary(user) {
       closedTotal: Object.keys(cold.closed || {}).length,
       replies: replies.length,
       manualReplies: replies.filter(function (r) { return r.action === 'manual' || r.action === 'error' || r.action === 'propose-failed' || r.action === 'booked-manual'; }).length,
+      reviewPending: humanReview.pending,
       bookedReplies: replies.filter(function (r) { return r.action === 'booked' && r.booked; }).length,
       appointmentsUpcoming: upcomingAppointments.length,
       appointmentsToday: appointments.filter(function (a) { return a.isToday; }).length,
@@ -1686,6 +1782,35 @@ const server = http.createServer(async function (req, res) {
       });
       issues.sort(function (a, b) { return (a.id < b.id ? 1 : (a.id > b.id ? -1 : 0)); });
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, issues: issues }));
+    }
+    if (req.method === 'GET' && url.pathname === '/api/review') {
+      const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, review: collectHumanReview(reply) }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/review/resolve') {
+      const body = await readBody(req);
+      const issueId = String(body.issueId || '').trim();
+      if (!issueId) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Missing issue id.' }));
+      const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      if (!reply.resolvedManual) reply.resolvedManual = {};
+      reply.resolvedManual[issueId] = new Date().toISOString();
+      writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply);
+      appendLog('WEB UI: human review item ' + issueId + ' resolved');
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, resolvedAt: reply.resolvedManual[issueId] }));
+    }
+    if (req.method === 'POST' && url.pathname === '/api/review/reopen') {
+      const body = await readBody(req);
+      const issueId = String(body.issueId || '').trim();
+      if (!issueId) return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Missing issue id.' }));
+      const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      let reopened = false;
+      if (reply.resolvedManual && reply.resolvedManual[issueId]) {
+        delete reply.resolvedManual[issueId];
+        writeJsonAtomic(path.join(STATE_DIR, 'reply.json'), reply);
+        appendLog('WEB UI: human review item ' + issueId + ' reopened');
+        reopened = true;
+      }
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, reopened: reopened }));
     }
     if (req.method === 'GET' && url.pathname === '/api/customer-replies') {
       const reply = readJson(path.join(STATE_DIR, 'reply.json'));

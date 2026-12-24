@@ -102,6 +102,18 @@ closeout**.
   after the last text before closeout (`pipelineCloseoutDelayHours`, default 24,
   0–168) are also editable in Settings and apply on the next run without a restart.
 
+### Human Review page (Dashboard web UI)
+The **Human Review** page (nav button with a red pending-count badge) lists items that
+need a person: unresolved manual customer replies (`action: "manual"` without `human`),
+automation reply failures (`error`, `propose-failed`, `booked-manual`), and human-held
+threads (`reply.humanHold`). `GET /api/review` and `summary.review` return
+`{ pending, resolved, counts: { human, manual, automation }, pendingItems, resolvedItems }`.
+Tabs filter **Pending / Resolved / All** and by type; **Mark resolved** posts
+`/api/review/resolve` and **Reopen** posts `/api/review/reopen` (both update
+`reply.json → resolvedManual`). The nav badge, page counts, and the browser-tab `(N)` title
+prefix update on every auto-refresh; the Dashboard **Needs attention** KPI shows the same
+pending count and opens the page.
+
 ### Contact Pipeline card (Dashboard web UI)
 The Dashboard's **Contact Pipeline** card shows clickable stage badges with order
 counts (First text, Second text, Voicemail, Call, Closeout). Clicking a stage expands
@@ -213,8 +225,8 @@ address is available (Gmail API via OAuth).
 | `holidays.js` | Shared US holiday/office-closure calendar used by the scheduler and web dashboard (`HOLIDAYS_DISABLED=1` bypass for testing). |
 | `automation_source.js` | Shared automation source (both roles). Credential placeholders (`__NIIS_USER__` etc.) substituted from env at runtime by `app.js`. **Source of truth for behavior.** |
 | `shim.js` | `createTools` — minimal browser tool surface (`tools.browser.*`) used by `automation_source.js`. |
-| `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/pipeline`, `/api/voice/call`, `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/feature-request`, `/vendor/*` (local Bootstrap assets), plus Twilio webhooks at `/voice/*`. |
-| `web_ui.html` | Bootstrap 5 dashboard UI: dark/light theme, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, appointments by week, reply outcomes), clickable Contact Pipeline stages with per-order stage moves, order search, Phone agent manual-call form, reschedule controls, defer badges, settings incl. pipeline rules, recent calls, queue reports. |
+| `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/pipeline`, `/api/review`, `/api/review/resolve`, `/api/review/reopen`, `/api/voice/call`, `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/feature-request`, `/vendor/*` (local Bootstrap assets), plus Twilio webhooks at `/voice/*`. |
+| `web_ui.html` | Bootstrap 5 dashboard UI: dark/light theme, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, appointments by week, reply outcomes), clickable Contact Pipeline stages with per-order stage moves, Human Review page with pending-count nav notification badge (filters, mark resolved/reopen, open order), order search, Phone agent manual-call form, reschedule controls, defer badges, settings incl. pipeline rules, recent calls, queue reports. |
 | `vendor/` | Locally vendored Bootstrap 5.3.3 (`bootstrap.min.css`, `bootstrap.bundle.min.js`) served from `/vendor/*` — no CDN dependency. |
 | `voice.js` | Inbound phone agent + Twilio webhooks (`/voice/incoming`, `/voice/fallback`, `/voice/callback`, `/voice/manual`, `/voice/step`, `/voice/status`, `/voice/sms`). Talks to reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`. |
 | `.env.example` | Placeholder config template (never real secrets). Real `.env` lives only on the production VM, mode `600`. |
@@ -410,6 +422,9 @@ API endpoints:
 - GET /api/settings — returns current settings (defaults filled from env; `voiceSmsLink`, `remindersEnabled`, pipeline step switches returned as booleans, numeric caps/waits as numbers)
 - POST /api/settings — accepts JSON: { paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled?, pipelineText1Enabled?, pipelineText2Enabled?, pipelineVoicemailEnabled?, pipelineCallEnabled?, pipelineCloseoutEnabled?, pipelineTextGapHours?, pipelineCloseoutDelayHours? } and writes state/settings.json plus reply.json for pause/alerts flags
 - GET /api/pipeline?step=<text1|text2|voicemail|call|closeout> — counts, pipeline rules, and orders at the requested stage (from cold.json/reply.json)
+- GET /api/review — human review queue (pending/resolved counts and items from reply.json)
+- POST /api/review/resolve — marks a review item resolved (`{ issueId }`, writes reply.json resolvedManual)
+- POST /api/review/reopen — reopens a resolved review item (`{ issueId }`)
 
 ### Human message detection
 When a human sends a different message in a GV thread after the automation's last

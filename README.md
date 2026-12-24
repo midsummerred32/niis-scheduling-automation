@@ -127,10 +127,15 @@ reminder texts.
   badges are clickable: pick a stage to see its orders and move an order to another
   step from a dropdown. Includes a live **NIIS order search** (by order
   id, last name, address, or policy; direct HTTP login session) with NIIS status,
-  appointment time, and automation history. A **Customer replies & tapbacks needing human review**
-  card lists manual replies that need attention with **Mark resolved** buttons, and
-  reaction-only tapback messages are skipped rather than escalated. Order search rows
-  carry a defer badge with **Defer** / **Undo** controls.
+  appointment time, and automation history. A **Human Review** page in the top navigation
+  pulls customer replies needing a person (manual replies, reply errors/booked-manual
+  follow-ups, and human-held threads) into one queue with **Pending / Resolved / All** and
+  type filters. Its nav button shows a red **notification counter** of pending items (also
+  shown as `(N)` in the browser tab title); each row has **View** (opens the order in
+  Orders search), **Mark resolved**, and **Reopen**. The Dashboard **Needs attention** KPI
+  shows the pending count and links to the page. Reaction-only tapback messages are skipped
+  rather than escalated. Order search rows carry a defer badge with **Defer** / **Undo**
+  controls.
 - **Inbound phone agent** — optional. Forward the Google Voice number to a Twilio
   number; Twilio rings a human first, and if nobody answers, `voice.js` (mounted at
   `/voice/*` on the dashboard server) runs a speech-driven agent using Twilio's built-in
@@ -203,7 +208,7 @@ runtime settings without editing `.env` or restarting containers:
 | **Hours between 1st and 2nd text** | Minimum wait before the second text (`pipelineTextGapHours`, default 24, range 0–168) |
 | **Hours after last text before closeout** | Wait before closing out after the last text (`pipelineCloseoutDelayHours`, default 24, range 0–168) |
 
-Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Numeric fields (`maxTexts`, `maxCloses`, `maxReplyReads`, `pipelineTextGapHours`, `pipelineCloseoutDelayHours`) sent as an empty string reset that stored override to its default. Web UI changes made while a reply or cold run is in flight (pause/alerts, deferrals, resolved items, reschedule requests, pipeline step moves) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled?, pipelineText1Enabled?, pipelineText2Enabled?, pipelineVoicemailEnabled?, pipelineCallEnabled?, pipelineCloseoutEnabled?, pipelineTextGapHours?, pipelineCloseoutDelayHours? }`). Pipeline card data: `GET /api/pipeline?step=text1|text2|voicemail|call|closeout`.
+Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Numeric fields (`maxTexts`, `maxCloses`, `maxReplyReads`, `pipelineTextGapHours`, `pipelineCloseoutDelayHours`) sent as an empty string reset that stored override to its default. Web UI changes made while a reply or cold run is in flight (pause/alerts, deferrals, resolved items, reschedule requests, pipeline step moves) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled?, pipelineText1Enabled?, pipelineText2Enabled?, pipelineVoicemailEnabled?, pipelineCallEnabled?, pipelineCloseoutEnabled?, pipelineTextGapHours?, pipelineCloseoutDelayHours? }`). Pipeline card data: `GET /api/pipeline?step=text1|text2|voicemail|call|closeout`. Human review: `GET /api/review`, `POST /api/review/resolve { issueId }`, `POST /api/review/reopen { issueId }`.
 
 Also note: when a human message is detected in a Google Voice thread (after the automation's last template message), the thread is recorded as human-handled and a Telegram alert is sent — the order is **not** auto-flagged into hard manual hold state; you decide via `/resolve`, `/close`, or `/reply`.
 
