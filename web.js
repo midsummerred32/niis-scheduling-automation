@@ -792,9 +792,11 @@ async function buildSummary(user) {
     replyActions[a] = (replyActions[a] || 0) + 1;
   });
   let contactsCount = 0;
+  let contactsList = [];
   try {
     const cs = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'contacts.json'), 'utf8') || '[]');
     contactsCount = Array.isArray(cs) ? cs.length : 0;
+    contactsList = Array.isArray(cs) ? cs : [];
   } catch (e) {}
 
   // contact pipeline step counts
@@ -847,6 +849,7 @@ async function buildSummary(user) {
     activityDaily: activityDaily,
     replyActions: replyActions,
     contactSteps: contactSteps,
+    contacts: contactsList,
     textedToday: textedToday,
     voicemails: voicemails.slice(0, 10),
     recentClosed: recentClosed,
