@@ -1625,6 +1625,45 @@ const server = http.createServer(async function (req, res) {
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
     }
 
+    if (req.method === 'POST' && url.pathname.indexOf('/api/orders/') === 0) {
+      const segs = url.pathname.split('/');
+      const orderId = decodeURIComponent(segs[3] || '');
+      if (orderId && url.pathname.indexOf('/step') === url.pathname.length - 5) {
+        try {
+          const body = await readBody(req);
+          const step = String(body.step || '').trim();
+          const allowedSteps = ['text1', 'text2', 'voicemail', 'call', 'closeout'];
+          if (allowedSteps.indexOf(step) < 0) throw new Error('Invalid step.');
+          const coldFile = path.join(STATE_DIR, 'cold.json');
+          const cold = readJson(coldFile) || {};
+          if (!cold.contactStep) cold.contactStep = {};
+          if (step === 'closeout') { delete cold.contactStep[orderId]; }
+          else { cold.contactStep[orderId] = step; }
+          if (step === 'text1') { delete cold.texted[orderId]; delete cold.voicemails[orderId]; }
+          writeJsonAtomic(coldFile, cold);
+          appendLog('WEB UI: set contact step for order ' + orderId + ' to ' + step);
+          return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, step: step }));
+        } catch (e) {
+          return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: String(e.message || e) }));
+        }
+      }
+      if (orderId && url.pathname.indexOf('/reset') === url.pathname.length - 6) {
+        try {
+          const coldFile = path.join(STATE_DIR, 'cold.json');
+          const cold = readJson(coldFile) || {};
+          if (!cold.contactStep) cold.contactStep = {};
+          cold.contactStep[orderId] = 'text1';
+          delete cold.texted[orderId];
+          delete cold.voicemails[orderId];
+          if (cold.closed) delete cold.closed[orderId];
+          writeJsonAtomic(coldFile, cold);
+          appendLog('WEB UI: reset order ' + orderId + ' back to text1');
+          return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true }));
+        } catch (e) {
+          return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: String(e.message || e) }));
+        }
+      }
+    }
     if (req.method === 'POST' && url.pathname.indexOf('/api/orders/') === 0 && url.pathname.indexOf('/contact') === url.pathname.length - 8) {
       const segments = url.pathname.split('/');
       const orderId = decodeURIComponent(segments[3] || '');
