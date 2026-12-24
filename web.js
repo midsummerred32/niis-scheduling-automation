@@ -401,9 +401,33 @@ async function searchNiisOrders(query, type, fresh) {
         throw new Error('NIIS login failed');
       }
       const parsed = parseOrderSearchHtml(r.text);
-      const cold = readJson(path.join(STATE_DIR, 'cold.json'));
-      const reply = readJson(path.join(STATE_DIR, 'reply.json'));
+      const cold = readJson(path.join(STATE_DIR, 'cold.json')) || {};
+      const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
       const today = etParts(now).today;
+      /* Build the contact/sequence state for the search rows, mirroring how the
+       * automation merges manually saved contacts over cold.json contactInfo. */
+      const contactInfo = Object.assign({}, cold.contactInfo || {});
+      try {
+        const rawContacts = JSON.parse(fs.readFileSync(path.join(STATE_DIR, 'contacts.json'), 'utf8') || '[]');
+        if (Array.isArray(rawContacts)) {
+          rawContacts.forEach(function (c) {
+            if (!c || !c.id) return;
+            const cur = contactInfo[c.id] || { phone: '', email: '', preferredContact: '', notes: '' };
+            contactInfo[c.id] = {
+              phone: String(c.phone || cur.phone || ''),
+              email: String(c.email || cur.email || ''),
+              preferredContact: String(c.preferred_contact || cur.preferredContact || ''),
+              notes: String(c.notes || cur.notes || '')
+            };
+          });
+        }
+      } catch (e) { /* contacts.json optional */ }
+      const ST = {
+        contactStep: cold.contactStep || {},
+        contactInfo: contactInfo,
+        emailsSent: cold.emailsSent || {},
+        voicemails: cold.voicemails || {}
+      };
       parsed.orders.forEach(function (o) {
         const tx = cold.texted && cold.texted[o.id];
         const rp = reply.replies && reply.replies[o.id];
