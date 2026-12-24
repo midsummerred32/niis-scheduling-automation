@@ -508,7 +508,7 @@
           <button class="btn btn-sm btn-outline-secondary" type="button" id="btnOrderClear">Clear</button>
         </div>
       </form>
-      <div id="orderSearchResults" class="mt-3"></div>
+      <div id="orderSearchResultsOrders" class="mt-3"></div>
       <div id="orderDetailCard" class="card mb-3 d-none"></div>
     </div>
   </section>
@@ -1211,6 +1211,8 @@
     }).join('');
     $('orderSearchMeta').textContent = j.total + ' result' + (j.total === 1 ? '' : 's') + (j.cached ? ' · cached' : '') + ' · ' + fmtTs(j.searchedAt);
     $('orderSearchResults').innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order</th><th>Name / Policy</th><th>Address</th><th>Due</th><th>NIIS status</th><th>Automation</th><th>Deferred</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+      var o2 = $('orderSearchResultsOrders');
+      if (o2) { o2.innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order</th><th>Name / Policy</th><th>Address</th><th>Due</th><th>NIIS status</th><th>Automation</th><th>Deferred</th><th></th></tr></thead><tbody>' + rows + '</tbody></table></div>'; }
   }
 
   async function runOrderSearch(fresh) {
@@ -1218,7 +1220,9 @@
     var type = $('orderSearchType').value;
     if (!q) {
       $('orderSearchMeta').textContent = '';
-      $('orderSearchResults').innerHTML = '<div class="empty small">Enter an order id, last name, address, or policy to search NIIS.</div>';
+      var resEl = $('orderSearchResultsOrders');
+      if (resEl) { resEl.innerHTML = '<div class="empty small">Enter an order id, last name, address, or policy to search NIIS.</div>'; }
+      else { $('orderSearchResults').innerHTML = '<div class="empty small">Enter an order id, last name, address, or policy to search NIIS.</div>'; }
       return;
     }
     $('btnOrderSearch').disabled = true;
