@@ -94,6 +94,27 @@ closeout**.
   contact method. Better contact info found there overrides defaults.
 - Orders with no phone / no contact info are closed out with a **"no contact info"**
   comment so they are not re-queued endlessly.
+- **Pipeline rules (web UI):** each of the five steps can be toggled off in
+  Settings (`pipelineText1Enabled` … `pipelineCloseoutEnabled`; all default on).
+  A disabled step is skipped automatically to the next enabled step (if closeout
+  is disabled, orders stay at closeout and are not closed). The wait between the
+  first and second text (`pipelineTextGapHours`, default 24, 0–168) and the wait
+  after the last text before closeout (`pipelineCloseoutDelayHours`, default 24,
+  0–168) are also editable in Settings and apply on the next run without a restart.
+
+### Contact Pipeline card (Dashboard web UI)
+The Dashboard's **Contact Pipeline** card shows clickable stage badges with order
+counts (First text, Second text, Voicemail, Call, Closeout). Clicking a stage expands
+`GET /api/pipeline?step=<step>`, listing the orders currently at that step with known
+phone, last text/voicemail/email times, reply info, notes, and whether the order is
+closed. Each row has a **Move to stage** dropdown that calls
+`POST /api/orders/{id}/step` (`{ "step": "text1|text2|voicemail|call|closeout" }`)
+and a **View** button that opens the order search on the Orders page. Moving an
+order writes `state/cold.json` directly (`contactStep`); moving back to 1st text
+also clears its `texted`/`voicemails`/`closed` entries, and moving out of closeout
+clears `closed`. Dashboard edits made during an in-flight cold run are merged back
+in `app.js` so they are not overwritten. Disabled steps show an `off` marker on the
+badge.
 
 ### Rescheduling booked appointments
 Booked customers stay watched after their order leaves the queue. Concrete new time
@@ -192,8 +213,8 @@ address is available (Gmail API via OAuth).
 | `holidays.js` | Shared US holiday/office-closure calendar used by the scheduler and web dashboard (`HOLIDAYS_DISABLED=1` bypass for testing). |
 | `automation_source.js` | Shared automation source (both roles). Credential placeholders (`__NIIS_USER__` etc.) substituted from env at runtime by `app.js`. **Source of truth for behavior.** |
 | `shim.js` | `createTools` — minimal browser tool surface (`tools.browser.*`) used by `automation_source.js`. |
-| `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/voice/call`, `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/feature-request`, `/vendor/*` (local Bootstrap assets), plus Twilio webhooks at `/voice/*`. |
-| `web_ui.html` | Bootstrap 5 dashboard UI: dark/light theme, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, appointments by week, reply outcomes), order search, Phone agent manual-call form, reschedule controls, defer badges, settings, recent calls, queue reports. |
+| `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/pipeline`, `/api/voice/call`, `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/feature-request`, `/vendor/*` (local Bootstrap assets), plus Twilio webhooks at `/voice/*`. |
+| `web_ui.html` | Bootstrap 5 dashboard UI: dark/light theme, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, appointments by week, reply outcomes), clickable Contact Pipeline stages with per-order stage moves, order search, Phone agent manual-call form, reschedule controls, defer badges, settings incl. pipeline rules, recent calls, queue reports. |
 | `vendor/` | Locally vendored Bootstrap 5.3.3 (`bootstrap.min.css`, `bootstrap.bundle.min.js`) served from `/vendor/*` — no CDN dependency. |
 | `voice.js` | Inbound phone agent + Twilio webhooks (`/voice/incoming`, `/voice/fallback`, `/voice/callback`, `/voice/manual`, `/voice/step`, `/voice/status`, `/voice/sms`). Talks to reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`. |
 | `.env.example` | Placeholder config template (never real secrets). Real `.env` lives only on the production VM, mode `600`. |
@@ -381,10 +402,14 @@ string reset that stored override to the default.
 | Voice human number | Number to ring first before the voice agent (overrides VOICE_HUMAN_NUMBER) |
 | Post-call GV SMS | Enable / disable Google Voice SMS after agent calls (overrides VOICE_SMS_LINK) |
 | Conflict exempt orders | Comma-separated order/event IDs skipped by the conflict scanner (overrides CONFLICT_EXEMPT_ORDERS) |
+| Contact Pipeline steps | Switches for 1st text, 2nd text, Voicemail, Call, Closeout (`pipelineText1Enabled`, `pipelineText2Enabled`, `pipelineVoicemailEnabled`, `pipelineCallEnabled`, `pipelineCloseoutEnabled`; default on). Disabled steps are skipped automatically. |
+| Hours between 1st and 2nd text | `pipelineTextGapHours` (default 24, range 0–168; empty resets to default) |
+| Hours after last text before closeout | `pipelineCloseoutDelayHours` (default 24, range 0–168; empty resets to default) |
 
 API endpoints:
-- GET /api/settings — returns current settings (defaults filled from env; `voiceSmsLink` and `remindersEnabled` returned as booleans, numeric caps as numbers)
-- POST /api/settings — accepts JSON: { paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled? } and writes state/settings.json plus reply.json for pause/alerts flags
+- GET /api/settings — returns current settings (defaults filled from env; `voiceSmsLink`, `remindersEnabled`, pipeline step switches returned as booleans, numeric caps/waits as numbers)
+- POST /api/settings — accepts JSON: { paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled?, pipelineText1Enabled?, pipelineText2Enabled?, pipelineVoicemailEnabled?, pipelineCallEnabled?, pipelineCloseoutEnabled?, pipelineTextGapHours?, pipelineCloseoutDelayHours? } and writes state/settings.json plus reply.json for pause/alerts flags
+- GET /api/pipeline?step=<text1|text2|voicemail|call|closeout> — counts, pipeline rules, and orders at the requested stage (from cold.json/reply.json)
 
 ### Human message detection
 When a human sends a different message in a GV thread after the automation's last

@@ -561,9 +561,30 @@ function boolFromSetting(v, fallback) {
   if (v === undefined || v === null || v === '') return fallback;
   return !(v === false || v === 'false' || v === 0 || v === '0');
 }
+const PIPELINE_STEPS = ['text1', 'text2', 'voicemail', 'call', 'closeout'];
+function pipelineRulesFromSettings() {
+  const settings = readJson(path.join(STATE_DIR, 'settings.json')) || {};
+  function intSetting(key, def, min, max) {
+    const v = settings[key];
+    if (v === undefined || v === null || v === '') return def;
+    const n = Number(v);
+    if (!isFinite(n)) return def;
+    return Math.max(min, Math.min(max, Math.floor(n)));
+  }
+  return {
+    text1Enabled: boolFromSetting(settings.pipelineText1Enabled, true),
+    text2Enabled: boolFromSetting(settings.pipelineText2Enabled, true),
+    voicemailEnabled: boolFromSetting(settings.pipelineVoicemailEnabled, true),
+    callEnabled: boolFromSetting(settings.pipelineCallEnabled, true),
+    closeoutEnabled: boolFromSetting(settings.pipelineCloseoutEnabled, true),
+    textGapHours: intSetting('pipelineTextGapHours', 24, 0, 168),
+    closeoutDelayHours: intSetting('pipelineCloseoutDelayHours', 24, 0, 168)
+  };
+}
 function currentUiSettings() {
   const settings = readJson(path.join(STATE_DIR, 'settings.json')) || {};
   const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
+  const pipeline = pipelineRulesFromSettings();
   return {
     paused: !!reply.paused,
     alertsOff: !!reply.alertsOff,
@@ -576,7 +597,14 @@ function currentUiSettings() {
     maxTexts: settings.maxTexts !== undefined && settings.maxTexts !== '' && isFinite(Number(settings.maxTexts)) ? Number(settings.maxTexts) : 40,
     maxCloses: settings.maxCloses !== undefined && settings.maxCloses !== '' && isFinite(Number(settings.maxCloses)) ? Number(settings.maxCloses) : 1,
     maxReplyReads: settings.maxReplyReads !== undefined && settings.maxReplyReads !== '' && isFinite(Number(settings.maxReplyReads)) ? Number(settings.maxReplyReads) : 5,
-    remindersEnabled: boolFromSetting(settings.remindersEnabled, true)
+    remindersEnabled: boolFromSetting(settings.remindersEnabled, true),
+    pipelineText1Enabled: pipeline.text1Enabled,
+    pipelineText2Enabled: pipeline.text2Enabled,
+    pipelineVoicemailEnabled: pipeline.voicemailEnabled,
+    pipelineCallEnabled: pipeline.callEnabled,
+    pipelineCloseoutEnabled: pipeline.closeoutEnabled,
+    pipelineTextGapHours: pipeline.textGapHours,
+    pipelineCloseoutDelayHours: pipeline.closeoutDelayHours
   };
 }
 
@@ -853,6 +881,7 @@ async function buildSummary(user) {
     paused: !!reply.paused,
     alertsOff: !!reply.alertsOff,
     holiday: holidayName(et.today) || '',
+    pipeline: pipelineRulesFromSettings(),
     counts: {
       textedToday: textedToday.length,
       pendingLogs: pendingLogs.length,
@@ -1528,6 +1557,61 @@ const server = http.createServer(async function (req, res) {
       const result = await handleRescheduleBatch(body, user);
       return send(res, result.ok ? 200 : 400, 'application/json', JSON.stringify(result));
     }
+    if (req.method === 'GET' && url.pathname === '/api/pipeline') {
+      const cold = readJson(path.join(STATE_DIR, 'cold.json')) || {};
+      const reply = readJson(path.join(STATE_DIR, 'reply.json')) || {};
+      const rules = pipelineRulesFromSettings();
+      const rawSteps = cold.contactStep || {};
+      const stepOf = function (id) {
+        const st = rawSteps[id];
+        return PIPELINE_STEPS.indexOf(st) >= 0 ? st : 'text1';
+      };
+      const counts = { text1: 0, text2: 0, voicemail: 0, call: 0, closeout: 0 };
+      const ids = Object.keys(rawSteps);
+      ids.forEach(function (id) { counts[stepOf(id)]++; });
+      const reqStep = String(url.searchParams.get('step') || '').trim();
+      if (reqStep && PIPELINE_STEPS.indexOf(reqStep) < 0) {
+        return send(res, 400, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'Invalid pipeline step.' }));
+      }
+      let orders = [];
+      if (reqStep) {
+        const info = cold.contactInfo || {};
+        const texted = cold.texted || {};
+        const voicemails = cold.voicemails || {};
+        const emailsSent = cold.emailsSent || {};
+        const closed = cold.closed || {};
+        const replies = reply.replies || {};
+        orders = ids.filter(function (id) { return stepOf(id) === reqStep; }).map(function (id) {
+          const ci = info[id] || {};
+          const tx = texted[id] || null;
+          const vm = voicemails[id] || null;
+          const em = emailsSent[id] || null;
+          const rp = replies[id] || null;
+          const cl = closed[id] || null;
+          return {
+            id: id,
+            step: reqStep,
+            phone: String(ci.phone || (tx && tx.phone) || ''),
+            email: String(ci.email || ''),
+            preferredContact: String(ci.preferredContact || ''),
+            notes: String(ci.notes || ''),
+            lastTextAt: tx ? String(tx.ts || tx.date || '') : '',
+            lastTextDate: tx ? String(tx.date || '') : '',
+            voicemailAt: vm ? String(vm.ts || vm.date || '') : '',
+            emailSentAt: em ? String(em.ts || em.date || '') : '',
+            replyAction: rp ? String(rp.action || '') : '',
+            replyText: rp && rp.text ? String(rp.text).slice(0, 160) : '',
+            closedDate: cl ? String(cl.date || '') : ''
+          };
+        });
+        orders.sort(function (a, b) {
+          return String(b.lastTextAt || b.id).localeCompare(String(a.lastTextAt || a.id));
+        });
+      }
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({
+        ok: true, step: reqStep || null, counts: counts, rules: rules, orders: orders
+      }));
+    }
     if (req.method === 'GET' && url.pathname === '/api/orders') {
       const result = await searchNiisOrders(
         url.searchParams.get('q') || '',
@@ -1679,9 +1763,9 @@ const server = http.createServer(async function (req, res) {
           const coldFile = path.join(STATE_DIR, 'cold.json');
           const cold = readJson(coldFile) || {};
           if (!cold.contactStep) cold.contactStep = {};
-          if (step === 'closeout') { delete cold.contactStep[orderId]; }
-          else { cold.contactStep[orderId] = step; }
+          cold.contactStep[orderId] = step;
           if (step === 'text1') { delete cold.texted[orderId]; delete cold.voicemails[orderId]; }
+          if (step !== 'closeout' && cold.closed) delete cold.closed[orderId];
           writeJsonAtomic(coldFile, cold);
           appendLog('WEB UI: set contact step for order ' + orderId + ' to ' + step);
           return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, step: step }));
@@ -1780,7 +1864,13 @@ const server = http.createServer(async function (req, res) {
       if (body.conflictExemptOrders !== undefined) {
         settings.conflictExemptOrders = String(body.conflictExemptOrders).trim();
       }
-      for (const [field, label, min, max] of [['maxTexts', 'Max texts per run', 0, 500], ['maxCloses', 'Max close-outs per run', 0, 100], ['maxReplyReads', 'Max replies per run', 0, 100]]) {
+      for (const [field, label, min, max] of [
+        ['maxTexts', 'Max texts per run', 0, 500],
+        ['maxCloses', 'Max close-outs per run', 0, 100],
+        ['maxReplyReads', 'Max replies per run', 0, 100],
+        ['pipelineTextGapHours', 'Hours between 1st and 2nd text', 0, 168],
+        ['pipelineCloseoutDelayHours', 'Hours after last text before closeout', 0, 168]
+      ]) {
         if (body[field] === undefined) continue;
         if (body[field] === '' || body[field] === null) {
           delete settings[field];
@@ -1794,6 +1884,10 @@ const server = http.createServer(async function (req, res) {
       }
       if (body.remindersEnabled !== undefined) {
         settings.remindersEnabled = body.remindersEnabled === true || body.remindersEnabled === 'true';
+      }
+      for (const field of ['pipelineText1Enabled', 'pipelineText2Enabled', 'pipelineVoicemailEnabled', 'pipelineCallEnabled', 'pipelineCloseoutEnabled']) {
+        if (body[field] === undefined) continue;
+        settings[field] = body[field] === true || body[field] === 'true' || body[field] === 1 || body[field] === '1';
       }
 
       writeJsonAtomic(path.join(STATE_DIR, 'settings.json'), settings);
@@ -1810,6 +1904,11 @@ const server = http.createServer(async function (req, res) {
       if (body.maxCloses !== undefined) changed.push('maxCloses=' + (settings.maxCloses !== undefined ? settings.maxCloses : 'default'));
       if (body.maxReplyReads !== undefined) changed.push('maxReplyReads=' + (settings.maxReplyReads !== undefined ? settings.maxReplyReads : 'default'));
       if (body.remindersEnabled !== undefined) changed.push('remindersEnabled=' + settings.remindersEnabled);
+      if (body.pipelineTextGapHours !== undefined) changed.push('pipelineTextGapHours=' + (settings.pipelineTextGapHours !== undefined ? settings.pipelineTextGapHours : 'default'));
+      if (body.pipelineCloseoutDelayHours !== undefined) changed.push('pipelineCloseoutDelayHours=' + (settings.pipelineCloseoutDelayHours !== undefined ? settings.pipelineCloseoutDelayHours : 'default'));
+      for (const field of ['pipelineText1Enabled', 'pipelineText2Enabled', 'pipelineVoicemailEnabled', 'pipelineCallEnabled', 'pipelineCloseoutEnabled']) {
+        if (body[field] !== undefined) changed.push(field + '=' + settings[field]);
+      }
       appendLog('WEB UI: settings updated (' + changed.join(', ') + ')');
       return send(res, 200, 'application/json', JSON.stringify({ ok: true, settings: currentUiSettings() }));
     }

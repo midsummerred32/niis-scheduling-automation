@@ -18,7 +18,15 @@ reminder texts.
   scheduling text (per-county booking link), logs `Left message.` in NIIS, and closes
   out orders through the contact sequence: first text → second text → voicemail
   → call → closeout (closeout after 24 hours past last text). Alternate contact
-  info from order notes / special instructions is used when present.
+  info from order notes / special instructions is used when present. Steps and
+  wait times are adjustable from **Settings → Contact Pipeline rules**: enable or
+  disable any step (disabled steps are skipped automatically) and change the hours
+  between the 1st/2nd text (default 24h) and before closeout (default 24h).
+- **Contact Pipeline card** — on the Dashboard, click any stage badge (First text,
+  Second text, Voicemail, Call, Closeout) to expand the orders currently in that
+  stage. Each row shows known phone/text/email/reply details and a **Move to
+  stage** dropdown (plus **View** to open the order in NIIS search). Moving an
+  order writes `cold.json` immediately; the next automation run picks it up.
 - **Reply handling** — checked every 2 seconds all day on weekdays (real-time replies;
   cold texting stays 7:00 AM–6:00 PM ET; day-of reminders keep that window).
   Scans Google Voice threads, answers customer replies, proposes open
@@ -115,7 +123,9 @@ reminder texts.
   (upcoming + queue from the latest report)`), 14-day activity (texts / close-outs /
   replies), upcoming appointments by week, and reply outcomes. Auto-refresh is
   selectable (10s / 20s / 60s / off) and the automation log has a Copy button. Buttons
-  pause/resume the automation and toggle alerts. Includes a live **NIIS order search** (by order
+  pause/resume the automation and toggle alerts. The **Contact Pipeline** card's stage
+  badges are clickable: pick a stage to see its orders and move an order to another
+  step from a dropdown. Includes a live **NIIS order search** (by order
   id, last name, address, or policy; direct HTTP login session) with NIIS status,
   appointment time, and automation history. A **Customer replies & tapbacks needing human review**
   card lists manual replies that need attention with **Mark resolved** buttons, and
@@ -189,8 +199,11 @@ runtime settings without editing `.env` or restarting containers:
 | **Voice human number** | Number to ring first before the voice agent (overrides `VOICE_HUMAN_NUMBER`) |
 | **Post-call GV SMS** | Enable / disable Google Voice SMS after agent calls (overrides `VOICE_SMS_LINK`) |
 | **Conflict exempt orders** | Comma-separated order/event IDs skipped by the conflict scanner (overrides `CONFLICT_EXEMPT_ORDERS`) |
+| **Contact Pipeline steps** | Switches for 1st text, 2nd text, Voicemail, Call, Closeout (`pipelineText1Enabled`, `pipelineText2Enabled`, `pipelineVoicemailEnabled`, `pipelineCallEnabled`, `pipelineCloseoutEnabled`; all default on). Disabled steps are skipped to the next enabled step. |
+| **Hours between 1st and 2nd text** | Minimum wait before the second text (`pipelineTextGapHours`, default 24, range 0–168) |
+| **Hours after last text before closeout** | Wait before closing out after the last text (`pipelineCloseoutDelayHours`, default 24, range 0–168) |
 
-Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Numeric fields (`maxTexts`, `maxCloses`, `maxReplyReads`) sent as an empty string reset that stored override to its default. Web UI changes made while a reply run is in flight (pause/alerts, deferrals, resolved items, reschedule requests) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled? }`).
+Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Numeric fields (`maxTexts`, `maxCloses`, `maxReplyReads`, `pipelineTextGapHours`, `pipelineCloseoutDelayHours`) sent as an empty string reset that stored override to its default. Web UI changes made while a reply or cold run is in flight (pause/alerts, deferrals, resolved items, reschedule requests, pipeline step moves) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled?, pipelineText1Enabled?, pipelineText2Enabled?, pipelineVoicemailEnabled?, pipelineCallEnabled?, pipelineCloseoutEnabled?, pipelineTextGapHours?, pipelineCloseoutDelayHours? }`). Pipeline card data: `GET /api/pipeline?step=text1|text2|voicemail|call|closeout`.
 
 Also note: when a human message is detected in a Google Voice thread (after the automation's last template message), the thread is recorded as human-handled and a Telegram alert is sent — the order is **not** auto-flagged into hard manual hold state; you decide via `/resolve`, `/close`, or `/reply`.
 

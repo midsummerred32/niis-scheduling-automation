@@ -162,6 +162,12 @@ async function runRole(role, options) {
     const startAlertsOff = !!state.alertsOff;
     const startDeferred = JSON.parse(JSON.stringify(state.deferredUntil || {}));
     const startResolved = JSON.parse(JSON.stringify(state.resolvedManual || {}));
+    const startColdMaps = role === 'cold' ? {
+      contactStep: JSON.parse(JSON.stringify(state.contactStep || {})),
+      texted: JSON.parse(JSON.stringify(state.texted || {})),
+      voicemails: JSON.parse(JSON.stringify(state.voicemails || {})),
+      closed: JSON.parse(JSON.stringify(state.closed || {}))
+    } : null;
     const args = {
       role: role,
       agendaPhone: process.env.AGENDA_PHONE || '',
@@ -215,6 +221,17 @@ async function runRole(role, options) {
             diskReqs.forEach(r => { if (r && r.id && !seen.has(r.id)) mem.push(r); });
             res.state.webRescheduleRequests = mem;
           }
+        } catch (e) {}
+      }
+      if (role === 'cold' && startColdMaps) {
+        /* The web dashboard can move orders / reset pipeline steps on cold.json
+         * while a cold run is in flight. Preserve those dashboard edits. */
+        try {
+          const disk = readState('cold');
+          res.state.contactStep = mergeExternalMap(res.state.contactStep, disk.contactStep, startColdMaps.contactStep);
+          res.state.texted = mergeExternalMap(res.state.texted, disk.texted, startColdMaps.texted);
+          res.state.voicemails = mergeExternalMap(res.state.voicemails, disk.voicemails, startColdMaps.voicemails);
+          res.state.closed = mergeExternalMap(res.state.closed, disk.closed, startColdMaps.closed);
         } catch (e) {}
       }
       writeState(role, res.state);

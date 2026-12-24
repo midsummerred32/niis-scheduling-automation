@@ -214,6 +214,32 @@ if (UI_SETTINGS.remindersEnabled !== undefined && UI_SETTINGS.remindersEnabled !
 if (UI_SETTINGS.agendaPhones && String(UI_SETTINGS.agendaPhones).trim()) {
   AGENDA_PHONES = String(UI_SETTINGS.agendaPhones).split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 }
+/* Contact Pipeline rules (Settings → Contact Pipeline rules): which steps are
+ * enabled and how long to wait between the 1st/2nd text and before closeout. */
+function uiBoolSetting(key, current) {
+  if (UI_SETTINGS[key] === undefined || UI_SETTINGS[key] === null || UI_SETTINGS[key] === "") return current;
+  return !(UI_SETTINGS[key] === false || UI_SETTINGS[key] === "false" ||
+    UI_SETTINGS[key] === 0 || UI_SETTINGS[key] === "0");
+}
+var PIPELINE_STEPS = ["text1", "text2", "voicemail", "call", "closeout"];
+var PIPELINE_STEP_ENABLED = {
+  text1: uiBoolSetting("pipelineText1Enabled", true),
+  text2: uiBoolSetting("pipelineText2Enabled", true),
+  voicemail: uiBoolSetting("pipelineVoicemailEnabled", true),
+  call: uiBoolSetting("pipelineCallEnabled", true),
+  closeout: uiBoolSetting("pipelineCloseoutEnabled", true)
+};
+var PIPELINE_TEXT_GAP_HOURS = uiIntSetting("pipelineTextGapHours", 24, 0, 168);
+var PIPELINE_CLOSEOUT_DELAY_HOURS = uiIntSetting("pipelineCloseoutDelayHours", 24, 0, 168);
+function pipelineStepEnabled(step) { return PIPELINE_STEP_ENABLED[step] !== false; }
+function nextPipelineStep(step) {
+  var start = PIPELINE_STEPS.indexOf(step);
+  if (start < 0) return "text1";
+  for (var i = start + 1; i < PIPELINE_STEPS.length; i++) {
+    if (pipelineStepEnabled(PIPELINE_STEPS[i])) return PIPELINE_STEPS[i];
+  }
+  return "closeout";
+}
 if (UI_SETTINGS.conflictExemptOrders && String(UI_SETTINGS.conflictExemptOrders).trim()) {
   CONFLICT_EXEMPT = String(UI_SETTINGS.conflictExemptOrders).split(/[\s,;]+/)
     .map(function (s) { return s.trim(); }).filter(Boolean);
@@ -4910,6 +4936,12 @@ try {
       step = "text2";
     }
 
+    /* Pipeline rules: a disabled step is skipped for the next enabled step. */
+    if (!pipelineStepEnabled(step)) {
+      ST.contactStep[o.id] = nextPipelineStep(step);
+      continue;
+    }
+
     /* ---- STEP 1: FIRST TEXT ---- */
     if (step === "text1") {
       var prev = ST.texted[o.id];
@@ -4983,10 +5015,10 @@ try {
       if (!d2) { STATS.noPhone.push(o.id); continue; }
       var prev2 = ST.texted[o.id];
       if (prev2 && prev2.date === ET.today) { STATS.already.push(o.id); continue; }
-      /* Require at least 24h between texts */
+      /* Require the configured wait (default 24h) between texts */
       if (prev2 && prev2.ts) {
         var hoursSince = (NOW - Date.parse(prev2.ts)) / 3600000;
-        if (hoursSince < 24) { STATS.deferred.push(o.id + "(text too soon)"); continue; }
+        if (hoursSince < PIPELINE_TEXT_GAP_HOURS) { STATS.deferred.push(o.id + "(text too soon)"); continue; }
       }
       if (textTries >= MAX_TEXTS) { STATS.deferred.push(o.id); continue; }
       textTries++;
@@ -5094,12 +5126,12 @@ try {
 
     /* ---- STEP 5: CLOSEOUT ---- */
     if (step === "closeout") {
-      /* Wait 24h after last text before closeout */
+      /* Wait the configured delay (default 24h) after last text before closeout */
       var qTexted = ST.texted[o.id];
       if (qTexted) {
         var qTextTs = qTexted.ts ? Date.parse(qTexted.ts) : Date.parse(String(qTexted.date || "") + "T00:00:00Z");
-        if (!isNaN(qTextTs) && qTextTs > 0 && NOW - qTextTs < 24 * 3600 * 1000) {
-          STATS.closeDeferred.push(o.id + "(waiting 24h)");
+        if (!isNaN(qTextTs) && qTextTs > 0 && NOW - qTextTs < PIPELINE_CLOSEOUT_DELAY_HOURS * 3600 * 1000) {
+          STATS.closeDeferred.push(o.id + "(waiting " + PIPELINE_CLOSEOUT_DELAY_HOURS + "h)");
           continue;
         }
       }

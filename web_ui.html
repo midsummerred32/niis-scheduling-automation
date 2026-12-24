@@ -64,6 +64,9 @@
   .user-chip .avatar { width: 26px; height: 26px; border-radius: 50%; background: linear-gradient(135deg, #0d6efd, #6f42c1); color: #fff; display: inline-flex; align-items: center; justify-content: center; font-weight: 800; font-size: 12px; flex: none; }
   .user-chip .who { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .pills .badge { font-size: .72rem; }
+  .pipeline-step-btn { border: 0; cursor: pointer; }
+  .pipeline-step-btn:focus-visible { outline: 2px solid var(--bs-focus-ring-color); outline-offset: 2px; }
+  .pipeline-step-btn[aria-pressed="true"] { box-shadow: 0 0 0 .18rem var(--bs-focus-ring-color); }
   #refreshRate { width: auto; }
   .card { border-color: var(--bs-border-color); border-radius: .75rem; min-width: 0; }
   .card-body { min-width: 0; }
@@ -199,14 +202,11 @@
         <div class="card-body">
           <div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">
             <h2 class="card-title h6 mb-0">Contact Pipeline</h2>
-            <span class="badge text-bg-primary">1st text</span>
-            <span class="badge text-bg-secondary">2nd text</span>
-            <span class="badge text-bg-warning">Voicemail</span>
-            <span class="badge text-bg-info">Call</span>
-            <span class="badge text-bg-success">Closeout</span>
+            <span class="small text-body-secondary">Click a stage to view or move orders</span>
           </div>
           <div id="pipelineContactBadge" class="d-flex flex-wrap gap-2"></div>
-          <div class="small text-body-secondary mt-2">Orders at each step of text → text → voicemail → call → closeout.</div>
+          <div id="pipelineStepPanel" class="mt-3" style="display:none"></div>
+          <div class="small text-body-secondary mt-2">Orders at each step of text → text → voicemail → call → closeout. Click a stage to view its orders or move one to another stage. Wait times and enabled steps are in Settings.</div>
         </div>
       </div>
     </div>
@@ -515,6 +515,20 @@
             <label class="form-label small mb-1" for="settingConflictExempt">Conflict exempt orders (comma-separated order/event IDs)</label>
             <input id="settingConflictExempt" class="form-control form-control-sm" type="text" placeholder="e.g. 7480446,evt_abc123">
           </div>
+          <div class="col-12"><hr class="my-1"><h6 class="mb-0">Contact Pipeline rules</h6><div class="small text-body-secondary">Changes apply on the next automation run — no restart needed. Disabled steps are skipped automatically.</div></div>
+          <div class="col-6 col-md-4 col-lg-2"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="settingPipelineText1Enabled"><label class="form-check-label small" for="settingPipelineText1Enabled">1st text</label></div></div>
+          <div class="col-6 col-md-4 col-lg-2"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="settingPipelineText2Enabled"><label class="form-check-label small" for="settingPipelineText2Enabled">2nd text</label></div></div>
+          <div class="col-6 col-md-4 col-lg-2"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="settingPipelineVoicemailEnabled"><label class="form-check-label small" for="settingPipelineVoicemailEnabled">Voicemail</label></div></div>
+          <div class="col-6 col-md-4 col-lg-2"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="settingPipelineCallEnabled"><label class="form-check-label small" for="settingPipelineCallEnabled">Call</label></div></div>
+          <div class="col-6 col-md-4 col-lg-2"><div class="form-check form-switch"><input class="form-check-input" type="checkbox" role="switch" id="settingPipelineCloseoutEnabled"><label class="form-check-label small" for="settingPipelineCloseoutEnabled">Closeout</label></div></div>
+          <div class="col-12 col-md-6 col-lg-4">
+            <label class="form-label small mb-1" for="settingPipelineTextGapHours">Hours between 1st and 2nd text</label>
+            <input id="settingPipelineTextGapHours" class="form-control form-control-sm" type="number" min="0" max="168" step="1" placeholder="24">
+          </div>
+          <div class="col-12 col-md-6 col-lg-4">
+            <label class="form-label small mb-1" for="settingPipelineCloseoutDelayHours">Hours after last text before closeout</label>
+            <input id="settingPipelineCloseoutDelayHours" class="form-control form-control-sm" type="number" min="0" max="168" step="1" placeholder="24">
+          </div>
           <div class="col-12 d-flex flex-wrap align-items-center gap-2">
             <button class="btn btn-sm btn-success" type="submit" id="btnSettingsSave">Save settings</button>
             <span id="settingsStatus" class="small"></span>
@@ -551,6 +565,20 @@
 <script>
 (function () {
   var summary = null;
+  var pipelineState = { activeStep: null, data: null };
+  var PIPELINE_STEPS = [
+    ['text1', 'First text', 'text-bg-primary', 'text1Enabled'],
+    ['text2', 'Second text', 'text-bg-secondary', 'text2Enabled'],
+    ['voicemail', 'Voicemail', 'text-bg-warning', 'voicemailEnabled'],
+    ['call', 'Call', 'text-bg-info', 'callEnabled'],
+    ['closeout', 'Closeout', 'text-bg-success', 'closeoutEnabled']
+  ];
+  function pipelineStepLabel(step) {
+    for (var i = 0; i < PIPELINE_STEPS.length; i++) {
+      if (PIPELINE_STEPS[i][0] === step) return PIPELINE_STEPS[i][1];
+    }
+    return step || '';
+  }
   var loading = false;
   var refreshTimer = null;
   var refreshSec = 20;
@@ -655,19 +683,92 @@
 
   function renderPipelineContact(s) {
     var box = $('pipelineContactBadge');
+    if (!box) return;
     var cs = (s.contactSteps || {});
-    var steps = [
-      ['text1', 'First text', 'text-bg-primary'],
-      ['text2', 'Second text', 'text-bg-secondary'],
-      ['voicemail', 'Voicemail', 'text-bg-warning'],
-      ['call', 'Call', 'text-bg-info'],
-      ['closeout', 'Closeout', 'text-bg-success']
-    ];
-    box.innerHTML = steps.map(function (st) {
+    var rules = s.pipeline || {};
+    box.innerHTML = PIPELINE_STEPS.map(function (st) {
       var n = cs[st[0]] || 0;
-      return '<span class="badge rounded-pill ' + st[2] + ' title="' + esc(st[1]) + ' orders at ' + st[0] + '">' +
-        esc(st[1]) + ' <span class="badge text-bg-dark">' + n + '</span></span>';
+      var off = rules[st[3]] === false;
+      var active = pipelineState.activeStep === st[0];
+      return '<button type="button" class="badge rounded-pill pipeline-step-btn ' + st[2] + (off ? ' opacity-50' : '') + '" data-pipeline-step="' + st[0] + '" aria-pressed="' + (active ? 'true' : 'false') + '" title="' + (active ? 'Hide' : 'View') + ' orders at ' + esc(st[1]) + (off ? ' (step disabled in Settings)' : '') + '">' +
+        esc(st[1]) + ' <span class="badge text-bg-dark">' + n + '</span>' + (off ? ' <span class="small">off</span>' : '') + '</button>';
     }).join('');
+  }
+
+  function renderPipelinePanel() {
+    var box = $('pipelineStepPanel');
+    if (!box) return;
+    var step = pipelineState.activeStep;
+    if (!step) {
+      box.style.display = 'none';
+      box.innerHTML = '';
+      return;
+    }
+    box.style.display = '';
+    var data = pipelineState.data;
+    if (!data || data.step !== step) {
+      box.innerHTML = '<div class="small text-body-secondary">Loading orders…</div>';
+      return;
+    }
+    var rows = data.orders || [];
+    var rules = data.rules || {};
+    var header = '<div class="d-flex flex-wrap justify-content-between align-items-center gap-2 mb-2">' +
+      '<h3 class="h6 mb-0">' + esc(pipelineStepLabel(step)) + ' orders <span class="badge text-bg-secondary">' + rows.length + '</span></h3>' +
+      '<button type="button" class="btn btn-sm btn-outline-secondary" data-pipeline-close="1">Close</button></div>';
+    var note = '';
+    if (step === 'text2') note = 'Second text waits ' + (rules.textGapHours != null ? rules.textGapHours : 24) + 'h after the first text.';
+    else if (step === 'closeout') note = 'Orders close ' + (rules.closeoutDelayHours != null ? rules.closeoutDelayHours : 24) + 'h after the last text during a cold run.';
+    else if (step === 'voicemail') note = 'Voicemail is skipped automatically when Slybroadcast is not configured.';
+    else if (step === 'call') note = 'Outbound calls are only placed 9 AM–5 PM ET on weekdays (not holidays).';
+    if (!rows.length) {
+      box.innerHTML = header + '<div class="empty small">No orders in this stage.</div>';
+      return;
+    }
+    var opts = function (cur) {
+      return PIPELINE_STEPS.map(function (st) {
+        return '<option value="' + st[0] + '"' + (st[0] === cur ? ' selected' : '') + '>' + esc(st[1]) + '</option>';
+      }).join('');
+    };
+    var body = rows.map(function (o) {
+      var meta = [];
+      if (o.phone) meta.push('Phone ' + fmtPhone(o.phone));
+      if (o.lastTextAt) meta.push('Last text ' + fmtTs(o.lastTextAt));
+      if (o.voicemailAt) meta.push('Voicemail ' + fmtTs(o.voicemailAt));
+      if (o.emailSentAt) meta.push('Email sent ' + fmtTs(o.emailSentAt));
+      if (o.email) meta.push('Email ' + esc(o.email));
+      if (o.closedDate) meta.push('<span class="badge text-bg-success">Closed</span> ' + esc(o.closedDate));
+      if (o.replyAction) meta.push('Reply: ' + esc(o.replyAction));
+      if (o.notes) meta.push('Notes: ' + esc(o.notes));
+      return '<tr><td class="mono">' + esc(o.id) + '</td><td>' +
+        '<div>' + (meta.length ? meta.join(' · ') : '<span class="small text-body-secondary">—</span>') + '</div>' +
+        (o.replyText ? '<div class="small text-body-secondary">“' + esc(o.replyText) + '”</div>' : '') + '</td>' +
+        '<td><div class="d-flex flex-wrap gap-1" style="min-width:240px">' +
+        '<select class="form-select form-select-sm pipeline-move-select" style="flex:1 1 140px" data-order="' + esc(o.id) + '" aria-label="Move order ' + esc(o.id) + ' to stage">' + opts(o.step) + '</select>' +
+        '<button class="btn btn-sm btn-outline-secondary" type="button" data-order="' + esc(o.id) + '" data-action="open-order">View</button>' +
+        '</div></td></tr>';
+    }).join('');
+    box.innerHTML = header +
+      '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>Order</th><th>Details</th><th>Move to stage</th></tr></thead><tbody>' + body + '</tbody></table></div>' +
+      (note ? '<div class="small text-body-secondary mt-1">' + esc(note) + '</div>' : '');
+  }
+
+  async function loadPipelineStep(step) {
+    try {
+      var r = await fetch('/api/pipeline?step=' + encodeURIComponent(step), { cache: 'no-store' });
+      var j = {};
+      try { j = await r.json(); } catch (e) {}
+      if (!r.ok || !j.ok) throw new Error((j && j.error) || ('HTTP ' + r.status));
+      if (pipelineState.activeStep !== step) return;
+      pipelineState.data = j;
+      renderPipelinePanel();
+    } catch (e) {
+      if (pipelineState.activeStep !== step) return;
+      var box = $('pipelineStepPanel');
+      if (box) {
+        box.style.display = '';
+        box.innerHTML = '<div class="err small">Could not load pipeline orders: ' + esc(e && e.message ? e.message : e) + '</div>';
+      }
+    }
   }
 
   function renderActivityChart(s) {
@@ -1213,6 +1314,7 @@
       try { sessionStorage.removeItem('niis_login_redirect'); } catch (e) {}
       hideBanner();
       render();
+      if (pipelineState.activeStep) loadPipelineStep(pipelineState.activeStep);
     } catch (e) {
       showBanner('Could not load dashboard: ' + (e && e.message ? e.message : e), false);
     } finally {
@@ -1297,6 +1399,44 @@
   });
   $('orderSearchForm').addEventListener('submit', function (ev) { ev.preventDefault(); runOrderSearch(true); });
   document.addEventListener('click', function (ev) {
+    var pbtn = ev.target && ev.target.closest ? ev.target.closest('[data-pipeline-step]') : null;
+    if (pbtn) {
+      var pstep = pbtn.getAttribute('data-pipeline-step');
+      if (pipelineState.activeStep === pstep) {
+        pipelineState.activeStep = null;
+        pipelineState.data = null;
+      } else {
+        pipelineState.activeStep = pstep;
+        pipelineState.data = null;
+        loadPipelineStep(pstep);
+      }
+      if (summary) renderPipelineContact(summary);
+      renderPipelinePanel();
+      return;
+    }
+    if (ev.target && ev.target.closest && ev.target.closest('[data-pipeline-close]')) {
+      pipelineState.activeStep = null;
+      pipelineState.data = null;
+      if (summary) renderPipelineContact(summary);
+      renderPipelinePanel();
+      return;
+    }
+  });
+  document.addEventListener('change', function (ev) {
+    var sel = ev.target;
+    if (!sel || !sel.matches || !sel.matches('.pipeline-move-select')) return;
+    var oid = sel.getAttribute('data-order');
+    var nextStep = sel.value;
+    sel.disabled = true;
+    postJson('/api/orders/' + encodeURIComponent(oid) + '/step', { step: nextStep }).then(function () {
+      showBanner('Order ' + oid + ' moved to ' + pipelineStepLabel(nextStep) + '.', true);
+      return load();
+    }).catch(function (e) {
+      sel.disabled = false;
+      showBanner('Move failed: ' + (e && e.message ? e.message : e), false);
+    });
+  });
+  document.addEventListener('click', function (ev) {
     var b = ev.target && ev.target.closest ? ev.target.closest('[data-order][data-action]') : null;
     if (!b) return;
     var did = b.getAttribute('data-order');
@@ -1317,6 +1457,14 @@
         showBanner('Order ' + did + ' deferral cleared.', true);
         refreshDetail();
       }).catch(fail('Undefer failed'));
+      return;
+    }
+    if (action === 'open-order') {
+      var navBtn = document.querySelector('#pageNav button[data-page="orders"]');
+      if (navBtn) navBtn.click();
+      $('orderSearchType').value = 'orderid';
+      $('orderSearchQ').value = did;
+      runOrderSearch(true);
       return;
     }
     if (action === 'refresh') { runOrderSearch(true); return; }
@@ -1610,6 +1758,13 @@
   var settingVoiceHuman = $('settingVoiceHuman');
   var settingVoiceSms = $('settingVoiceSms');
   var settingConflictExempt = $('settingConflictExempt');
+  var settingPipelineText1Enabled = $('settingPipelineText1Enabled');
+  var settingPipelineText2Enabled = $('settingPipelineText2Enabled');
+  var settingPipelineVoicemailEnabled = $('settingPipelineVoicemailEnabled');
+  var settingPipelineCallEnabled = $('settingPipelineCallEnabled');
+  var settingPipelineCloseoutEnabled = $('settingPipelineCloseoutEnabled');
+  var settingPipelineTextGapHours = $('settingPipelineTextGapHours');
+  var settingPipelineCloseoutDelayHours = $('settingPipelineCloseoutDelayHours');
   var settingsStatus = $('settingsStatus');
 
   function applySettings(s) {
@@ -1626,6 +1781,16 @@
     settingMaxCloses.value = (s.maxCloses !== undefined && s.maxCloses !== null) ? s.maxCloses : '';
     settingMaxReplyReads.value = (s.maxReplyReads !== undefined && s.maxReplyReads !== null) ? s.maxReplyReads : '';
     settingReminders.value = (s.remindersEnabled === false || s.remindersEnabled === 'false' || s.remindersEnabled === 0 || s.remindersEnabled === '0') ? 'false' : 'true';
+    function setPipelineSwitch(el, v) {
+      if (el) el.checked = !(v === false || v === 'false' || v === 0 || v === '0');
+    }
+    setPipelineSwitch(settingPipelineText1Enabled, s.pipelineText1Enabled);
+    setPipelineSwitch(settingPipelineText2Enabled, s.pipelineText2Enabled);
+    setPipelineSwitch(settingPipelineVoicemailEnabled, s.pipelineVoicemailEnabled);
+    setPipelineSwitch(settingPipelineCallEnabled, s.pipelineCallEnabled);
+    setPipelineSwitch(settingPipelineCloseoutEnabled, s.pipelineCloseoutEnabled);
+    settingPipelineTextGapHours.value = (s.pipelineTextGapHours !== undefined && s.pipelineTextGapHours !== null) ? s.pipelineTextGapHours : '';
+    settingPipelineCloseoutDelayHours.value = (s.pipelineCloseoutDelayHours !== undefined && s.pipelineCloseoutDelayHours !== null) ? s.pipelineCloseoutDelayHours : '';
   }
 
   async function loadSettings() {
@@ -1652,12 +1817,19 @@
         voiceHumanNumber: settingVoiceHuman.value,
         voiceSmsLink: settingVoiceSms.value === 'true',
         conflictExemptOrders: settingConflictExempt.value,
-        remindersEnabled: settingReminders.value === 'true'
+        remindersEnabled: settingReminders.value === 'true',
+        pipelineText1Enabled: !!(settingPipelineText1Enabled && settingPipelineText1Enabled.checked),
+        pipelineText2Enabled: !!(settingPipelineText2Enabled && settingPipelineText2Enabled.checked),
+        pipelineVoicemailEnabled: !!(settingPipelineVoicemailEnabled && settingPipelineVoicemailEnabled.checked),
+        pipelineCallEnabled: !!(settingPipelineCallEnabled && settingPipelineCallEnabled.checked),
+        pipelineCloseoutEnabled: !!(settingPipelineCloseoutEnabled && settingPipelineCloseoutEnabled.checked)
       };
       [
         ['maxTexts', 'Max texts per run', 0, 500, settingMaxTexts],
         ['maxCloses', 'Max close-outs per run', 0, 100, settingMaxCloses],
-        ['maxReplyReads', 'Max replies per run', 0, 100, settingMaxReplyReads]
+        ['maxReplyReads', 'Max replies per run', 0, 100, settingMaxReplyReads],
+        ['pipelineTextGapHours', 'Hours between 1st and 2nd text', 0, 168, settingPipelineTextGapHours],
+        ['pipelineCloseoutDelayHours', 'Hours after last text before closeout', 0, 168, settingPipelineCloseoutDelayHours]
       ].forEach(function (f) {
         var raw = String(f[4].value || '').trim();
         if (raw === '') { payload[f[0]] = ''; return; }
@@ -1704,8 +1876,10 @@
     ['settingPaused', 'settingAlerts', 'settingVoiceSms', 'settingReminders'].forEach(function (id) {
       $(id).addEventListener('change', saveSettings);
     });
-    ['settingAgendaPhones', 'settingVoiceHuman', 'settingConflictExempt', 'settingMaxTexts', 'settingMaxCloses', 'settingMaxReplyReads'].forEach(function (id) {
-      $(id).addEventListener('change', saveSettings);
+    ['settingAgendaPhones', 'settingVoiceHuman', 'settingConflictExempt', 'settingMaxTexts', 'settingMaxCloses', 'settingMaxReplyReads',
+      'settingPipelineText1Enabled', 'settingPipelineText2Enabled', 'settingPipelineVoicemailEnabled', 'settingPipelineCallEnabled', 'settingPipelineCloseoutEnabled',
+      'settingPipelineTextGapHours', 'settingPipelineCloseoutDelayHours'].forEach(function (id) {
+      if ($(id)) $(id).addEventListener('change', saveSettings);
     });
     var settingsForm = $('settingsForm');
     if (settingsForm) {
