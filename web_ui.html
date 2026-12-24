@@ -162,6 +162,7 @@
 </nav>
 <main class="container-fluid app-main">
   <div id="banner" class="alert alert-danger d-none" role="alert"></div>
+  <div id="holidayNotice" class="alert alert-info d-none" role="status"></div>
 
   <div class="d-flex flex-wrap gap-2 mb-3" id="pageNav">
     <button class="btn btn-sm btn-outline-primary active" data-page="dashboard" type="button">Dashboard</button>
@@ -459,6 +460,7 @@
   <section class="card mb-3">
     <div class="card-body">
       <h5 class="card-title">Settings</h5>
+      <p class="small text-body-secondary mb-3">Automated texts, emails, voicemails, replies, and outbound calls never run on weekends or US holidays: New Year's Day, MLK Day, Presidents' Day, Memorial Day, Juneteenth, Independence Day, Labor Day, Columbus Day, Veterans Day, Thanksgiving and the day after, Christmas Eve, Christmas Day, and New Year's Eve.</p>
       <form id="settingsForm">
         <div class="row g-3" style="max-width:1100px">
           <div class="col-12 col-md-6 col-lg-4">
@@ -811,6 +813,16 @@
     if (!summary) return;
     var s = summary;
     $('clock').textContent = 'Today ' + s.today + ' · ' + s.hhmm + ' ET · updated ' + fmtTs(s.now) + ' · auto-refresh ' + refreshLabel();
+    var hn = $('holidayNotice');
+    if (hn) {
+      if (s.holiday) {
+        hn.textContent = 'Holiday: ' + s.holiday + ' — automation is paused today: no texts, emails, voicemails, replies, or outbound calls. It resumes automatically after the holiday.';
+        hn.classList.remove('d-none');
+      } else {
+        hn.classList.add('d-none');
+      }
+    }
+    if (s.holiday && $('btnVoiceCall')) $('btnVoiceCall').disabled = true;
 
     $('pills').innerHTML =
       '<span class="badge rounded-pill ' + (s.paused ? 'text-bg-warning' : 'text-bg-success') + '">' + (s.paused ? 'Paused' : 'Running') + '</span>' +

@@ -6,6 +6,13 @@ reminder texts.
 
 ## What it does
 
+- **Holidays off** — no automated runs on weekends or US holidays (New Year's Day,
+  MLK Day, Presidents' Day, Memorial Day, Juneteenth, Independence Day, Labor Day,
+  Columbus Day, Veterans Day, Thanksgiving and the day after, Christmas Eve, Christmas
+  Day, New Year's Eve; fixed-date holidays observed Fri/Mon when they fall on a
+  weekend). No cold texts, replies, reminders, emails, voicemails, voicemail callbacks,
+  or outbound phone-agent calls are sent on those days; the dashboard shows a holiday
+  banner. Manual dashboard calls are also blocked on holidays.
 - **Cold texting** — every 10 minutes at `:00/:10/:20/:30/:40/:50`, 7:00 AM–6:00 PM ET,
   weekdays only. Pulls unscheduled orders from NIIS, sends the standard Google Voice
   scheduling text (per-county booking link), logs `Left message.` in NIIS, and closes
@@ -190,8 +197,9 @@ Also note: when a human message is detected in a Google Voice thread (after the 
 ## Files
 
 - `app.js` — standalone scheduler/runner (cold on `:00/:10/:20/:30/:40/:50`, 7–18 ET
-  weekdays; reply checked every 2 s all day weekdays; modes `run`, `once`, `login`).
-  Writes `state/runtime.json` for the dashboard.
+  weekdays; reply checked every 2 s all day weekdays; US holidays off; modes `run`,
+  `once`, `login`). Writes `state/runtime.json` for the dashboard.
+- `holidays.js` — shared US holiday calendar used by the scheduler and dashboard.
 - `automation_source.js` — shared automation source with credential placeholders; `app.js`
   substitutes `.env` values in memory only.
 - `shim.js` — Playwright-backed implementation of the `tools.browser.*` API used by the

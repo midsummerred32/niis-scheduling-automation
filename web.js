@@ -9,6 +9,7 @@ const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
 const voice = require('./voice');
+const { holidayName } = require('./holidays');
 
 const PORT = Number(process.env.WEB_PORT || 8787);
 const HOST = process.env.WEB_HOST || '0.0.0.0';
@@ -632,8 +633,21 @@ async function createVoiceAgentCall(toDigits, fromRaw) {
     return { ok: false, err: 'network:' + String(e && e.message ? e.message : e).slice(0, 120) };
   }
 }
+function webIsBusinessHoursET(now) {
+  const t = etParts(now == null ? Date.now() : now);
+  const hh = Number(t.hhmm.slice(0, 2));
+  const mm = Number(t.hhmm.slice(3, 5));
+  const mins = hh * 60 + mm;
+  return mins >= (9 * 60) && mins < (17 * 60);
+}
+
 async function placeVoiceAgentCall(toDigits) {
-  if (!isBusinessHoursET(NOW)) {
+  const now = Date.now();
+  const holiday = holidayName(etParts(now).today);
+  if (holiday) {
+    return { ok: false, err: 'Today is ' + holiday + ' - outbound calls are paused for the holiday.' };
+  }
+  if (!webIsBusinessHoursET(now)) {
     return { ok: false, err: 'Outbound calls are only placed during business hours (9 AM - 5 PM ET).' };
   }
   var callerId = voiceE164(TWILIO_CALLER_ID);
@@ -838,6 +852,7 @@ async function buildSummary(user) {
     auth: { googleConfigured: GOOGLE_CONFIGURED, mode: WEB_AUTH_MODE },
     paused: !!reply.paused,
     alertsOff: !!reply.alertsOff,
+    holiday: holidayName(et.today) || '',
     counts: {
       textedToday: textedToday.length,
       pendingLogs: pendingLogs.length,

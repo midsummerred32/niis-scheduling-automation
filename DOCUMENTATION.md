@@ -28,8 +28,19 @@ holds the Google Voice and NIIS login sessions.
 
 ## Features
 
+### Holidays off
+No automated runs on weekends or US holidays: New Year's Day, MLK Day,
+Presidents' Day, Memorial Day, Juneteenth, Independence Day, Labor Day,
+Columbus Day, Veterans Day, Thanksgiving and the day after, Christmas Eve,
+Christmas Day, and New Year's Eve (fixed-date holidays observed Fri/Mon when
+they fall on a weekend). Cold texts, replies, appointment reminders, emails,
+Slybroadcast voicemails, voicemail callbacks, and outbound phone-agent calls are
+all skipped; a holiday banner appears on the dashboard and manual dashboard
+calls are blocked with a holiday message. Set `HOLIDAYS_DISABLED=1` only for
+testing if a run must bypass the calendar.
+
 ### Cold texting
-Every 10 minutes (`:00/:10/:20/:30/:40/:50`), weekdays 7:00 AM–6:00 PM ET:
+Every 10 minutes (`:00/:10/:20/:30/:40/:50`), weekdays 7:00 AM–6:00 PM ET (not on holidays):
 - Pulls unscheduled orders from NIIS.
 - Sends the standard scheduling text (per-county booking link) from Google Voice.
 - Logs an attempt in NIIS (`Left message.`).
@@ -177,7 +188,8 @@ address is available (Gmail API via OAuth).
 
 | File | Purpose |
 |------|---------|
-| `app.js` | Docker runner: Playwright persistent context, `.env` → `ARGS` wiring, scheduler tick loop (cold on `:00/:10/…`, reply every 2 s), `MODE=once`/`MODE=login`. Writes `state/runtime.json`. |
+| `app.js` | Docker runner: Playwright persistent context, `.env` → `ARGS` wiring, scheduler tick loop (cold on `:00/:10/…`, reply every 2 s; weekends and US holidays off), `MODE=once`/`MODE=login`. Writes `state/runtime.json`. |
+| `holidays.js` | Shared US holiday/office-closure calendar used by the scheduler and web dashboard (`HOLIDAYS_DISABLED=1` bypass for testing). |
 | `automation_source.js` | Shared automation source (both roles). Credential placeholders (`__NIIS_USER__` etc.) substituted from env at runtime by `app.js`. **Source of truth for behavior.** |
 | `shim.js` | `createTools` — minimal browser tool surface (`tools.browser.*`) used by `automation_source.js`. |
 | `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/voice/call`, `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/feature-request`, `/vendor/*` (local Bootstrap assets), plus Twilio webhooks at `/voice/*`. |

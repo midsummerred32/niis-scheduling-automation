@@ -14,6 +14,7 @@ const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright');
 const { createTools, sleep } = require('./shim');
+const { holidayName } = require('./holidays');
 
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const STATE_DIR = process.env.STATE_DIR || path.join(__dirname, 'state');
@@ -136,8 +137,19 @@ async function getContext() {
 
 let busy = false;
 
+function holidaysDisabled() { return String(process.env.HOLIDAYS_DISABLED || '') === '1'; }
+
 async function runRole(role, options) {
   options = options || {};
+  /* No automated texts, emails, voicemails, or outbound calls on holidays. */
+  if (!holidaysDisabled()) {
+    const ht = etNow();
+    const hname = holidayName(ht.today);
+    if (hname) {
+      log('skip role=' + role + ' on holiday ' + hname + ' (' + ht.today + ') - no texts or calls');
+      return;
+    }
+  }
   if (busy) { log('skip role=' + role + ' (another run is active)'); return; }
   busy = true;
   const started = Date.now();
@@ -281,12 +293,24 @@ async function main() {
     process.exit(0);
   }
 
-  log('Scheduler starting (weekdays all day; cold 7:00-18:00 ET, reply every 2s all day)');
+  log('Scheduler starting (weekdays all day; cold 7:00-18:00 ET, reply every 2s all day; US holidays off)');
   let lastFired = { cold: '', reply: '' };
   let tickSeq = 0;
+  let lastHolidayLog = '';
   async function tick() {
     const t = etNow();
     if (t.dow < 1 || t.dow > 5) return;
+    if (!holidaysDisabled()) {
+      const hname = holidayName(t.today);
+      if (hname) {
+        if (lastHolidayLog !== t.today) {
+          lastHolidayLog = t.today;
+          log('holiday: ' + hname + ' (' + t.today + ') - automation paused; no texts or calls');
+        }
+        return;
+      }
+    }
+    lastHolidayLog = '';
     tickSeq++;
     const slots = [];
     /* Cold is time-windowed (:00/:10/...), so give it priority over reply. */
