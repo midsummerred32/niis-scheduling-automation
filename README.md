@@ -24,9 +24,11 @@ reminder texts.
   between the 1st/2nd text (default 24h) and before closeout (default 24h).
 - **Contact Pipeline card** — on the Dashboard, click any stage badge (First text,
   Second text, Voicemail, Call, Closeout) to expand the orders currently in that
-  stage. Each row shows known phone/text/email/reply details and a **Move to
-  stage** dropdown (plus **View** to open the order in NIIS search). Moving an
-  order writes `cold.json` immediately; the next automation run picks it up.
+  stage. Each row shows known phone/text/email/reply details, a **Choose stage**
+  dropdown, a **Set step** button to apply it, and **View** to open the order in
+  NIIS search. Moving an order writes `cold.json` immediately; the next automation
+  run picks it up. The Human Review page rows and the Order detail card also have
+  manual step controls.
 - **Reply handling** — checked every 2 seconds all day on weekdays (real-time replies;
   cold texting stays 7:00 AM–6:00 PM ET; day-of reminders keep that window).
   Scans Google Voice threads, answers customer replies, proposes open
@@ -124,14 +126,15 @@ reminder texts.
   replies), upcoming appointments by week, and reply outcomes. Auto-refresh is
   selectable (10s / 20s / 60s / off) and the automation log has a Copy button. Buttons
   pause/resume the automation and toggle alerts. The **Contact Pipeline** card's stage
-  badges are clickable: pick a stage to see its orders and move an order to another
-  step from a dropdown. Includes a live **NIIS order search** (by order
+  badges are clickable: pick a stage to see its orders, choose a new step, and click
+  **Set step** to move an order manually. Includes a live **NIIS order search** (by order
   id, last name, address, or policy; direct HTTP login session) with NIIS status,
   appointment time, and automation history. A **Human Review** page in the top navigation
   pulls customer replies needing a person (manual replies, reply errors/booked-manual
   follow-ups, and human-held threads) into one queue with **Pending / Resolved / All** and
   type filters. Its nav button shows a red **notification counter** of pending items (also
-  shown as `(N)` in the browser tab title); each row has **View** (opens the order in
+  shown as `(N)` in the browser tab title); each row has **Set step** (opens a modal to
+  manually set the order's contact pipeline step), **View** (opens the order in
   Orders search), **Mark resolved**, and **Reopen**. The Dashboard **Needs attention** KPI
   shows the pending count and links to the page. Reaction-only tapback messages are skipped
   rather than escalated. Order search rows carry a defer badge with **Defer** / **Undo**

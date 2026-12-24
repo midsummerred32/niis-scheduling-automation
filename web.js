@@ -590,8 +590,9 @@ const REVIEW_CATEGORY_LABELS = {
   manual: 'Customer reply',
   automation: 'Reply issue'
 };
-function collectHumanReview(reply) {
+function collectHumanReview(reply, cold) {
   reply = reply || {};
+  const coldSteps = (cold && cold.contactStep) || {};
   const resolvedManual = reply.resolvedManual || {};
   const items = [];
   const seen = {};
@@ -602,6 +603,8 @@ function collectHumanReview(reply) {
     const resolvedAt = resolvedManual[it.id] ? String(resolvedManual[it.id]) : '';
     it.resolved = !!resolvedAt;
     it.resolvedAt = resolvedAt;
+    const cstep = coldSteps[it.orderId];
+    it.contactStep = PIPELINE_STEPS.indexOf(cstep) >= 0 ? cstep : '';
     it.categoryLabel = REVIEW_CATEGORY_LABELS[it.category] || it.category || 'Review';
     items.push(it);
   }
@@ -964,7 +967,7 @@ async function buildSummary(user) {
     const step = cold.contactStep[id];
     if (contactSteps.hasOwnProperty(step)) contactSteps[step]++;
   });
-  const humanReview = collectHumanReview(reply);
+  const humanReview = collectHumanReview(reply, cold);
 
   return {
     now: new Date(now).toISOString(),
@@ -1785,7 +1788,8 @@ const server = http.createServer(async function (req, res) {
     }
     if (req.method === 'GET' && url.pathname === '/api/review') {
       const reply = readJson(path.join(STATE_DIR, 'reply.json'));
-      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, review: collectHumanReview(reply) }));
+      const cold = readJson(path.join(STATE_DIR, 'cold.json'));
+      return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({ ok: true, review: collectHumanReview(reply, cold) }));
     }
     if (req.method === 'POST' && url.pathname === '/api/review/resolve') {
       const body = await readBody(req);
@@ -1889,7 +1893,10 @@ const server = http.createServer(async function (req, res) {
           const cold = readJson(coldFile) || {};
           if (!cold.contactStep) cold.contactStep = {};
           cold.contactStep[orderId] = step;
-          if (step === 'text1') { delete cold.texted[orderId]; delete cold.voicemails[orderId]; }
+          if (step === 'text1') {
+            if (cold.texted) delete cold.texted[orderId];
+            if (cold.voicemails) delete cold.voicemails[orderId];
+          }
           if (step !== 'closeout' && cold.closed) delete cold.closed[orderId];
           writeJsonAtomic(coldFile, cold);
           appendLog('WEB UI: set contact step for order ' + orderId + ' to ' + step);
@@ -1904,8 +1911,8 @@ const server = http.createServer(async function (req, res) {
           const cold = readJson(coldFile) || {};
           if (!cold.contactStep) cold.contactStep = {};
           cold.contactStep[orderId] = 'text1';
-          delete cold.texted[orderId];
-          delete cold.voicemails[orderId];
+          if (cold.texted) delete cold.texted[orderId];
+          if (cold.voicemails) delete cold.voicemails[orderId];
           if (cold.closed) delete cold.closed[orderId];
           writeJsonAtomic(coldFile, cold);
           appendLog('WEB UI: reset order ' + orderId + ' back to text1');

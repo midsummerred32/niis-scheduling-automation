@@ -110,19 +110,23 @@ threads (`reply.humanHold`). `GET /api/review` and `summary.review` return
 `{ pending, resolved, counts: { human, manual, automation }, pendingItems, resolvedItems }`.
 Tabs filter **Pending / Resolved / All** and by type; **Mark resolved** posts
 `/api/review/resolve` and **Reopen** posts `/api/review/reopen` (both update
-`reply.json → resolvedManual`). The nav badge, page counts, and the browser-tab `(N)` title
-prefix update on every auto-refresh; the Dashboard **Needs attention** KPI shows the same
-pending count and opens the page.
+`reply.json → resolvedManual`). Each row's **Set step** button opens the shared
+**Set contact step** modal (prefilled with the order's current `contactStep`) and
+posts `/api/orders/{id}/step` to manually set the pipeline stage. The nav badge, page
+counts, and the browser-tab `(N)` title prefix update on every auto-refresh; the Dashboard
+**Needs attention** KPI shows the same pending count and opens the page.
 
 ### Contact Pipeline card (Dashboard web UI)
 The Dashboard's **Contact Pipeline** card shows clickable stage badges with order
 counts (First text, Second text, Voicemail, Call, Closeout). Clicking a stage expands
 `GET /api/pipeline?step=<step>`, listing the orders currently at that step with known
 phone, last text/voicemail/email times, reply info, notes, and whether the order is
-closed. Each row has a **Move to stage** dropdown that calls
-`POST /api/orders/{id}/step` (`{ "step": "text1|text2|voicemail|call|closeout" }`)
-and a **View** button that opens the order search on the Orders page. Moving an
-order writes `state/cold.json` directly (`contactStep`); moving back to 1st text
+closed. Each row has a **Choose stage** dropdown, a **Set step** button that calls
+`POST /api/orders/{id}/step` (`{ "step": "text1|text2|voicemail|call|closeout" }`),
+and a **View** button that opens the order search on the Orders page. The Human
+Review page **Set step** button and Order detail **Step →** buttons use the same
+endpoint. Moving an order writes `state/cold.json` directly (`contactStep`); moving
+back to 1st text
 also clears its `texted`/`voicemails`/`closed` entries, and moving out of closeout
 clears `closed`. Dashboard edits made during an in-flight cold run are merged back
 in `app.js` so they are not overwritten. Disabled steps show an `off` marker on the

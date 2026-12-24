@@ -216,7 +216,7 @@
           </div>
           <div id="pipelineContactBadge" class="d-flex flex-wrap gap-2"></div>
           <div id="pipelineStepPanel" class="mt-3" style="display:none"></div>
-          <div class="small text-body-secondary mt-2">Orders at each step of text → text → voicemail → call → closeout. Click a stage to view its orders or move one to another stage. Wait times and enabled steps are in Settings.</div>
+          <div class="small text-body-secondary mt-2">Orders at each step of text → text → voicemail → call → closeout. Click a stage to view its orders, pick a new stage, and click <strong>Set step</strong> to move one manually. Wait times and enabled steps are in Settings.</div>
         </div>
       </div>
     </div>
@@ -599,6 +599,34 @@
   </div>
 </div>
 
+<div class="modal fade" id="stepModal" tabindex="-1" aria-labelledby="stepTitle" aria-hidden="true">
+  <div class="modal-dialog modal-dialog-centered modal-sm">
+    <div class="modal-content">
+      <div class="modal-header">
+        <h2 class="modal-title fs-5" id="stepTitle">Set contact step</h2>
+        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+      </div>
+      <div class="modal-body">
+        <div class="small text-body-secondary mb-2" id="stepModalOrder"></div>
+        <label class="form-label small mb-1" for="stepModalSelect">Contact step</label>
+        <select class="form-select form-select-sm" id="stepModalSelect">
+          <option value="text1">First text</option>
+          <option value="text2">Second text</option>
+          <option value="voicemail">Voicemail</option>
+          <option value="call">Call</option>
+          <option value="closeout">Closeout</option>
+        </select>
+        <div class="small text-body-secondary mt-2">The next automation run picks up the new step. Moving to <strong>First text</strong> also clears the last text/voicemail and closed-out state so the sequence starts over.</div>
+        <div id="stepModalError" class="err small mt-2"></div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-sm btn-outline-secondary" type="button" data-bs-dismiss="modal">Cancel</button>
+        <button class="btn btn-sm btn-success" type="button" id="stepModalSave">Set step</button>
+      </div>
+    </div>
+  </div>
+</div>
+
 <script src="/vendor/bootstrap.bundle.min.js"></script>
 <script>
 (function () {
@@ -622,6 +650,8 @@
   var refreshTimer = null;
   var refreshSec = 20;
   var rsModalInst = null;
+  var stepModalInst = null;
+  var stepTargetOrder = null;
 
   function $(id) { return document.getElementById(id); }
   function esc(s) {
@@ -782,7 +812,8 @@
         '<div>' + (meta.length ? meta.join(' · ') : '<span class="small text-body-secondary">—</span>') + '</div>' +
         (o.replyText ? '<div class="small text-body-secondary">“' + esc(o.replyText) + '”</div>' : '') + '</td>' +
         '<td><div class="d-flex flex-wrap gap-1" style="min-width:240px">' +
-        '<select class="form-select form-select-sm pipeline-move-select" style="flex:1 1 140px" data-order="' + esc(o.id) + '" aria-label="Move order ' + esc(o.id) + ' to stage">' + opts(o.step) + '</select>' +
+        '<select class="form-select form-select-sm pipeline-move-select" style="flex:1 1 140px" data-order="' + esc(o.id) + '" aria-label="Choose new stage for order ' + esc(o.id) + '">' + opts(o.step) + '</select>' +
+        '<button class="btn btn-sm btn-outline-primary" type="button" data-pipeline-apply="1" data-order="' + esc(o.id) + '">Set step</button>' +
         '<button class="btn btn-sm btn-outline-secondary" type="button" data-order="' + esc(o.id) + '" data-action="open-order">View</button>' +
         '</div></td></tr>';
     }).join('');
@@ -1005,9 +1036,10 @@
       var status = x.resolved
         ? '<span class="badge text-bg-success">Resolved</span>' + (x.resolvedAt ? '<div class="small text-body-secondary">' + fmtTs(x.resolvedAt) + '</div>' : '')
         : '<span class="badge text-bg-warning">Pending</span>';
-      var act = x.resolved
+      var stepBtn = oid ? '<button type="button" class="btn btn-sm btn-outline-primary me-1" data-set-step="' + esc(oid) + '" data-current-step="' + esc(x.contactStep || '') + '" title="Manually set contact step for order ' + esc(oid) + '">Set step</button>' : '';
+      var act = stepBtn + (x.resolved
         ? '<button type="button" class="btn btn-sm btn-outline-secondary" data-review-reopen="' + esc(x.id) + '">Reopen</button>'
-        : '<button type="button" class="btn btn-sm btn-outline-success" data-review-resolve="' + esc(x.id) + '">Mark resolved</button>';
+        : '<button type="button" class="btn btn-sm btn-outline-success" data-review-resolve="' + esc(x.id) + '">Mark resolved</button>');
       return '<tr><td>' + who + '</td><td><span class="badge text-bg-' + cat[1] + '">' + esc(cat[0]) + '</span></td>' +
         '<td class="review-msg">' + message + '</td><td class="text-nowrap">' + fmtTs(x.at) + '</td>' +
         '<td>' + status + '</td><td class="text-end text-nowrap">' + act + '</td></tr>';
@@ -1332,7 +1364,8 @@
       '<button class="btn btn-sm btn-outline-info" data-order="' + esc(o.id) + '" data-action="refresh" type="button">Refresh</button>' +
       '<button class="btn btn-sm btn-outline-primary" data-order="' + esc(o.id) + '" data-action="step-text1" type="button">Step → text1</button>' +
       '<button class="btn btn-sm btn-outline-secondary" data-order="' + esc(o.id) + '" data-action="step-text2" type="button">Step → text2</button>' +
-      '<button class="btn btn-sm btn-outline-warning" data-order="' + esc(o.id) + '" data-action="step-call" type="button">Step → call</button>' +
+      '<button class="btn btn-sm btn-outline-warning" data-order="' + esc(o.id) + '" data-action="step-voicemail" type="button">Step → voicemail</button>' +
+      '<button class="btn btn-sm btn-outline-info" data-order="' + esc(o.id) + '" data-action="step-call" type="button">Step → call</button>' +
       '<button class="btn btn-sm btn-outline-danger" data-order="' + esc(o.id) + '" data-action="step-closeout" type="button">Step → closeout</button>' +
       '</div>';
     if (o.automation && o.automation.replyText) html += '<div class="small mt-2">“' + esc(String(o.automation.replyText).slice(0, 200)) + '”</div>';
@@ -1531,6 +1564,8 @@
     if (rs) { setReviewResolved(rs.getAttribute('data-review-resolve'), false); return; }
     var ro = ev.target.closest('[data-review-reopen]');
     if (ro) { setReviewResolved(ro.getAttribute('data-review-reopen'), true); return; }
+    var stb = ev.target.closest('[data-set-step]');
+    if (stb) { openStepModal(stb.getAttribute('data-set-step'), stb.getAttribute('data-current-step') || ''); return; }
   });
   $('orderSearchForm').addEventListener('submit', function (ev) { ev.preventDefault(); runOrderSearch(true); });
   document.addEventListener('click', function (ev) {
@@ -1557,19 +1592,13 @@
       return;
     }
   });
-  document.addEventListener('change', function (ev) {
-    var sel = ev.target;
-    if (!sel || !sel.matches || !sel.matches('.pipeline-move-select')) return;
-    var oid = sel.getAttribute('data-order');
-    var nextStep = sel.value;
-    sel.disabled = true;
-    postJson('/api/orders/' + encodeURIComponent(oid) + '/step', { step: nextStep }).then(function () {
-      showBanner('Order ' + oid + ' moved to ' + pipelineStepLabel(nextStep) + '.', true);
-      return load();
-    }).catch(function (e) {
-      sel.disabled = false;
-      showBanner('Move failed: ' + (e && e.message ? e.message : e), false);
-    });
+  document.addEventListener('click', function (ev) {
+    var ab = ev.target && ev.target.closest ? ev.target.closest('[data-pipeline-apply]') : null;
+    if (!ab) return;
+    var box = ab.closest('td') || ab.parentElement;
+    var sel = box ? box.querySelector('select.pipeline-move-select') : null;
+    if (!sel) return;
+    moveOrderStep(sel.getAttribute('data-order'), sel.value, sel, ab);
   });
   document.addEventListener('click', function (ev) {
     var b = ev.target && ev.target.closest ? ev.target.closest('[data-order][data-action]') : null;
@@ -1607,7 +1636,9 @@
       var step = action.slice('step-'.length);
       postJson('/api/orders/' + encodeURIComponent(did) + '/step', { step: step }).then(function (j) {
         if (!j.ok) { showBanner(j.error || 'Step change failed', false); return; }
-        showBanner('Order ' + did + ' contact step set to ' + step + '.', true);
+        var cached = window.__orderDetail && window.__orderDetail[did];
+        if (cached && cached.automation) cached.automation.contactStep = step;
+        showBanner('Order ' + did + ' contact step set to ' + pipelineStepLabel(step) + ' (' + step + ').', true);
         refreshDetail();
       }).catch(fail('Step change failed'));
       return;
@@ -1745,6 +1776,73 @@
       showBanner('Could not update review item: ' + String(e && e.message ? e.message : e), false);
     }
   }
+  function openStepModal(orderId, currentStep) {
+    if (!orderId) return;
+    stepTargetOrder = orderId;
+    var known = false;
+    for (var i = 0; i < PIPELINE_STEPS.length; i++) {
+      if (PIPELINE_STEPS[i][0] === currentStep) known = true;
+    }
+    var sel = $('stepModalSelect');
+    if (sel) sel.value = known ? currentStep : 'text1';
+    var oEl = $('stepModalOrder');
+    if (oEl) oEl.innerHTML = 'Order <span class="mono">' + esc(orderId) + '</span>';
+    var err = $('stepModalError');
+    if (err) err.textContent = '';
+    var btn = $('stepModalSave');
+    if (btn) btn.disabled = false;
+    if (stepModalInst) stepModalInst.show();
+    else {
+      $('stepModal').classList.add('show');
+      $('stepModal').style.display = 'block';
+    }
+  }
+  function closeStepModal() {
+    if (stepModalInst) stepModalInst.hide();
+    else {
+      $('stepModal').classList.remove('show');
+      $('stepModal').style.display = 'none';
+    }
+    stepTargetOrder = null;
+  }
+  async function submitStepModal() {
+    if (!stepTargetOrder) return;
+    var oid = stepTargetOrder;
+    var step = $('stepModalSelect').value;
+    var btn = $('stepModalSave');
+    var err = $('stepModalError');
+    if (err) err.textContent = '';
+    if (btn) btn.disabled = true;
+    try {
+      await postJson('/api/orders/' + encodeURIComponent(oid) + '/step', { step: step });
+      closeStepModal();
+      showBanner('Order ' + oid + ' contact step set to ' + pipelineStepLabel(step) + '.', true);
+      var cached = window.__orderDetail && window.__orderDetail[oid];
+      if (cached && cached.automation) cached.automation.contactStep = step;
+      await load();
+      if (cached) {
+        var card = $('orderDetailCard');
+        if (card && !card.classList.contains('d-none')) renderOrderDetail(cached);
+      }
+    } catch (e) {
+      if (err) err.textContent = String(e && e.message ? e.message : e);
+      if (btn) btn.disabled = false;
+    }
+  }
+  async function moveOrderStep(orderId, step, selectEl, buttonEl) {
+    if (!orderId || !step) return;
+    if (selectEl) selectEl.disabled = true;
+    if (buttonEl) buttonEl.disabled = true;
+    try {
+      await postJson('/api/orders/' + encodeURIComponent(orderId) + '/step', { step: step });
+      showBanner('Order ' + orderId + ' moved to ' + pipelineStepLabel(step) + '.', true);
+      await load();
+    } catch (e) {
+      if (selectEl) selectEl.disabled = false;
+      if (buttonEl) buttonEl.disabled = false;
+      showBanner('Set step failed: ' + (e && e.message ? e.message : e), false);
+    }
+  }
   async function postJson(url, body) {
     var r = await fetch(url, {
       method: 'POST',
@@ -1848,6 +1946,16 @@
       try { $('rsConfirm').focus(); } catch (e) {}
     });
   }
+  stepModalInst = (window.bootstrap && window.bootstrap.Modal) ? new window.bootstrap.Modal($('stepModal')) : null;
+  if (stepModalInst) {
+    $('stepModal').addEventListener('shown.bs.modal', function () {
+      try { $('stepModalSelect').focus(); } catch (e) {}
+    });
+  }
+  $('stepModalSave').addEventListener('click', submitStepModal);
+  $('stepModalSelect').addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter') { ev.preventDefault(); submitStepModal(); }
+  });
   $('appointments').addEventListener('click', function (ev) {
     var b = ev.target && ev.target.closest ? ev.target.closest('.btn-resched') : null;
     if (b) openReschedule(b);
