@@ -125,7 +125,13 @@ reminder texts.
   (upcoming + queue from the latest report)`), 14-day activity (texts / close-outs /
   replies), upcoming appointments by week, and reply outcomes. Auto-refresh is
   selectable (10s / 20s / 60s / off) and the automation log has a Copy button. Buttons
-  pause/resume the automation and toggle alerts. The **Contact Pipeline** card's stage
+  pause/resume the automation and toggle alerts. The UI automatically decorates itself
+  for the season/holiday (Eastern date): New Year's Eve/Day, Valentine's, St. Patrick's,
+  Easter weekend, Spring, Memorial Day, Summer, Independence Day, Labor Day, Fall,
+  Halloween, Veterans Day, Thanksgiving, Christmas, and Winter — with a greeting strip,
+  animated particles (snow, hearts, leaves, stars, fireworks), a corner emblem, seasonal
+  nav/card accents and a subtle background glow (animations off for reduced motion).
+  The **Contact Pipeline** card's stage
   badges are clickable: pick a stage to see its orders, choose a new step, and click
   **Set step** to move an order manually. Includes a live **NIIS order search** (by order
   id, last name, address, or policy; direct HTTP login session) with NIIS status,

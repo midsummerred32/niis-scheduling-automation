@@ -386,6 +386,19 @@ locally under `vendor/` and served at `/vendor/bootstrap.min.css` and
     (`activityDaily`).
   - Upcoming appointments by week (next 6 weeks, Monday starts; `appointmentsByWeek`).
   - Reply outcomes: counts by reply action (`replyActions`).
+- **Seasonal / holiday decorations:** client-side `seasonForDate(dateStr)` in
+  `web_ui.html` maps the ET date (`summary.today` / `etTodayStr()`) to a theme and sets
+  `html[data-season]`: `newyear` (Dec 31–Jan 1), `valentines` (Feb 7–15), `stpatricks`
+  (Mar 14–17), `easter` (Good Friday–Easter Monday, computed by the Gregorian Easter
+  algorithm), `memorial` (Memorial Day weekend), `july4` (Jul 1–5), `laborday` (Labor
+  Day weekend), `halloween` (Oct 24–31), `veterans` (Nov 10–12), `thanksgiving`
+  (Thanksgiving week), `christmas` (Dec 1–26), and seasonal fallbacks `spring` (Mar–May),
+  `summer` (Jun–Aug), `autumn` (Sep–Nov), `winter` (Dec–Feb). Each theme sets CSS color
+  variables for the nav top border/brand badge/card top borders/background glow and fills
+  the full-width `#seasonStrip` greeting bar with animated particles (snow, hearts,
+  leaves, stars, fireworks, etc.) plus a fixed `#seasonCorner` emblem. Re-evaluated on
+  each refresh; `prefers-reduced-motion` disables animations and mobile hides the corner
+  emblem.
 - **Controls:** auto-refresh interval (10s / 20s / 60s / off, persisted in
   `localStorage` as `niis-refresh`), Refresh, Pause/Resume, Alerts on/off, Copy log,
   Sign out, and the existing Settings, reschedule, order search, Phone agent, and Manual

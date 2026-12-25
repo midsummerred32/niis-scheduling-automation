@@ -124,6 +124,51 @@
   .modal.show { display: block; }
   .modal-backdrop.show { opacity: .6; }
   .btn-resched { white-space: nowrap; }
+  /* ---------- Seasonal / holiday decorations ---------- */
+  html[data-season="newyear"] { --season-1: #f5c542; --season-2: #a78bfa; --season-bg1: #14205a; --season-bg2: #4b1d6e; --season-glow: rgba(245,197,66,.14); --season-glow2: rgba(139,92,246,.16); }
+  html[data-season="valentines"] { --season-1: #fb7185; --season-2: #f472b6; --season-bg1: #9d174d; --season-bg2: #be185d; --season-glow: rgba(251,113,133,.14); --season-glow2: rgba(244,114,182,.12); }
+  html[data-season="stpatricks"] { --season-1: #34d399; --season-2: #fbbf24; --season-bg1: #14532d; --season-bg2: #166534; --season-glow: rgba(52,211,153,.14); --season-glow2: rgba(251,191,36,.10); }
+  html[data-season="easter"] { --season-1: #c084fc; --season-2: #f472b6; --season-bg1: #5b3a9e; --season-bg2: #a63d7a; --season-glow: rgba(192,132,252,.14); --season-glow2: rgba(244,114,182,.12); }
+  html[data-season="spring"] { --season-1: #34d399; --season-2: #f472b6; --season-bg1: #1f6b4f; --season-bg2: #8f3a68; --season-glow: rgba(52,211,153,.13); --season-glow2: rgba(244,114,182,.10); }
+  html[data-season="memorial"] { --season-1: #60a5fa; --season-2: #f87171; --season-bg1: #4b1d2a; --season-bg2: #1e3a6e; --season-glow: rgba(96,165,250,.13); --season-glow2: rgba(248,113,113,.10); }
+  html[data-season="july4"] { --season-1: #f87171; --season-2: #60a5fa; --season-bg1: #991b1b; --season-bg2: #1e3a8a; --season-glow: rgba(248,113,113,.14); --season-glow2: rgba(96,165,250,.14); }
+  html[data-season="laborday"] { --season-1: #fb923c; --season-2: #60a5fa; --season-bg1: #9a3412; --season-bg2: #1e40af; --season-glow: rgba(251,146,60,.13); --season-glow2: rgba(96,165,250,.10); }
+  html[data-season="summer"] { --season-1: #fbbf24; --season-2: #22d3ee; --season-bg1: #c2410c; --season-bg2: #0369a1; --season-glow: rgba(251,191,36,.15); --season-glow2: rgba(34,211,238,.12); }
+  html[data-season="autumn"] { --season-1: #fb923c; --season-2: #facc15; --season-bg1: #9a3412; --season-bg2: #713f12; --season-glow: rgba(251,146,60,.14); --season-glow2: rgba(250,204,21,.09); }
+  html[data-season="halloween"] { --season-1: #f97316; --season-2: #a855f7; --season-bg1: #2e1065; --season-bg2: #9a3412; --season-glow: rgba(249,115,22,.14); --season-glow2: rgba(168,85,247,.14); }
+  html[data-season="thanksgiving"] { --season-1: #f59e0b; --season-2: #b45309; --season-bg1: #7c2d12; --season-bg2: #713f12; --season-glow: rgba(245,158,11,.13); --season-glow2: rgba(180,83,9,.10); }
+  html[data-season="veterans"] { --season-1: #60a5fa; --season-2: #fbbf24; --season-bg1: #1f2937; --season-bg2: #1e3a8a; --season-glow: rgba(96,165,250,.13); --season-glow2: rgba(251,191,36,.09); }
+  html[data-season="christmas"] { --season-1: #ef4444; --season-2: #22c55e; --season-bg1: #991b1b; --season-bg2: #14532d; --season-glow: rgba(239,68,68,.14); --season-glow2: rgba(34,197,94,.12); }
+  html[data-season="winter"] { --season-1: #60a5fa; --season-2: #a5f3fc; --season-bg1: #1e3a5f; --season-bg2: #3b6ea5; --season-glow: rgba(96,165,250,.14); --season-glow2: rgba(165,243,252,.10); }
+  .season-strip { position: relative; overflow: hidden; display: flex; align-items: center; justify-content: center; min-height: 36px; padding: .35rem 1rem; color: #fff; font-size: .8rem; font-weight: 700; letter-spacing: .02em; text-align: center; background: linear-gradient(90deg, var(--season-bg1, #334155), var(--season-bg2, #475569)); border-bottom: 1px solid rgba(255,255,255,.22); text-shadow: 0 1px 2px rgba(0,0,0,.35); }
+  .season-strip-text { position: relative; z-index: 1; display: flex; align-items: center; justify-content: center; flex-wrap: wrap; gap: .45rem; }
+  .season-strip-icon { font-size: 1rem; line-height: 1; }
+  .season-strip-decos { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+  .season-particle { position: absolute; top: 0; line-height: 1; pointer-events: none; user-select: none; }
+  .season-particle.season-fall { animation: seasonFall var(--dur, 9s) linear infinite; animation-delay: var(--delay, 0s); }
+  .season-particle.season-sway { top: 50%; transform: translateY(-50%); animation: seasonSway var(--dur, 8s) ease-in-out infinite; animation-delay: var(--delay, 0s); }
+  .season-particle.season-twinkle { top: 50%; transform: translateY(-50%); animation: seasonTwinkle var(--dur, 5s) ease-in-out infinite; animation-delay: var(--delay, 0s); }
+  @keyframes seasonFall { 0% { transform: translate3d(0,-18px,0) rotate(0deg); opacity: 0; } 12% { opacity: .85; } 88% { opacity: .65; } 100% { transform: translate3d(var(--drift, 8px), 46px, 0) rotate(var(--spin, 60deg)); opacity: 0; } }
+  @keyframes seasonSway { 0%, 100% { transform: translate3d(0,-8px,0) rotate(-8deg); opacity: .65; } 50% { transform: translate3d(var(--drift, 8px), 8px, 0) rotate(8deg); opacity: .95; } }
+  @keyframes seasonTwinkle { 0%, 100% { transform: translate3d(0,0,0) scale(.75); opacity: .35; } 50% { transform: translate3d(var(--drift, 4px),0,0) scale(1.2); opacity: 1; } }
+  .season-corner { position: fixed; right: 14px; bottom: 12px; z-index: 1015; font-size: 2.6rem; line-height: 1; pointer-events: none; user-select: none; opacity: .5; filter: drop-shadow(0 3px 6px rgba(0,0,0,.28)); animation: seasonCorner 7s ease-in-out infinite; }
+  @keyframes seasonCorner { 0%, 100% { transform: translateY(0) rotate(-4deg); } 50% { transform: translateY(-6px) rotate(4deg); } }
+  html[data-season] body { background-image: radial-gradient(1100px 480px at 0% 0%, var(--season-glow, transparent), transparent 65%), radial-gradient(900px 420px at 100% 0%, var(--season-glow2, transparent), transparent 65%); background-attachment: fixed; }
+  html[data-season] .app-nav { border-top: 3px solid var(--season-1, transparent); }
+  html[data-season] .brand-badge { background: linear-gradient(135deg, var(--season-1, #0d6efd), var(--season-2, #6f42c1)); }
+  html[data-season] .card { border-top-color: var(--season-1, var(--bs-border-color)); border-top-width: 2px; }
+  html[data-season] .stat-card { border-top-width: 3px; }
+  html[data-season="christmas"] .season-strip::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; z-index: 2; height: 5px; background: repeating-linear-gradient(90deg, #ef4444 0 10px, #fbbf24 10px 20px, #22c55e 20px 30px, #38bdf8 30px 40px); opacity: .9; }
+  html[data-season="july4"] .season-strip { background-image: repeating-linear-gradient(90deg, rgba(255,255,255,.10) 0 18px, transparent 18px 36px), linear-gradient(90deg, var(--season-bg1), var(--season-bg2)); }
+  @media (prefers-reduced-motion: reduce) {
+    .season-particle, .season-corner { animation: none !important; }
+    .season-particle.season-fall { top: 50%; opacity: .55; }
+    .season-particle.season-fall { transform: translateY(-50%); }
+  }
+  @media (max-width: 700px) {
+    .season-strip { font-size: .72rem; min-height: 32px; }
+    .season-corner { display: none !important; }
+  }
   @media (max-width: 860px) {
     .app-nav.sticky-top { position: static !important; }
   }
@@ -167,6 +212,7 @@
     </div>
   </div>
 </nav>
+<div id="seasonStrip" class="season-strip d-none" role="presentation" aria-hidden="true"></div>
 <main class="container-fluid app-main">
   <div id="banner" class="alert alert-danger d-none" role="alert"></div>
   <div id="holidayNotice" class="alert alert-info d-none" role="status"></div>
@@ -577,6 +623,7 @@
   </section>
   </div>
 </main>
+<div id="seasonCorner" class="season-corner d-none" role="presentation" aria-hidden="true"></div>
 
 <div class="modal fade" id="rsModal" tabindex="-1" aria-labelledby="rsTitle" aria-hidden="true">
   <div class="modal-dialog modal-dialog-centered">
@@ -646,6 +693,163 @@
     }
     return step || '';
   }
+
+  /* ---------- Seasonal / holiday decorations ---------- */
+  var SEASONS = {
+    newyear: { greeting: 'Happy New Year!', icon: '🎆', corner: '🥂', particles: ['✦','✧','★','✹','🎉','✨'], mode: 'twinkle' },
+    valentines: { greeting: "Happy Valentine's Day", icon: '❤', corner: '💝', particles: ['♥','♡','❤','✿','💕','♡'], mode: 'fall' },
+    stpatricks: { greeting: "Happy St. Patrick's Day", icon: '☘', corner: '🍀', particles: ['☘','✦','☘','★','✧'], mode: 'fall' },
+    easter: { greeting: 'Happy Easter', icon: '🐣', corner: '🐰', particles: ['🌷','🥚','🐣','✿','❀','🐇'], mode: 'fall' },
+    spring: { greeting: 'Hello, Spring', icon: '🌸', corner: '🌷', particles: ['✿','❀','❁','🌸','🌼','🦋'], mode: 'sway' },
+    memorial: { greeting: 'Memorial Day — honoring those who served', icon: '★', corner: '🎖️', particles: ['★','✦','✧','❀'], mode: 'twinkle' },
+    july4: { greeting: 'Happy Independence Day', icon: '★', corner: '🎆', particles: ['★','✦','✧','⭐','🎆'], mode: 'twinkle' },
+    laborday: { greeting: 'Happy Labor Day', icon: '☀', corner: '☀️', particles: ['★','✦','☀','✺'], mode: 'twinkle' },
+    summer: { greeting: 'Hello, Summer', icon: '☀', corner: '🏖️', particles: ['☀','☼','🌊','✺','🌴','🍉'], mode: 'sway' },
+    autumn: { greeting: 'Hello, Fall', icon: '🍁', corner: '🍂', particles: ['🍁','🍂','🍃','🌰'], mode: 'fall' },
+    halloween: { greeting: 'Happy Halloween', icon: '🎃', corner: '🎃', particles: ['🎃','🦇','👻','🕸','🕷'], mode: 'sway' },
+    thanksgiving: { greeting: 'Happy Thanksgiving', icon: '🦃', corner: '🦃', particles: ['🍂','🍁','🦃','🌽','🥧'], mode: 'fall' },
+    veterans: { greeting: 'Veterans Day — thank you for your service', icon: '★', corner: '🎖️', particles: ['★','✦','🎖️'], mode: 'twinkle' },
+    christmas: { greeting: 'Merry Christmas & Happy Holidays', icon: '🎄', corner: '🎄', particles: ['❄','❅','❆','⭐','🎄','🎁','✨'], mode: 'fall' },
+    winter: { greeting: 'Hello, Winter', icon: '❄', corner: '⛄', particles: ['❄','❅','❆','✦','•'], mode: 'fall' }
+  };
+  var appliedSeasonKey = '';
+
+  function seasonDayNum(y, m, d) { return Math.floor(Date.UTC(y, m - 1, d) / 86400000); }
+  function seasonNthWeekdayDay(y, m, weekday, n) {
+    var firstDow = new Date(Date.UTC(y, m - 1, 1)).getUTCDay();
+    var day = 1 + ((weekday - firstDow + 7) % 7) + (n - 1) * 7;
+    return day;
+  }
+  function seasonLastWeekdayDay(y, m, weekday) {
+    var last = new Date(Date.UTC(y, m, 0));
+    var day = last.getUTCDate() - ((last.getUTCDay() - weekday + 7) % 7);
+    return day;
+  }
+  function easterMd(y) {
+    var a = y % 19, b = Math.floor(y / 100), c = y % 100;
+    var d = Math.floor(b / 4), e = b % 4, f = Math.floor((b + 8) / 25), g = Math.floor((b - f + 1) / 3);
+    var h = (19 * a + b - d - g + 15) % 30;
+    var i = Math.floor(c / 4), k = c % 4;
+    var l = (32 + 2 * e + 2 * i - h - k) % 7;
+    var m = Math.floor((a + 11 * h + 22 * l) / 451);
+    return { m: Math.floor((h + l - 7 * m + 114) / 31), d: ((h + l - 7 * m + 114) % 31) + 1 };
+  }
+  function seasonForDate(dateStr) {
+    var m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateStr || '').trim());
+    if (!m) return null;
+    var y = Number(m[1]), mo = Number(m[2]), da = Number(m[3]);
+    if (mo < 1 || mo > 12 || da < 1 || da > 31) return null;
+    var today = seasonDayNum(y, mo, da);
+    /* New Year's Eve + New Year's Day */
+    if ((mo === 12 && da === 31) || (mo === 1 && da === 1)) {
+      return { id: 'newyear', greeting: da === 31 ? "Happy New Year's Eve!" : 'Happy New Year!' };
+    }
+    /* Christmas season Dec 1-26 */
+    if (mo === 12 && da <= 26) {
+      return { id: 'christmas', greeting: da >= 24 ? 'Merry Christmas!' : 'Happy Holidays!' };
+    }
+    /* Winter (Dec 27-30, Jan 2 - Feb 6, Feb 16 - end of Feb) */
+    if ((mo === 12 && da >= 27) || mo === 1 || (mo === 2 && (da <= 6 || da >= 16))) return { id: 'winter' };
+    /* Valentine's Day Feb 7-15 */
+    if (mo === 2 && da >= 7 && da <= 15) {
+      return { id: 'valentines', greeting: da === 14 ? "Happy Valentine's Day!" : "Valentine's Week" };
+    }
+    /* St. Patrick's Day Mar 14-17 */
+    if (mo === 3 && da >= 14 && da <= 17) {
+      return { id: 'stpatricks', greeting: da === 17 ? "Happy St. Patrick's Day!" : "St. Patrick's Week" };
+    }
+    /* Easter weekend (Good Friday through Easter Monday) */
+    var ea = easterMd(y);
+    var easterN = seasonDayNum(y, ea.m, ea.d);
+    if (today >= easterN - 2 && today <= easterN + 1) {
+      return { id: 'easter', greeting: today === easterN ? 'Happy Easter!' : 'Easter Weekend' };
+    }
+    /* Memorial Day weekend (Friday before through Monday) */
+    var memDay = seasonLastWeekdayDay(y, 5, 1);
+    var memN = seasonDayNum(y, 5, memDay);
+    if (today >= memN - 3 && today <= memN) return { id: 'memorial' };
+    /* Spring Mar 1 - May 31 */
+    if (mo >= 3 && mo <= 5) return { id: 'spring' };
+    /* Independence Day Jul 1-5 */
+    if (mo === 7 && da <= 5) {
+      return { id: 'july4', greeting: da === 4 ? 'Happy Independence Day!' : '4th of July Weekend' };
+    }
+    /* Summer Jun 1 - Aug 31 */
+    if (mo >= 6 && mo <= 8) return { id: 'summer' };
+    /* Labor Day weekend (Friday before through Monday) */
+    var labDay = seasonNthWeekdayDay(y, 9, 1, 1);
+    var labN = seasonDayNum(y, 9, labDay);
+    if (today >= labN - 3 && today <= labN) return { id: 'laborday' };
+    /* Halloween Oct 24-31 */
+    if (mo === 10 && da >= 24) {
+      return { id: 'halloween', greeting: da === 31 ? 'Happy Halloween!' : 'Halloween is coming' };
+    }
+    /* Veterans Day Nov 10-12 */
+    if (mo === 11 && da >= 10 && da <= 12) return { id: 'veterans' };
+    /* Thanksgiving week (Monday through Sunday around 4th Thursday) */
+    var thanksDay = seasonNthWeekdayDay(y, 11, 4, 4);
+    var thanksN = seasonDayNum(y, 11, thanksDay);
+    if (today >= thanksN - 3 && today <= thanksN + 3) {
+      return { id: 'thanksgiving', greeting: today === thanksN ? 'Happy Thanksgiving!' : 'Thanksgiving Week' };
+    }
+    /* Fall Sep 1 - Nov 30 */
+    if (mo >= 9 && mo <= 11) return { id: 'autumn' };
+    return { id: 'winter' };
+  }
+  function etTodayStr() {
+    try {
+      var parts = new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(new Date());
+      var o = {};
+      parts.forEach(function (pt) { if (pt.type !== 'literal') o[pt.type] = pt.value; });
+      if (o.year && o.month && o.day) return o.year + '-' + o.month + '-' + o.day;
+    } catch (e) {}
+    var d = new Date();
+    return d.getFullYear() + '-' + pad2(d.getMonth() + 1) + '-' + pad2(d.getDate());
+  }
+  function applySeason(dateStr) {
+    if (!dateStr) dateStr = etTodayStr();
+    var info = seasonForDate(dateStr);
+    if (!info) return;
+    var key = info.id + '|' + dateStr;
+    if (appliedSeasonKey === key) return;
+    appliedSeasonKey = key;
+    var def = SEASONS[info.id] || SEASONS.winter;
+    document.documentElement.setAttribute('data-season', info.id);
+    document.documentElement.setAttribute('data-season-date', dateStr);
+    var strip = $('seasonStrip');
+    if (strip) {
+      strip.setAttribute('data-season', info.id);
+      var parts = def.particles || [];
+      var n = 12;
+      var decos = '';
+      for (var i = 0; i < n; i++) {
+        var glyph = parts[i % parts.length];
+        var left = Math.max(1, Math.min(96, Math.round((i + 0.5) * (100 / n) + ((i * 37) % 9) - 4)));
+        var size = 11 + ((i * 7) % 9);
+        var dur = 6 + ((i * 5) % 7);
+        var delay = -((i * 13) % 12);
+        var mode = def.mode || 'fall';
+        decos += '<span class="season-particle season-' + mode + '" style="left:' + left + '%;font-size:' + size + 'px;--dur:' + dur + 's;--delay:' + delay + 's;--drift:' + (((i % 5) - 2) * 8) + 'px;--spin:' + (((i % 3) + 1) * 45) + 'deg">' + glyph + '</span>';
+      }
+      var greeting = info.greeting || def.greeting || '';
+      strip.innerHTML = '<div class="season-strip-decos">' + decos + '</div>' +
+        '<div class="season-strip-text"><span class="season-strip-icon">' + esc(def.icon || '') + '</span>' +
+        '<span>' + esc(greeting) + '</span>' +
+        '<span class="season-strip-icon">' + esc(def.icon || '') + '</span></div>';
+      strip.classList.remove('d-none');
+    }
+    var corner = $('seasonCorner');
+    if (corner) {
+      if (def.corner) {
+        corner.textContent = def.corner;
+        corner.classList.remove('d-none');
+      } else {
+        corner.textContent = '';
+        corner.classList.add('d-none');
+      }
+    }
+  }
+
   var loading = false;
   var refreshTimer = null;
   var refreshSec = 20;
@@ -1059,6 +1263,7 @@
   function render() {
     if (!summary) return;
     var s = summary;
+    applySeason(s.today || etTodayStr());
     $('clock').textContent = 'Today ' + s.today + ' · ' + s.hhmm + ' ET · updated ' + fmtTs(s.now) + ' · auto-refresh ' + refreshLabel();
     var hn = $('holidayNotice');
     if (hn) {
@@ -2143,6 +2348,7 @@
   }
 
   applyTheme(document.documentElement.getAttribute('data-bs-theme') || 'dark', false);
+  applySeason(etTodayStr());
   initRefresh();
   loadSettings();
   load();
