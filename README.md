@@ -144,7 +144,15 @@ reminder texts.
   Orders search), **Mark resolved**, and **Reopen**. The Dashboard **Needs attention** KPI
   shows the pending count and links to the page. Reaction-only tapback messages are skipped
   rather than escalated. Order search rows carry a defer badge with **Defer** / **Undo**
-  controls.
+  controls. The **Activity** tab has a **Messages, calls & voicemails sent** table
+  (`summary.sentActivity`) listing every recorded outbound text, email, voicemail, and
+  phone-agent call newest first, with **All / Texts / Emails / Voicemails / Calls**
+  filters. New sends are appended at send/call time to `state/sent_activity.jsonl`
+  (survives state pruning and retention limits); earlier sends are backfilled from
+  `cold.json` (`texted` latest per order, `emailsSent`, `voicemails`), `reply.json`
+  (`reminders`, `agendaSent`, sent reply confirmations/offers), and outbound entries in
+  `voice_calls.json`. The Activity tab's **Phone agent calls** table shows all stored
+  calls (no longer truncated to the latest 20).
 - **Inbound phone agent** — optional. Forward the Google Voice number to a Twilio
   number; Twilio rings a human first, and if nobody answers, `voice.js` (mounted at
   `/voice/*` on the dashboard server) runs a speech-driven agent using Twilio's built-in
@@ -233,7 +241,8 @@ Also note: when a human message is detected in a Google Voice thread (after the 
   automation source.
 - `web.js` + `web_ui.html` + `voice.js` + `vendor/` — password-protected dashboard server
   and Bootstrap 5 UI (summary metrics/charts, controls, settings, NIIS order search,
-  recent phone-agent calls; Bootstrap CSS/JS is served locally from `/vendor/*`)
+  all stored phone-agent calls, Activity tab with unified sent-message/call/voicemail
+  log and type filters; Bootstrap CSS/JS is served locally from `/vendor/*`)
   plus Twilio voice webhooks at `/voice/*` for the inbound phone agent.
 - `.github/workflows/docker.yml` — builds and publishes the image to GitHub Container
   Registry (`ghcr.io/midsummerred32/niis-scheduling-automation:latest` + `sha-*`).
@@ -374,5 +383,7 @@ docker compose run --rm -e MODE=once -e ROLE=reply -e DRY_RUN=1 -e STATE_DIR=/tm
 ```
 
 State is in `state/cold.json` and `state/reply.json` (plus `state/runtime.json`);
-logs are in `logs/automation.log`. Never run a second scheduler against the same state
-or browser profile — that would double-text customers.
+outbound sent activity is logged permanently in `state/sent_activity.jsonl` and phone
+agent calls in `state/voice_calls.json`; logs are in `logs/automation.log`. Never run a
+second scheduler against the same state or browser profile — that would double-text
+customers.

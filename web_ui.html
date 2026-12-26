@@ -466,13 +466,34 @@
   <div id="pageActivity" style="display:none">
   <section class="card mb-3">
     <div class="card-body">
+      <div class="d-flex flex-wrap justify-content-between align-items-start gap-2 mb-2">
+        <div>
+          <h2 class="card-title h5 mb-1">Messages, calls &amp; voicemails sent</h2>
+          <div class="small text-body-secondary">Every outbound text, email, voicemail, and phone-agent call recorded by the automation, newest first. New sends are logged permanently in <span class="mono">state/sent_activity.jsonl</span>; earlier sends shown here are recovered from saved state (which only kept the latest cold text/voicemail per order).</div>
+        </div>
+        <div class="d-flex flex-wrap align-items-center gap-2">
+          <div class="btn-group btn-group-sm" role="group" id="sentActivityFilters" aria-label="Filter sent activity">
+            <button type="button" class="btn btn-outline-primary active" data-sent-filter="all">All</button>
+            <button type="button" class="btn btn-outline-primary" data-sent-filter="text">Texts</button>
+            <button type="button" class="btn btn-outline-primary" data-sent-filter="email">Emails</button>
+            <button type="button" class="btn btn-outline-primary" data-sent-filter="voicemail">Voicemails</button>
+            <button type="button" class="btn btn-outline-primary" data-sent-filter="call">Calls</button>
+          </div>
+          <span id="sentActivityCount" class="badge text-bg-secondary"></span>
+        </div>
+      </div>
+      <div id="sentActivity"></div>
+    </div>
+  </section>
+  <section class="card mb-3">
+    <div class="card-body">
       <h5 class="card-title">Replies & held conversations</h5>
       <div id="replies"></div>
     </div>
   </section>
   <section class="card mb-3">
     <div class="card-body">
-      <h5 class="card-title">Voicemail & calls</h5>
+      <h5 class="card-title">Phone agent calls</h5>
       <div id="voiceCalls"></div>
     </div>
   </section>
@@ -680,6 +701,7 @@
   var summary = null;
   var pipelineState = { activeStep: null, data: null };
   var reviewState = { status: 'pending', category: 'all' };
+  var sentActivityFilter = 'all';
   var PIPELINE_STEPS = [
     ['text1', 'First text', 'text-bg-primary', 'text1Enabled'],
     ['text2', 'Second text', 'text-bg-secondary', 'text2Enabled'],
@@ -1260,6 +1282,74 @@
     renderReplyOutcomes(s);
   }
 
+  var SENT_TYPE_META = {
+    text: { label: 'Text', badge: 'primary' },
+    email: { label: 'Email', badge: 'warning' },
+    voicemail: { label: 'Voicemail', badge: 'info' },
+    call: { label: 'Call', badge: 'success' }
+  };
+  var SENT_KIND_LABELS = {
+    'cold-text': 'Cold outreach',
+    'cold-email': 'Scheduling email',
+    'cold-voicemail': 'Slybroadcast',
+    'reminder': 'Appointment reminder',
+    'agenda': 'Morning agenda',
+    'forward-alert': 'Alert forward',
+    'manual-text': 'Manual text',
+    'manual-reply': 'Manual reply',
+    'reschedule-confirm': 'Reschedule confirmation',
+    'booking-confirm': 'Booking confirmation',
+    'reschedule-ask': 'Reschedule request',
+    'reschedule-offer': 'Reschedule options',
+    'time-options': 'Time options',
+    'post-call-options': 'Phone agent follow-up',
+    'post-call-sms': 'Phone agent follow-up',
+    'voicemail-callback': 'Voicemail callback',
+    'pipeline-call': 'Contact pipeline call',
+    'manual-call': 'Dashboard manual call'
+  };
+
+  function renderSentActivity(s) {
+    var all = s.sentActivity || [];
+    var filter = sentActivityFilter;
+    var list = filter === 'all' ? all : all.filter(function (e) { return e.type === filter; });
+    document.querySelectorAll('#sentActivityFilters [data-sent-filter]').forEach(function (b) {
+      b.classList.toggle('active', b.getAttribute('data-sent-filter') === filter);
+    });
+    var count = $('sentActivityCount');
+    if (count) count.textContent = list.length + ' shown' + (filter === 'all' ? '' : ' of ' + all.length);
+    var box = $('sentActivity');
+    if (!box) return;
+    if (!list.length) {
+      box.innerHTML = '<div class="empty small">' + (all.length ? 'No ' + esc(filter === 'all' ? 'activity' : filter) + ' sent in this view.' : 'No sent messages, calls, or voicemails recorded yet.') + '</div>';
+      return;
+    }
+    var rows = list.map(function (e) {
+      var meta = SENT_TYPE_META[e.type] || { label: e.type || 'Event', badge: 'secondary' };
+      var typeHtml = '<span class="badge text-bg-' + meta.badge + '">' + esc(meta.label) + '</span>';
+      if (e.kind) typeHtml += '<div class="small text-body-secondary">' + esc(SENT_KIND_LABELS[e.kind] || e.kind) + '</div>';
+      var toHtml = e.type === 'email' ? esc(e.to || '—') : fmtPhone(e.to);
+      var detail = [];
+      if (e.detail) detail.push('<div>' + esc(e.detail) + '</div>');
+      if (e.type === 'call') {
+        var callBits = [];
+        if (e.outcome) {
+          var oc = /booked|texted|confirmed|completed|answered/.test(String(e.outcome)) ? 'success' :
+            /cancel|no-input|error|failed|busy|no-answer/.test(String(e.outcome)) ? 'danger' : 'secondary';
+          callBits.push('<span class="badge text-bg-' + oc + '">' + esc(e.outcome) + '</span>');
+        }
+        if (e.status && e.status !== e.outcome) callBits.push('<span class="small text-body-secondary">' + esc(e.status) + '</span>');
+        if (e.duration) callBits.push('<span class="small text-body-secondary">' + esc(e.duration) + 's</span>');
+        if (callBits.length) detail.push('<div class="mt-1 d-flex flex-wrap gap-1 align-items-center">' + callBits.join(' ') + '</div>');
+      }
+      if (e.body && e.body !== e.detail) detail.push('<div class="small text-body-secondary">' + esc(e.body) + '</div>');
+      return '<tr><td class="text-nowrap">' + fmtTs(e.at) + '</td><td>' + typeHtml + '</td><td class="text-nowrap">' + toHtml + '</td>' +
+        '<td class="mono">' + (e.orderId ? esc(e.orderId) : '<span class="text-body-secondary">—</span>') + '</td>' +
+        '<td class="small">' + (detail.length ? detail.join('') : '<span class="text-body-secondary">—</span>') + '</td></tr>';
+    }).join('');
+    box.innerHTML = '<div class="table-responsive"><table class="table table-sm table-hover align-middle"><thead><tr><th>When</th><th>Type</th><th>To</th><th>Order</th><th>Details</th></tr></thead><tbody>' + rows + '</tbody></table></div>';
+  }
+
   function render() {
     if (!summary) return;
     var s = summary;
@@ -1465,6 +1555,9 @@
       }).join('');
       $('voiceCalls').innerHTML = '<div class="table-responsive mt-2"><table class="table table-sm table-hover align-middle"><thead><tr><th>Caller</th><th>When</th><th>Outcome</th><th>Details</th></tr></thead><tbody>' + vcrows + '</tbody></table></div>';
     }
+
+    /* All sent activity (texts, emails, voicemails, calls) */
+    renderSentActivity(s);
 
     /* Replies */
     if (!s.replies || !s.replies.length) {
@@ -1747,6 +1840,12 @@
     }
   });
 
+  document.addEventListener('click', function (ev) {
+    var fb = ev.target && ev.target.closest ? ev.target.closest('[data-sent-filter]') : null;
+    if (!fb) return;
+    sentActivityFilter = fb.getAttribute('data-sent-filter') || 'all';
+    if (summary) renderSentActivity(summary);
+  });
   document.addEventListener('click', function (ev) {
     var b = ev.target && ev.target.closest ? ev.target.closest('[data-issue]') : null;
     if (b) resolveIssue(b.getAttribute('data-issue'));

@@ -24,6 +24,7 @@ const NIIS_USER = process.env.NIIS_USER || '';
 const NIIS_PASS = process.env.NIIS_PASS || '';
 const GITHUB_REPO = process.env.GITHUB_REPO || 'midsummerred32/niis-scheduling-automation';
 const FEATURE_FILE = path.join(STATE_DIR, 'feature_requests.json');
+const SENT_ACTIVITY_FILE = path.join(STATE_DIR, 'sent_activity.jsonl');
 const TWILIO_ACCOUNT_SID = String(process.env.TWILIO_ACCOUNT_SID || '');
 const TWILIO_AUTH_TOKEN = String(process.env.TWILIO_AUTH_TOKEN || '');
 const TWILIO_FROM_NUMBER = String(process.env.TWILIO_FROM_NUMBER || '');
@@ -82,6 +83,162 @@ function writeJsonAtomic(file, obj) {
   fs.writeFileSync(tmp, JSON.stringify(obj, null, 1), { mode: 0o600 });
   try { fs.chmodSync(tmp, 0o600); } catch (e) {}
   fs.renameSync(tmp, file);
+}
+function sentDigits(raw) {
+  let d = String(raw == null ? '' : raw).replace(/\D/g, '');
+  if (d.length === 11 && d.charAt(0) === '1') d = d.slice(1);
+  return d;
+}
+function appendSentActivity(entry) {
+  if (!entry) return;
+  try {
+    const rec = {
+      at: entry.at || new Date().toISOString(),
+      type: String(entry.type || 'text'),
+      kind: String(entry.kind || ''),
+      orderId: String(entry.orderId || ''),
+      to: String(entry.to || ''),
+      sid: String(entry.sid || ''),
+      detail: String(entry.detail || '').slice(0, 240),
+      body: String(entry.body || '').replace(/\s+/g, ' ').trim().slice(0, 240)
+    };
+    fs.mkdirSync(STATE_DIR, { recursive: true });
+    fs.appendFileSync(SENT_ACTIVITY_FILE, JSON.stringify(rec) + '\n');
+  } catch (e) {}
+}
+function readSentActivityLog() {
+  const out = [];
+  try {
+    const raw = fs.readFileSync(SENT_ACTIVITY_FILE, 'utf8');
+    raw.split('\n').forEach(function (line) {
+      if (!line.trim()) return;
+      try {
+        const e = JSON.parse(line);
+        if (e && e.at) out.push(e);
+      } catch (er) {}
+    });
+  } catch (e) {}
+  return out;
+}
+/* Unified outbound sent log for the Activity tab: JSONL events written at
+ * send/call time plus state-derived history for anything sent before the
+ * append-only log existed (cold texts, emails, voicemails, reminders, reply
+ * confirmations/offers, and outbound phone-agent calls). */
+function buildSentActivity(cold, reply, allCalls) {
+  const events = [];
+  const seen = new Set();
+  const bySid = {};
+  function add(e) {
+    if (!e || !e.at) return null;
+    const type = String(e.type || 'text');
+    const kind = String(e.kind || '');
+    const orderId = String(e.orderId || '');
+    const to = type === 'email' ? String(e.to || '') : (sentDigits(e.to) || String(e.to || ''));
+    const sid = String(e.sid || '');
+    const key = (type === 'call' && sid)
+      ? ('call-sid|' + sid)
+      : [type, kind, orderId, orderId ? '' : to, String(e.at)].join('|');
+    if (seen.has(key)) return null;
+    seen.add(key);
+    const rec = {
+      at: String(e.at),
+      type: type,
+      kind: kind,
+      orderId: orderId,
+      to: to,
+      sid: sid,
+      detail: String(e.detail || ''),
+      body: String(e.body || ''),
+      outcome: String(e.outcome || ''),
+      status: String(e.status || ''),
+      duration: String(e.duration || ''),
+      direction: String(e.direction || '')
+    };
+    events.push(rec);
+    if (type === 'call' && sid) bySid[sid] = rec;
+    return rec;
+  }
+
+  /* New append-only events recorded at send/call time. */
+  const loggedAgendaDates = {};
+  readSentActivityLog().forEach(function (e) {
+    add(e);
+    if (e && e.type === 'text' && e.kind === 'agenda' && e.at) loggedAgendaDates[String(e.at).slice(0, 10)] = true;
+  });
+
+  /* Historical fallback from state maps (pre-logging sends). */
+  Object.keys(cold.texted || {}).forEach(function (id) {
+    const v = cold.texted[id] || {};
+    add({ at: v.ts || (v.date ? v.date + 'T12:00:00.000Z' : ''), type: 'text', kind: 'cold-text', orderId: id, to: v.phone, detail: 'Cold outreach text' });
+  });
+  Object.keys(cold.emailsSent || {}).forEach(function (id) {
+    const v = cold.emailsSent[id] || {};
+    add({ at: v.ts || (v.date ? v.date + 'T12:00:00.000Z' : ''), type: 'email', kind: 'cold-email', orderId: id, to: '', detail: 'Scheduling email', body: 'NIIS Scheduling - County Booking' });
+  });
+  Object.keys(cold.voicemails || {}).forEach(function (id) {
+    const v = cold.voicemails[id] || {};
+    add({ at: v.ts || (v.date ? v.date + 'T12:00:00.000Z' : ''), type: 'voicemail', kind: 'cold-voicemail', orderId: id, to: v.phone, detail: 'Ringless voicemail (Slybroadcast)' + (v.sessionId ? ' · session ' + v.sessionId : '') });
+  });
+  Object.keys(reply.reminders || {}).forEach(function (eventId) {
+    const v = reply.reminders[eventId] || {};
+    if (!v.ts) return;
+    add({ at: v.ts, type: 'text', kind: 'reminder', orderId: v.orderId || eventId, to: v.phone, detail: 'Day-of appointment reminder' + (v.time ? ' · ' + v.time : ''), body: v.summary || '' });
+  });
+  const agenda = reply.agendaSent;
+  if (agenda && typeof agenda === 'object' && agenda.ts && !loggedAgendaDates[String(agenda.ts).slice(0, 10)]) {
+    add({ at: agenda.ts, type: 'text', kind: 'agenda', detail: 'Morning agenda · ' + (Number(agenda.count) || 0) + ' appointment' + (Number(agenda.count) === 1 ? '' : 's') });
+  }
+  const replyKind = {
+    booked: ['booking-confirm', 'Booking confirmation'],
+    rescheduled: ['reschedule-confirm', 'Reschedule confirmation'],
+    'reschedule-asked': ['reschedule-ask', 'Asked customer for a new time'],
+    proposed: ['time-options', 'Proposed appointment times'],
+    'reschedule-proposed': ['reschedule-offer', 'Reschedule time options'],
+    'booked-manual': ['booking-confirm', 'Booking confirmation']
+  };
+  Object.keys(reply.replies || {}).forEach(function (id) {
+    const r = reply.replies[id] || {};
+    if (!r.textOk || r.voice || !r.at) return;
+    const mk = replyKind[r.action];
+    if (!mk) return;
+    add({ at: r.at, type: 'text', kind: mk[0], orderId: id, to: r.contactPhone || '', detail: mk[1], body: r.text || '' });
+  });
+
+  /* Outbound phone-agent calls from voice_calls.json (merge outcomes by SID). */
+  (allCalls || []).forEach(function (c) {
+    if (!c || !/^outbound/i.test(String(c.direction || ''))) return;
+    const sid = String(c.sid || '');
+    const existing = sid ? bySid[sid] : null;
+    if (existing) {
+      existing.outcome = String(c.outcome || '');
+      existing.status = String(c.callStatus || c.status || '');
+      existing.duration = c.duration != null ? String(c.duration) : '';
+      existing.direction = String(c.direction || '');
+      if (c.booking && c.booking.eventId) existing.detail = (existing.detail || 'Outbound call') + ' · booked';
+      return;
+    }
+    const isManual = String(c.direction) === 'outbound-manual';
+    add({
+      at: c.at || c.startedAt || c.endedAt || '',
+      type: 'call',
+      kind: isManual ? 'manual-call' : 'voicemail-callback',
+      orderId: c.orderId || '',
+      to: c.from || c.to || '',
+      sid: sid,
+      detail: (isManual ? 'Manual call from dashboard' : 'Callback for new Google Voice voicemail'),
+      outcome: c.outcome || '',
+      status: c.callStatus || c.status || '',
+      duration: c.duration != null ? String(c.duration) : '',
+      direction: c.direction || ''
+    });
+  });
+
+  events.sort(function (a, b) {
+    const ta = Date.parse(a.at) || 0;
+    const tb = Date.parse(b.at) || 0;
+    return tb - ta;
+  });
+  return events;
 }
 function appendLog(msg) {
   try {
@@ -892,7 +1049,9 @@ async function buildSummary(user) {
     };
   }).sort(function (a, b) { return a.startMs - b.startMs; });
 
-  const voiceCalls = voice.readCalls().slice(-20).reverse();
+  const allVoiceCalls = voice.readCalls();
+  const voiceCalls = allVoiceCalls.slice().reverse();
+  const sentActivity = buildSentActivity(cold, reply, allVoiceCalls);
 
   const coldInfo = roleInfo('cold');
   const replyInfo = roleInfo('reply');
@@ -1026,6 +1185,7 @@ async function buildSummary(user) {
     optOut: optOut,
     reminders: Object.keys(reminders).map(function (k) { return Object.assign({ eventId: k }, reminders[k]); }),
     voiceCalls: voiceCalls,
+    sentActivity: sentActivity,
     voiceCall: {
       configured: voiceCallConfigured(),
       callerId: TWILIO_CALLER_ID || TWILIO_FROM_NUMBER || ''
@@ -1741,6 +1901,16 @@ const server = http.createServer(async function (req, res) {
         return send(res, 502, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: result.err || 'Twilio call failed.' }));
       }
       appendLog('WEB UI: manual phone agent call to +1' + digits + ' placed from ' + result.from + (result.callSid ? ' (' + result.callSid + ')' : '') + (result.warning ? ' [caller-id fallback]' : ''));
+      appendSentActivity({
+        at: new Date().toISOString(),
+        type: 'call',
+        kind: 'manual-call',
+        orderId: '',
+        to: digits,
+        sid: result.callSid || '',
+        detail: 'Manual call from dashboard',
+        body: 'Outbound call placed (' + (result.status || 'queued') + ')'
+      });
       return send(res, 200, 'application/json; charset=utf-8', JSON.stringify({
         ok: true,
         callSid: result.callSid || '',

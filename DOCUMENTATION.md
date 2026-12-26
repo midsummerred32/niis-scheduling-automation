@@ -102,6 +102,32 @@ closeout**.
   after the last text before closeout (`pipelineCloseoutDelayHours`, default 24,
   0–168) are also editable in Settings and apply on the next run without a restart.
 
+### Activity tab — all sent messages, calls & voicemails (Dashboard web UI)
+The **Activity** tab's **Messages, calls & voicemails sent** card lists every recorded
+outbound action newest first: texts (cold outreach, replies/confirmations, reminders,
+morning agenda/alert forwards, manual `/text` and `/reply`, phone-agent follow-ups),
+scheduling emails, Slybroadcast ringless voicemails, and outbound phone-agent calls
+(voicemail callbacks, pipeline calls, dashboard manual calls). Filter buttons switch
+between **All / Texts / Emails / Voicemails / Calls** and show the visible count; row
+details include recipient, order id, description, message subject/text, and call
+outcome/duration when known.
+
+`/api/summary` includes `sentActivity` built by `buildSentActivity()` in `web.js`:
+- **Permanent log:** sends append one JSON line `{ at, type, kind, orderId, to, sid,
+  detail, body }` to `state/sent_activity.jsonl` at send/call time.
+  `automation_source.js` writes via `recordSent()` (Google Voice texts, scheduling
+  emails, Slybroadcast voicemails, Twilio callbacks/pipeline calls); `web.js` writes
+  dashboard manual calls via `appendSentActivity()`. Calls merge with
+  `voice_calls.json` by Twilio SID for outcome/duration.
+- **Legacy backfill:** entries sent before the JSONL log existed are recovered from
+  `cold.json` (`texted`, `emailsSent`, `voicemails` — latest per order only),
+  `reply.json` (`reminders`, `agendaSent` latest day, reply confirmations/offers with
+  `textOk`), and outbound rows in `voice_calls.json`. Backfilled entries are deduped
+  against logged events at identical send timestamps.
+- **Calls list:** the separate **Phone agent calls** card returns all calls from
+  `voice_calls.json` (previously limited to the latest 20). Inbound calls are shown
+  there but not in the outbound sent card.
+
 ### Human Review page (Dashboard web UI)
 The **Human Review** page (nav button with a red pending-count badge) lists items that
 need a person: unresolved manual customer replies (`action: "manual"` without `human`),
@@ -230,7 +256,7 @@ address is available (Gmail API via OAuth).
 | `automation_source.js` | Shared automation source (both roles). Credential placeholders (`__NIIS_USER__` etc.) substituted from env at runtime by `app.js`. **Source of truth for behavior.** |
 | `shim.js` | `createTools` — minimal browser tool surface (`tools.browser.*`) used by `automation_source.js`. |
 | `web.js` | Dashboard server (port **8787**), HTTP Basic Auth + optional Sign-in with Google (`/auth/google/login`, default domain `leavittunited.com`, `WEB_AUTH_MODE=basic|google|both`). Endpoints: `/api/summary`, `/api/orders`, `/api/pipeline`, `/api/review`, `/api/review/resolve`, `/api/review/reopen`, `/api/voice/call`, `/api/settings`, `/api/control`, `/api/reschedule*`, `/api/feature-request`, `/vendor/*` (local Bootstrap assets), plus Twilio webhooks at `/voice/*`. |
-| `web_ui.html` | Bootstrap 5 dashboard UI: dark/light theme, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, appointments by week, reply outcomes), clickable Contact Pipeline stages with per-order stage moves, Human Review page with pending-count nav notification badge (filters, mark resolved/reopen, open order), order search, Phone agent manual-call form, reschedule controls, defer badges, settings incl. pipeline rules, recent calls, queue reports. |
+| `web_ui.html` | Bootstrap 5 dashboard UI: dark/light theme, KPI cards, inline SVG charts (pipeline scheduled %, 14-day activity, appointments by week, reply outcomes), clickable Contact Pipeline stages with per-order stage moves, Activity tab with unified all-sent messages/calls/voicemails table + filters (All/Texts/Emails/Voicemails/Calls), Human Review page with pending-count nav notification badge (filters, mark resolved/reopen, open order), order search, Phone agent manual-call form, reschedule controls, defer badges, settings incl. pipeline rules, all stored calls, queue reports. |
 | `vendor/` | Locally vendored Bootstrap 5.3.3 (`bootstrap.min.css`, `bootstrap.bundle.min.js`) served from `/vendor/*` — no CDN dependency. |
 | `voice.js` | Inbound phone agent + Twilio webhooks (`/voice/incoming`, `/voice/fallback`, `/voice/callback`, `/voice/manual`, `/voice/step`, `/voice/status`, `/voice/sms`). Talks to reply job via `state/voice_requests` / `state/voice_responses` / `state/voice_outbox`. |
 | `.env.example` | Placeholder config template (never real secrets). Real `.env` lives only on the production VM, mode `600`. |
@@ -239,7 +265,7 @@ address is available (Gmail API via OAuth).
 | `docker-compose.yml` | `niis-automation` + `niis-web` services. |
 | `entrypoint.sh` | Optional VNC/noVNC (`VNC=1`) for interactive GV/NIIS login; otherwise `HEADLESS=1`. |
 | `logs/` | `automation.log` — scheduler logs. |
-| `state/` | `cold.json`, `reply.json`, `runtime.json`, `voice_calls.json`, `voice_inbox.json`, `voice_outbox/`, `voice_requests/`, `voice_responses/`. |
+| `state/` | `cold.json`, `reply.json`, `runtime.json`, `sent_activity.jsonl`, `voice_calls.json`, `voice_inbox.json`, `voice_outbox/`, `voice_requests/`, `voice_responses/`. |
 | `data/` | `browser/` — persistent Chromium profile (GV + NIIS sessions). |
 
 ---
@@ -386,6 +412,9 @@ locally under `vendor/` and served at `/vendor/bootstrap.min.css` and
     (`activityDaily`).
   - Upcoming appointments by week (next 6 weeks, Monday starts; `appointmentsByWeek`).
   - Reply outcomes: counts by reply action (`replyActions`).
+- **Activity tab:** the **Messages, calls & voicemails sent** table shows all recorded
+  outbound sends (`summary.sentActivity`) with All/Texts/Emails/Voicemails/Calls
+  filters; the **Phone agent calls** card shows all calls from `voice_calls.json`.
 - **Seasonal / holiday decorations:** client-side `seasonForDate(dateStr)` in
   `web_ui.html` maps the ET date (`summary.today` / `etTodayStr()`) to a theme and sets
   `html[data-season]`: `newyear` (Dec 31–Jan 1), `valentines` (Feb 7–15), `stpatricks`

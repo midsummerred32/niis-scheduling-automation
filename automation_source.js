@@ -185,6 +185,33 @@ if (ST.paused == null) ST.paused = false;
 if (ST.alertsOff == null) ST.alertsOff = false;
 if (!Array.isArray(ST.webRescheduleRequests)) ST.webRescheduleRequests = [];
 
+/* Append-only sent-activity log (state/sent_activity.jsonl) for the dashboard's
+ * Activity tab: outbound texts, emails, voicemails, and phone-agent calls. */
+function sentActivityFile() {
+  var base = (typeof process !== "undefined" && process.env && process.env.STATE_DIR)
+    ? process.env.STATE_DIR : "/app/state";
+  return __path.join(base, "sent_activity.jsonl");
+}
+function recordSent(entry) {
+  if (DRY || !entry) return;
+  if (typeof __fs === "undefined" || !__fs || !__path) return;
+  try {
+    var rec = {
+      at: entry.at || new Date(NOW).toISOString(),
+      type: String(entry.type || "text"),
+      kind: String(entry.kind || ""),
+      orderId: String(entry.orderId || ""),
+      to: String(entry.to || ""),
+      sid: String(entry.sid || ""),
+      detail: String(entry.detail || "").slice(0, 240),
+      body: String(entry.body || "").replace(/\s+/g, " ").trim().slice(0, 240)
+    };
+    var file = sentActivityFile();
+    __fs.mkdirSync(__path.dirname(file), { recursive: true });
+    __fs.appendFileSync(file, JSON.stringify(rec) + "\n");
+  } catch (e) {}
+}
+
 /* ---------- UI-adjustable settings overrides ----------
  * Read state/settings.json (written by the web UI /api/settings endpoint) and
  * apply overrides for env-based values so settings can be tweaked without
@@ -843,7 +870,7 @@ async function acceptDialogs(tab, limit) {
   return seen;
 }
 
-async function sendExistingThread(gvTab, digits, message) {
+async function sendExistingThread(gvTab, digits, message, meta) {
   var r = await ev(gvTab, "(" + p_setMsg.toString() + ")(" + JSON.stringify(message) + ")");
   if (!r || !r.ok) return { ok: false, err: "set-textarea" };
   await w(gvTab, 500);
@@ -851,10 +878,12 @@ async function sendExistingThread(gvTab, digits, message) {
   if (!c || !c.ok) return { ok: false, err: "send:" + (c ? c.reason : "?") };
   await w(gvTab, 2000);
   var v = await ev(gvTab, "(" + p_verifyLast.toString() + ")()");
-  return { ok: !!(v && v.lastMe), verified: v };
+  var ok = !!(v && v.lastMe);
+  if (ok) recordSent(Object.assign({ type: "text", to: digits, body: message }, meta || {}));
+  return { ok: ok, verified: v };
 }
 
-async function sendNewThread(gvTab, digits, message) {
+async function sendNewThread(gvTab, digits, message, meta) {
   await nav(gvTab, "https://voice.google.com/u/0/messages");
   await w(gvTab, 2600);
   var opened = await ev(gvTab, "(" + p_clickNew.toString() + ")()");
@@ -875,7 +904,9 @@ async function sendNewThread(gvTab, digits, message) {
   if (!c || !c.ok) return { ok: false, err: "send:" + (c ? c.reason : "?") };
   await w(gvTab, 2200);
   var v = await ev(gvTab, "(" + p_verifyLast.toString() + ")()");
-  return { ok: !!(v && v.lastMe), verified: v };
+  var ok = !!(v && v.lastMe);
+  if (ok) recordSent(Object.assign({ type: "text", to: digits, body: message }, meta || {}));
+  return { ok: ok, verified: v };
 }
 
 /* Telegram Bot API over Code Mode fetch. Returns the result payload or null;
@@ -927,8 +958,8 @@ async function forwardAlertToMatt(id) {
     try {
       var th = await readThreadCached(gvTab, phone);
       var res = (th.items.length === 0)
-        ? await sendNewThread(gvTab, phone, body)
-        : await sendExistingThread(gvTab, phone, body);
+        ? await sendNewThread(gvTab, phone, body, { kind: "forward-alert", detail: "Alert forwarded to Matt" })
+        : await sendExistingThread(gvTab, phone, body, { kind: "forward-alert", detail: "Alert forwarded to Matt" });
       if (res && res.ok) sentTo.push(phone);
     } catch (e) {}
   }
@@ -995,7 +1026,9 @@ async function slySendVoicemail(o, phoneDigits) {
     var j = null;
     try { j = JSON.parse(txt); } catch (e) {}
     if (j && (String(j.new_campaign || "").toUpperCase() === "OK")) {
-      return { ok: true, sessionId: j.session_id ? String(j.session_id) : "" };
+      var sid = j.session_id ? String(j.session_id) : "";
+      recordSent({ type: "voicemail", kind: "cold-voicemail", orderId: o && o.id ? o.id : "", to: to, detail: "Ringless voicemail (Slybroadcast)" + (sid ? " · session " + sid : ""), body: "Ringless voicemail drop" });
+      return { ok: true, sessionId: sid };
     }
     var err = j && j.ERROR ? j.ERROR : (j ? JSON.stringify(j).slice(0, 140) : ("http " + r.status + " " + txt.slice(0, 80)));
     return { ok: false, err: String(err).slice(0, 160) };
@@ -1110,8 +1143,8 @@ async function executeReschedule(o, rec, newStartMs, contactDigits) {
   if (dest) {
     var thR = await readThread(gvTab, dest);
     sr = (thR && thR.items && thR.items.length)
-      ? await sendExistingThread(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart))
-      : await sendNewThread(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart));
+      ? await sendExistingThread(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart), { kind: "reschedule-confirm", orderId: o.id, detail: "Rescheduled appointment confirmation" })
+      : await sendNewThread(gvTab, dest, rescheduleConfirmText(o, newStartMs, ownStart), { kind: "reschedule-confirm", orderId: o.id, detail: "Rescheduled appointment confirmation" });
   }
   rec.booked = { id: eventId, start: isoEt(newStartMs) };
   rec.slots = [isoEt(newStartMs)];
@@ -1182,8 +1215,8 @@ async function executeCalendarEventReschedule(ev, matchedOrder, newStartMs, cont
   if (dest) {
     var thR = await readThread(gvTab, dest);
     sr = (thR && thR.items && thR.items.length)
-      ? await sendExistingThread(gvTab, dest, rescheduleConfirmText(textOrder, newStartMs, ownStart))
-      : await sendNewThread(gvTab, dest, rescheduleConfirmText(textOrder, newStartMs, ownStart));
+      ? await sendExistingThread(gvTab, dest, rescheduleConfirmText(textOrder, newStartMs, ownStart), { kind: "reschedule-confirm", orderId: textOrder.id || "", detail: "Rescheduled appointment confirmation" })
+      : await sendNewThread(gvTab, dest, rescheduleConfirmText(textOrder, newStartMs, ownStart), { kind: "reschedule-confirm", orderId: textOrder.id || "", detail: "Rescheduled appointment confirmation" });
   }
   if (hasOrder) {
     var rec = ST.replies[matchedOrder.id] || {};
@@ -1391,11 +1424,11 @@ function findAltEmail(items, skipAddrs) {
 
 /* Send to an alternate contact number: open/read its thread first, then send
  * into that thread (or start a new one if there is no thread yet). */
-async function sendToContact(gvTab, digits, message, alreadyOnThread) {
-  if (alreadyOnThread) return await sendExistingThread(gvTab, digits, message);
+async function sendToContact(gvTab, digits, message, alreadyOnThread, meta) {
+  if (alreadyOnThread) return await sendExistingThread(gvTab, digits, message, meta);
   var th = await readThread(gvTab, digits);
-  if (th && th.items && th.items.length) return await sendExistingThread(gvTab, digits, message);
-  return await sendNewThread(gvTab, digits, message);
+  if (th && th.items && th.items.length) return await sendExistingThread(gvTab, digits, message, meta);
+  return await sendNewThread(gvTab, digits, message, meta);
 }
 var gmailTok = null;
 
@@ -1467,7 +1500,9 @@ ${when}  Location: ${addr}
   Book here: ${LINKS.summit}
 
   Reply to this email to defer, reschedule, or cancel.`;
-  return await sendEmail(email, subject, body);
+  var sent = await sendEmail(email, subject, body);
+  if (sent) recordSent({ type: "email", kind: "cold-email", orderId: o.id, to: email, detail: "Scheduling email", body: subject });
+  return sent;
 }
 
 
@@ -2287,8 +2322,8 @@ async function sendAppointmentReminders() {
       continue;
     }
     var sres = (th && th.items && th.items.length)
-      ? await sendExistingThread(gvTab, d, msg)
-      : await sendNewThread(gvTab, d, msg);
+      ? await sendExistingThread(gvTab, d, msg, { kind: "reminder", orderId: a.orderId || a.eventId, detail: "Day-of appointment reminder" })
+      : await sendNewThread(gvTab, d, msg, { kind: "reminder", orderId: a.orderId || a.eventId, detail: "Day-of appointment reminder" });
     if (!sres || !sres.ok) {
       STATS.reminderErrors.push(label + ":text:" + ((sres && sres.err) || "unverified"));
       continue;
@@ -2361,8 +2396,8 @@ async function maybeSendMorningAgenda() {
     try {
       var th = await readThreadCached(gvTab, phone);
       var res = (th.items.length === 0)
-        ? await sendNewThread(gvTab, phone, msg)
-        : await sendExistingThread(gvTab, phone, msg);
+        ? await sendNewThread(gvTab, phone, msg, { kind: "agenda", detail: "Morning agenda" })
+        : await sendExistingThread(gvTab, phone, msg, { kind: "agenda", detail: "Morning agenda" });
       if (res && res.ok) anyOk = true;
       else STATS.agendaErrors.push(phone + ":text:" + ((res && res.err) || "unverified"));
     } catch (e) {
@@ -3251,7 +3286,7 @@ async function handleReply(o, th, stt) {
     }
     if (!slotsR.length) { remember("error", { err: "no-open-slots" }); return { action: "error", note: "no-open-slots", raw: raw }; }
     if (DRY) { remember("dry-reschedule-propose", { rescheduleSlots: slotsR.map(isoEt) }); return { action: "dry-reschedule-propose", slots: slotsR, oldStart: bookedStartMs, raw: raw }; }
-    var prR = await sendToContact(gvTab, contactDigits, rescheduleProposalText(o, slotsR), contactDigits === ownDigits);
+    var prR = await sendToContact(gvTab, contactDigits, rescheduleProposalText(o, slotsR), contactDigits === ownDigits, { kind: "reschedule-offer", orderId: o.id, detail: "Reschedule time options" });
     if (!prR || !prR.ok) {
       remember("reschedule-propose-failed");
       return { action: "error", note: "text:" + ((prR && prR.err) || "unverified"), raw: raw };
@@ -3287,7 +3322,7 @@ async function handleReply(o, th, stt) {
       var bk = await gcalBook(o, startMs, contactDigits);
       if (!bk.ok) { remember("error", { err: "book:" + bk.err }); return { action: "error", note: "book:" + bk.err, raw: raw }; }
       busyCache = null;
-      var sr = await sendToContact(gvTab, contactDigits, confirmText(o, startMs), contactDigits === ownDigits);
+      var sr = await sendToContact(gvTab, contactDigits, confirmText(o, startMs), contactDigits === ownDigits, { kind: "booking-confirm", orderId: o.id, detail: "Booking confirmation" });
       remember("booked", { booked: { id: bk.id, start: isoEt(startMs) }, slots: [isoEt(startMs)], textOk: !!(sr && sr.ok) });
       return { action: "booked", start: startMs, textOk: !!(sr && sr.ok), eventId: bk.id, raw: raw };
     }
@@ -3322,7 +3357,7 @@ async function handleReply(o, th, stt) {
 
   if (DRY) { remember("dry-propose", { slots: slots.map(isoEt) }); return { action: "dry-propose", slots: slots, raw: raw }; }
 
-  var pr = await sendToContact(gvTab, contactDigits, proposalText(o, slots), contactDigits === ownDigits);
+  var pr = await sendToContact(gvTab, contactDigits, proposalText(o, slots), contactDigits === ownDigits, { kind: "time-options", orderId: o.id, detail: "Proposed appointment times" });
   if (!pr || !pr.ok) {
     /* Keep the same message eligible so the next run can try the text again. */
     remember("propose-failed");
@@ -3516,8 +3551,8 @@ async function tgForceText(byId, id) {
     if (!lo.full || isTodayEt(fullDateMs(lo.full))) return "Order " + id + " was already texted today.";
   }
   var sres = (th.items.length === 0)
-    ? await sendNewThread(gvTab, d, msgFor(o))
-    : await sendExistingThread(gvTab, d, msgFor(o));
+    ? await sendNewThread(gvTab, d, msgFor(o), { kind: "manual-text", orderId: id, detail: "Manual text via Telegram /text" })
+    : await sendExistingThread(gvTab, d, msgFor(o), { kind: "manual-text", orderId: id, detail: "Manual text via Telegram /text" });
   if (!sres || !sres.ok) return "Send failed for order " + id + ": " + ((sres && sres.err) || "unverified") + ".";
   ST.replies[id] = { action: "manual", at: new Date(NOW).toISOString(), key: "tg-text|" + id, text: "Manual text sent via Telegram /text" };
   if (canStart(9000)) {
@@ -3540,7 +3575,7 @@ async function tgReply(byId, arg) {
   var d = digitsOf((o && o.phone) || rec.contactPhone || "");
   if (!d) return "Order " + id + " has no phone number to reply to.";
   if (DRY) return "Dry run - not replying to order " + id + ".";
-  var res = await sendToContact(gvTab, d, msg, false);
+  var res = await sendToContact(gvTab, d, msg, false, { kind: "manual-reply", orderId: id, detail: "Manual reply via Telegram /reply" });
   if (!res || !res.ok) return "Send failed for order " + id + ": " + ((res && res.err) || "unverified") + ".";
   ST.replies[id] = { action: "manual", human: true, at: new Date(NOW).toISOString(), key: "tg-reply|" + id + "|" + msg.slice(0, 40), text: msg.slice(0, 200), by: "telegram", resolved: true };
   ST.resolvedManual[id] = new Date(NOW).toISOString();
@@ -4072,7 +4107,11 @@ async function processVoiceOutbox(gvTab, queue) {
       body = String(item.body || "").slice(0, 800);
     }
     if (!body) { try { __fs.unlinkSync(file); } catch (e) {} continue; }
-    var r = await sendToContact(gvTab, d, body, false);
+    var r = await sendToContact(gvTab, d, body, false, {
+      kind: item.kind === "auto-propose" ? "post-call-options" : "post-call-sms",
+      orderId: (typeof o !== "undefined" && o && o.id) ? o.id : "",
+      detail: item.kind === "auto-propose" ? "Phone agent follow-up with time options" : "Phone agent follow-up text"
+    });
     if (r && r.ok) {
       sent++;
       try { __fs.unlinkSync(file); } catch (e) {}
@@ -4153,7 +4192,7 @@ async function createTwilioCallbackCall(toDigits, fromRaw) {
   }
 }
 
-async function placeTwilioCallback(toDigits) {
+async function placeTwilioCallbackRaw(toDigits) {
   var callerId = e164Number(TWILIO_CALLER_ID);
   var fallback = e164Number(TWILIO_FROM);
   if (callerId) {
@@ -4169,6 +4208,18 @@ async function placeTwilioCallback(toDigits) {
     return r;
   }
   return await createTwilioCallbackCall(toDigits, fallback);
+}
+async function placeTwilioCallback(toDigits, meta) {
+  var res = await placeTwilioCallbackRaw(toDigits);
+  if (res && res.ok) {
+    recordSent(Object.assign({
+      type: "call",
+      to: toDigits,
+      sid: res.callSid || "",
+      body: "Outbound call placed (" + (res.status || "queued") + ")"
+    }, meta || {}));
+  }
+  return res;
 }
 
 function pruneVmMaps() {
@@ -4271,7 +4322,7 @@ async function processVoicemailCallbacks(gvTab) {
       notifyLines.push("Voicemail callback to " + cb.display + " deferred - only placing outbound calls during business hours (9 AM - 5 PM ET).");
       continue;
     }
-    var r = await placeTwilioCallback(cb.phone);
+    var r = await placeTwilioCallback(cb.phone, { kind: "voicemail-callback", detail: "Callback for new Google Voice voicemail" });
     cb.attempts = (cb.attempts || 0) + 1;
     cb.lastAttemptAt = new Date(NOW).toISOString();
     if (r.ok) {
@@ -4556,8 +4607,8 @@ try {
               ? rescheduleConfirmText(manOrder, manMs, manOldMs)
               : confirmText(manOrder, manMs);
             var manSr = (manTh && manTh.items && manTh.items.length)
-              ? await sendExistingThread(gvTab, manDest, manMsg)
-              : await sendNewThread(gvTab, manDest, manMsg);
+              ? await sendExistingThread(gvTab, manDest, manMsg, { kind: "reschedule-confirm", orderId: manId, detail: "Manual reschedule confirmation" })
+              : await sendNewThread(gvTab, manDest, manMsg, { kind: "reschedule-confirm", orderId: manId, detail: "Manual reschedule confirmation" });
             manRec.textOk = !!(manSr && manSr.ok);
             manRec.niisOk = true; manRec.niisErr = "";
             manRec.at = new Date(NOW).toISOString();
@@ -4700,7 +4751,7 @@ try {
                     wr.status = "error";
                     wr.message = "No open Tue/Thu slots to offer in the next 3 weeks. Nothing was texted.";
                   } else {
-                    var srAsk = await sendToContact(gvTab, askDest, askRescheduleText(askTextOrder, bookedStartMs, slotsAsk), false);
+                    var srAsk = await sendToContact(gvTab, askDest, askRescheduleText(askTextOrder, bookedStartMs, slotsAsk), false, { kind: "reschedule-ask", orderId: askRecKey || askTextOrder.id || "", detail: "Asked customer for a new time" });
                     if (!srAsk || !srAsk.ok) {
                       wr.status = "error";
                       wr.message = "Customer text failed (" + ((srAsk && srAsk.err) || "unverified") + "). The appointment was not changed.";
@@ -4989,8 +5040,8 @@ try {
       if (DRY) { STATS.sent.push(o.id + "(dry)"); continue; }
 
       var sres = (th.items.length === 0)
-        ? await sendNewThread(gvTab, d2, message)
-        : await sendExistingThread(gvTab, d2, message);
+        ? await sendNewThread(gvTab, d2, message, { kind: "cold-text", orderId: o.id, detail: "First cold outreach text" })
+        : await sendExistingThread(gvTab, d2, message, { kind: "cold-text", orderId: o.id, detail: "First cold outreach text" });
 
       if (!sres.ok) {
         STATS.errors.push(o.id + ":text:" + (sres.err || "unverified"));
@@ -5041,8 +5092,8 @@ try {
       if (DRY) { STATS.sent.push(o.id + "(dry)"); continue; }
 
       var sres2 = (th2.items.length === 0)
-        ? await sendNewThread(gvTab, d2, message2)
-        : await sendExistingThread(gvTab, d2, message2);
+        ? await sendNewThread(gvTab, d2, message2, { kind: "cold-text", orderId: o.id, detail: "Second cold outreach text" })
+        : await sendExistingThread(gvTab, d2, message2, { kind: "cold-text", orderId: o.id, detail: "Second cold outreach text" });
 
       if (!sres2.ok) {
         STATS.errors.push(o.id + ":text2:" + (sres2.err || "unverified"));
@@ -5104,7 +5155,7 @@ try {
       if (!canStart(16000)) { STATS.deferred.push(o.id + "(time)"); continue; }
 
       /* Place Twilio call that connects to phone agent */
-      var callResult = await placeTwilioCallback(d4);
+      var callResult = await placeTwilioCallback(d4, { kind: "pipeline-call", orderId: o.id, detail: "Outbound call to customer from phone agent" });
       if (callResult.ok) {
         ST.contactStep[o.id] = "closeout";
         STATS.voicemailCallbacks.push(o.id + "(manual-outbound-call)");
