@@ -330,8 +330,8 @@ async function main() {
     lastHolidayLog = '';
     tickSeq++;
     const slots = [];
-    /* Cold is time-windowed (:00/:10/...), so give it priority over reply. */
-    if (t.mm % 10 === 0) slots.push('cold');
+    /* Cold is time-windowed (:00/:10/.../:50, 7:00-18:00 ET), so give it priority over reply. */
+    if (t.mm % 10 === 0 && t.hh >= 7 && t.hh <= 18) slots.push('cold');
     slots.push('reply');
     for (const role of slots) {
       const key = role === 'reply'
