@@ -62,12 +62,11 @@ the thread is treated as human-handled:
 - **No** auto-reply booking or proposal over it.
 - **No** cold text or voicemail piled on top.
 - **No** duplicate reminder — recorded as a manual hold instead.
-- A Telegram alert with an inline **"Forward to Matt"** button is sent so the
-  operator can decide with `/resolve <id>`, `/close <id> [comment]`, or
-  `/reply <id> <message>`.
-- Human-message replies are no longer auto-flagged into hard `manual` hold state;
-  they are recorded (`humanText`, `humanDetectedAt`) and surfaced via alert for
-  operator decision.
+- The thread is recorded as human-handled and reported in the run
+  report/dashboard (no Telegram alert); the operator can decide with
+  `/resolve <id>`, `/close <id> [comment]`, or `/reply <id> <message>`.
+- Human-message replies are not auto-flagged into hard `manual` hold state; they
+  are recorded (`humanText`, `humanDetectedAt`) for operator review.
 
 ### Customer-requested deferrals
 "Can't until Jan 5", "try me after the holidays", "don't text me until next month":
@@ -177,8 +176,8 @@ Operator paths: Telegram `/reschedule <orderId> <date time>`, one-off
 - New bookings, replies, reschedules, and Telegram `/reschedule` all reject
   conflicting slots.
 - A reply-job scan watches upcoming automation-booked appointments: conflicts are
-  auto-moved to the nearest feasible slot (calendar + NIIS + customer text +
-  owner alert). Self-booked / immovable conflicts are flagged for Trevor/Matt.
+  auto-moved to the nearest feasible slot (calendar + NIIS + customer text).
+  Self-booked / immovable conflicts are flagged in the run report for Trevor/Matt.
 - `CONFLICT_EXEMPT_ORDERS` (host-only env, comma-separated order/event ids) skips
   those events from the scanner/alerts only; prevention checks for new bookings
   still apply.
@@ -190,13 +189,14 @@ get a ringless voicemail drop instead of the final SMS, logged with note
 Caller ID is the GV number (host `.env` only).
 
 ### Alerts & Telegram
-- Attention alerts go to **Telegram only** (`@NIIS1738Bot`, chat `5376514131`); no SMS copies.
-- Message alerts (manual reply / customer asked to wait / human message detected)
-  include an inline **"Forward to Matt"** button that texts that alert to
-  `AGENDA_PHONE` via Google Voice (state `ST.forwardAlerts` keeps last 30).
-- Alerts include order id, property address, phone, customer's exact message, and
-  `Reply to execute:` commands (`/reply`, `/defer`, `/reschedule`, `/close`,
-  `/resolve`).
+- Alerts go to **Telegram only** (`@NIIS1738Bot`, chat `5376514131`); no SMS copies.
+- Alerts are limited to **automation-health problems**: failed runs, errors,
+  expired NIIS sessions, and failed automation actions (confirmation text/NIIS
+  update failures, phone-agent SMS failures after 3 tries, failed voicemail
+  callbacks, missing Twilio callback config).
+- Business/workflow events (manual replies, customer deferrals, human-handled
+  threads, schedule conflicts, phone-agent bookings, deferred voicemail callbacks,
+  same-day self-booked entries) stay in the run report/dashboard and do not alert.
 - Telegram commands: `/status`, `/text <id>`, `/reply <id> <message>`,
   `/defer <id> YYYY-MM-DD`, `/undefer <id>`, `/reschedule <id> <date time>`,
   `/close <id> [comment]`, `/resolve <id>`, `/pause`, `/resume`,
@@ -475,8 +475,8 @@ API endpoints:
 ### Human message detection
 When a human sends a different message in a GV thread after the automation's last
 template message, the thread is recorded as human-handled (humanText + humanDetectedAt
-on the reply record) and a Telegram alert is sent (with the inline **Forward to Matt**
-button). The order is not auto-flagged into hard manual hold state; you decide via
+on the reply record) and reported in the run report/dashboard (no Telegram alert).
+The order is not auto-flagged into hard manual hold state; you decide via
 /resolve <id>, /close <id> [comment], or /reply <id> <message>.
 
 ---
@@ -506,7 +506,7 @@ API endpoint: `POST /api/orders/{id}/contact` with JSON body `{phone, email, pre
 - Dashboard: HTTP Basic Auth (`WEB_USER`/`WEB_PASSWORD`) and/or Sign-in with Google
   (restricted to `@leavittunited.com`). Google sessions are HMAC-signed HttpOnly
   cookies lasting 7 days.
-- Alerts are Telegram-only; no SMS copies of attention alerts are sent.
+- Alerts are Telegram-only and limited to automation-health problems; no SMS copies are sent.
 - Never send a test text to Matt (4407240536) — he is the backup alert recipient and
   dedicated morning-agenda recipient. Test to Trevor (2165092893) or a customer-approved
   number only, with the user's OK.

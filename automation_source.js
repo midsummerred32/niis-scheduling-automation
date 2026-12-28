@@ -94,10 +94,8 @@ const PEER_NAME = String(ARGS.peer || "NIIS Reply Handling");
 let MAX_REPLY_READS = (ARGS.maxReplyReads == null) ? (IS_REPLY ? 5 : 2) : Number(ARGS.maxReplyReads);
 /* Telegram command bot (optional): args.telegramToken + args.telegramChats
  * (comma-separated chat ids allowed to issue commands / receive alerts).
- * The reply job polls commands each run; both jobs mirror attention alerts
- * to these chats (Telegram only). Message alerts carry a "Forward to Matt"
- * button that texts the alert to AGENDA_PHONE via Google Voice on demand.
- * Empty token disables Telegram entirely. */
+ * The reply job polls commands each run; both jobs send automation-health
+ * alerts to these chats (Telegram only). Empty token disables Telegram. */
 let AGENDA_PHONES = String(ARGS.agendaPhone || "").split(/[\s,;]+/).map(function (s) { return digitsOf(s); }).filter(Boolean);
 /* Telegram command bot (optional): args.telegramToken + args.telegramChats
  * (comma-separated chat ids allowed to issue commands / receive alerts).
@@ -969,26 +967,45 @@ async function forwardAlertToMatt(id) {
   return { ok: true, to: sentTo };
 }
 
-/* Best-effort attention alerts: Telegram chats only (fast, no SMS copies).
- * Message alerts (manual reply / customer asked to wait) include an inline
- * "Forward to Matt" button that texts that alert to AGENDA_PHONE on demand.
- * Never throws, never fires in dry mode or while alerts are off, and only
- * while the run still has budget. Returns true when at least one chat got a
- * verified copy (callers mark dedupe state only then). */
+/* Telegram alerts are reserved for automation-health problems only: failed
+ * runs, errors, expired sessions, and failed automation actions (confirmation
+ * text/NIIS update failures, failed callbacks, etc.). Business/workflow events
+ * (manual replies, customer deferrals, schedule conflicts, phone-agent
+ * bookings, deferred callbacks) stay in the run report and dashboard and never
+ * ping Telegram. */
+var HEALTH_ALERT_PREFIXES = [
+  "Automation run FAILED:",
+  "Errors:",
+  "NIIS session had expired",
+  "Auto-reschedule warning:",
+  "Appointment rescheduled on calendar but NIIS update failed:",
+  "Appointment rescheduled but the customer confirmation text failed:",
+  "Reschedule confirmation text failed again:",
+  "Phone agent SMS failed after 3 tries",
+  "Voicemail callback failed for ",
+  "New Google Voice voicemail from "
+];
+function isHealthAlert(line) {
+  var s = String(line || "");
+  for (var i = 0; i < HEALTH_ALERT_PREFIXES.length; i++) {
+    if (s.indexOf(HEALTH_ALERT_PREFIXES[i]) === 0) return true;
+  }
+  return false;
+}
+
+/* Best-effort automation-health alerts: Telegram chats only (fast, no SMS
+ * copies). Never throws, never fires in dry mode or while alerts are off, and
+ * only while the run still has budget. Returns true when at least one chat got
+ * a verified copy (callers mark dedupe state only then). */
 async function maybeNotify(lines) {
+  lines = (lines || []).filter(isHealthAlert);
   if (DRY || !lines.length) return false;
   if (ST.alertsOff || peer.alertsOff) return false;
-  var msg = "NIIS bot needs your attention (" + ET.hhmm + " ET):\n" + lines.slice(0, 6).join("\n") + "\nDetails are in the NIIS dashboard (Last run report).";
-  var messageAlert = lines.some(function (l) { return /^(Manual reply needs you|Customer asked to wait)\b/.test(String(l || "")); });
-  var markup = null;
-  if (messageAlert && TG_CHATS.length && AGENDA_PHONES.length) {
-    var fid = rememberForwardAlert(msg);
-    markup = { inline_keyboard: [[{ text: "Forward to Matt", callback_data: "fwd:" + fid }]] };
-  }
+  var msg = "NIIS automation issue (" + ET.hhmm + " ET):\n" + lines.slice(0, 6).join("\n") + "\nDetails are in the NIIS dashboard (Last run report).";
   var anyOk = false;
   for (var ci = 0; ci < TG_CHATS.length; ci++) {
     if (!canStart(4000)) break;
-    if (await tgSend(TG_CHATS[ci], msg, markup)) anyOk = true;
+    if (await tgSend(TG_CHATS[ci], msg)) anyOk = true;
   }
   return anyOk;
 }
@@ -1972,11 +1989,6 @@ async function syncCalendarAppointmentsToNiis(queue) {
       };
       if (isToday && cev.start > NOW) {
         STATS.selfBookedManual.push(order.id + " at " + fmtTime(cev.start));
-        if (!ST.notifiedManual["selfbooked|" + cev.eventId]) {
-          ST.notifiedManual["selfbooked|" + cev.eventId] = new Date(NOW).toISOString();
-          notifyLines.push("Self-booked appointment today needs manual NIIS entry: " + orderAlertContext(order, cev.phone || order.phone) +
-            " | Appointment: " + fmtDay(cev.start) + " at " + fmtTime(cev.start) + (cev.summary ? " | " + String(cev.summary).replace(/\s+/g, " ").trim().slice(0, 120) : ""));
-        }
       }
       continue;
     }
@@ -2217,10 +2229,12 @@ async function resolveScheduleConflicts() {
           STATS.conflictRescheduled.push(cand.orderId + " moved " + fmtDay(xr.oldStart) + " " + fmtTime(xr.oldStart) +
             " -> " + fmtDay(xr.start) + " " + fmtTime(xr.start) + " (" + detail + ")" +
             (xr.textOk ? "" : " [confirm text failed]") + (xr.niisOk ? "" : " [NIIS update failed: " + (xr.niisErr || "?") + "]"));
-          notifyLines.push("Auto-rescheduled to avoid a travel conflict: " + orderAlertContext(orderObj, dest) +
-            " | " + detail + " | Moved to " + fmtDay(xr.start) + " at " + fmtTime(xr.start) +
-            (xr.textOk ? " (customer texted)" : " | WARNING: confirmation text failed - please text the customer" + textReplyOption(cand.orderId)) +
-            (xr.niisOk ? " (NIIS updated)" : " | WARNING: NIIS update failed - please correct NIIS manually"));
+          if (!xr.textOk || !xr.niisOk) {
+            notifyLines.push("Auto-reschedule warning: " + orderAlertContext(orderObj, dest) +
+              " | " + detail + " | Moved to " + fmtDay(xr.start) + " at " + fmtTime(xr.start) +
+              (!xr.textOk ? " | confirmation text failed - please text the customer" + textReplyOption(cand.orderId) : "") +
+              (!xr.niisOk ? " | NIIS update failed: " + (xr.niisErr || "?") + " - please correct NIIS manually" : ""));
+          }
         } else {
           lastErr = xr.err || "failed";
           if (xr.err !== "conflict" && xr.err !== "invalid-slot") break;
@@ -2228,17 +2242,7 @@ async function resolveScheduleConflicts() {
       }
     }
     if (resolved) { ST.conflictScanAt = 0; break; } /* rescan fresh calendar on the next run for remaining pairs */
-    var msig = "conflict|" + pr.a.eventId + "|" + pr.b.eventId + "|" + isoEt(pr.a.start) + "|" + isoEt(pr.b.start);
     STATS.conflictsManual.push(detail + (candidates.length ? " [auto-reschedule failed: " + (lastErr || "?") + "]" : ""));
-    if (!ST.notifiedManual[msig]) {
-      notifyManualSigs.push(msig);
-      var copt = [];
-      if (pr.a.orderId) copt.push("/reschedule " + pr.a.orderId + " <date time>");
-      if (pr.b.orderId && pr.b.orderId !== pr.a.orderId) copt.push("/reschedule " + pr.b.orderId + " <date time>");
-      notifyLines.push("Travel conflict between appointments: " + detail + ". " +
-        (candidates.length ? "Auto-reschedule failed (" + (lastErr || "?") + ") - please reschedule one manually." : "Please reschedule one manually.") +
-        (copt.length ? " | Reply to execute: " + copt.join(" | ") : ""));
-    }
   }
 }
 
@@ -3149,26 +3153,17 @@ async function handleReply(o, th, stt) {
   }
 
   /* A human already answered in this thread after our last automation action
-   * (e.g. offered different times by hand). Record the human text and alert
-   * the operator, but do NOT automatically flag for human review. The operator
-   * will decide via /resolve, /close, or /reply whether to hand it off. */
+   * (e.g. offered different times by hand). Record the human text and leave
+   * the thread alone, but do NOT automatically flag for human review. The
+   * operator will decide via /resolve, /close, or /reply whether to hand it off. */
   var recAt = rec.at ? Date.parse(rec.at) : 0;
   var humanOut = humanOutbound(th, recAt || (NOW - 7 * 86400000), 14 * 86400000);
   if (humanOut) {
-    // Store the human text for context, but don't mark as manual yet.
-    // Add to notifyLines so Telegram gets an alert with "Forward to Matt" button.
     rec.key = key;
     rec.humanText = humanOut.text;
     rec.humanDetected = true;
     rec.humanDetectedAt = new Date(NOW).toISOString();
     ST.replies[o.id] = rec;
-    var msig = o.id + "|human|" + humanOut.text.slice(0, 120);
-    if (!ST.notifiedManual[msig]) {
-      notifyManualSigs.push(msig);
-      notifyLines.push("Human message detected in thread: " + orderAlertContext(o, contactDigits || o.phone) +
-        ' | Human said: "' + alertMessageText(humanOut.text) + '"' +
-        " | Review via /resolve, /close, or /reply " + o.id);
-    }
     return { action: "skip", raw: raw, humanDetected: true };
   }
   // Tapbacks/reactions (emoji like 👍, ❤️, 😊…) are customer responses, not human handovers —
@@ -3447,23 +3442,9 @@ async function recordReply(o, th, stt) {
   } else if (r.action === "manual") {
     STATS.replyManual.push(o.id + suf);
     if (r.human) STATS.humanHold.push(o.id + suf);
-    var msig = o.id + "|" + (r.raw || "").slice(0, 120);
-    if (!ST.notifiedManual[msig]) {
-      notifyManualSigs.push(msig);
-      notifyLines.push("Manual reply needs you: " + orderAlertContext(o, alt || o.phone) +
-        (alertMessageText(r.raw) ? ' | Customer said: "' + alertMessageText(r.raw) + '"' : "") +
-        " | Reply to execute: " + manualSolutionOptions(o.id, ST.replies[o.id]));
-    }
   } else if (r.action === "deferred") {
     if (!r.alreadyDeferred) {
       STATS.replyDeferred.push(o.id + " until " + fmtDay(r.deferUntil) + (r.assumed ? " (assumed)" : "") + (r.updated ? " (updated)" : "") + suf);
-      var dsig = "deferred|" + o.id + "|" + (r.raw || "").slice(0, 120) + "|" + (r.deferUntil || "");
-      if (!ST.notifiedManual[dsig]) {
-        notifyManualSigs.push(dsig);
-        notifyLines.push("Customer asked to wait: " + orderAlertContext(o, alt || o.phone) +
-          (alertMessageText(r.raw) ? ' | Customer said: "' + alertMessageText(r.raw) + '"' : "") +
-          " | Do not text until " + fmtDay(r.deferUntil) + (r.assumed ? " (assumed date)" : ""));
-      }
     }
   } else if (r.action === "optout") {
     STATS.optedOut.push(o.id + (r.raw ? ' "' + r.raw.slice(0, 50) + '"' : ""));
@@ -4009,8 +3990,6 @@ async function handleVoiceBook(req, queue) {
   rec.smsQueued = true;
   ST.replies[matched.id] = rec;
   ST.calendarSyncAt = 0; /* let the NIIS mirror job pick this event up next run */
-  notifyLines.push("Phone agent booked order " + matched.id + ": " + fmtDay(startMs) + " at " + fmtTime(startMs) +
-    " - " + addrShort(matched) + " (phone " + (req.phone || matched.phone || "") + "). Confirmation SMS queued from Google Voice.");
   return { ok: true, orderId: matched.id, eventId: bk.id, startMs: startMs, confirmText: confirm, address: addrShort(matched) };
 }
 
@@ -4319,7 +4298,6 @@ async function processVoicemailCallbacks(gvTab) {
      * Calls that are pending stay pending; they get placed on a later run
      * once business hours are active. */
     if (!isBusinessHoursET(NOW)) {
-      notifyLines.push("Voicemail callback to " + cb.display + " deferred - only placing outbound calls during business hours (9 AM - 5 PM ET).");
       continue;
     }
     var r = await placeTwilioCallback(cb.phone, { kind: "voicemail-callback", detail: "Callback for new Google Voice voicemail" });
@@ -4338,7 +4316,7 @@ async function processVoicemailCallbacks(gvTab) {
       cb.status = cb.attempts >= 2 ? "failed" : "retry";
       if (cb.status === "failed") {
         STATS.voicemailCallbackErrors.push(cb.display + ":" + cb.lastError.slice(0, 60));
-        notifyLines.push("Voicemail callback to " + cb.display + " failed: " + cb.lastError.slice(0, 140));
+        notifyLines.push("Voicemail callback failed for " + cb.display + ": " + cb.lastError.slice(0, 140));
       }
     }
   }
@@ -4803,10 +4781,6 @@ try {
                 if (!mvRes.niisOk && !mvRes.noOrder) {
                   notifyLines.push("Appointment rescheduled on calendar but NIIS update failed: " + orderAlertContext(mvOrder, mvDest) +
                     " | New time: " + fmtDay(mvRes.start) + " at " + fmtTime(mvRes.start) + " | Please correct NIIS manually.");
-                }
-                if (mvRes.noOrder) {
-                  notifyLines.push("Calendar appointment rescheduled (no NIIS order matched): " + orderAlertContext(mvOrder, mvDest) +
-                    " | New time: " + fmtDay(mvRes.start) + " at " + fmtTime(mvRes.start) + " | Please enter it in NIIS manually if needed.");
                 }
                 if (!mvRes.textOk) {
                   notifyLines.push("Appointment rescheduled but the customer confirmation text failed: " + orderAlertContext(mvOrder, mvDest) +

@@ -94,19 +94,18 @@ reminder texts.
   drop instead of the final SMS, and the NIIS attempt is logged with note
   `Left message (Automated Slybroadcast).`. If Slybroadcast fails, the run falls back
   to the normal Google Voice text; when unconfigured, cold texting is unchanged.
-- **Alerts + Telegram commands** — attention alerts go to Telegram chats only (no
-  SMS copies); `AGENDA_PHONE` still gets the morning agenda text. Message alerts
-  (`Manual reply needs you`, `Customer asked to wait`) include an inline
-  **Forward to Matt** button that texts that alert to `AGENDA_PHONE` via Google
-  Voice on demand. `/status`, `/text <id>`, `/reply <id> <message>`,
-  `/defer <id> YYYY-MM-DD`, `/undefer <id>`, `/reschedule <id> <date time>`,
-  `/close <id> [comment]`, `/resolve <id>`, `/pause`, `/resume`,
-  `/alerts on|off` are handled by the reply job. Telegram polling and commands only
-  run inside this app. Manual-intervention alerts (e.g. `Manual reply needs you`)
-  include the order id, property address, phone, the customer's exact message, and a
-  `Reply to execute:` list of commands with that order id (`/reply`, `/defer`,
-  `/reschedule` when booked, `/close`, `/resolve`) so you can text the bot the
-  solution directly.
+- **Alerts + Telegram commands** — Telegram alerts go only to Telegram chats (no
+  SMS copies) and only for **automation-health problems**: failed runs, errors,
+  expired NIIS sessions, and failed automation actions (confirmation text/NIIS
+  update failures, failed callbacks, phone-agent SMS failures after 3 tries).
+  Business/workflow events — manual replies, customer deferrals, human-handled
+  threads, schedule conflicts, phone-agent bookings, deferred voicemail callbacks,
+  same-day self-booked entries — stay in the run report and dashboard and do not
+  ping. `AGENDA_PHONE` still gets the morning agenda text. `/status`,
+  `/text <id>`, `/reply <id> <message>`, `/defer <id> YYYY-MM-DD`,
+  `/undefer <id>`, `/reschedule <id> <date time>`, `/close <id> [comment]`,
+  `/resolve <id>`, `/pause`, `/resume`, `/alerts on|off` are handled by the reply
+  job. Telegram polling and commands only run inside this app.
 - **Web dashboard** — port **8787**, HTTP Basic auth and/or **Sign in with Google**
   (restricted to `GOOGLE_ALLOWED_DOMAIN`, default `@leavittunited.com`; see Setup).
   Each upcoming appointment has a **Reschedule** button that **asks the customer for a
@@ -198,7 +197,7 @@ Offered times, customer bookings, reschedules, and Telegram `/reschedule` all re
 slots that would violate this. A reply-job scan (throttled to 15 minutes) also checks
 upcoming inspection appointments: if an automation-booked appointment conflicts with the
 next one, it is automatically moved to the nearest feasible slot (calendar + NIIS +
-customer text + owner alert); conflicts between self-booked/immovable appointments are
+customer text); conflicts between self-booked/immovable appointments are
 flagged to Trevor/Matt for manual rescheduling. Orders/event ids listed in the host-only
 `CONFLICT_EXEMPT_ORDERS` env var (comma-separated, e.g. an appointment intentionally kept
 despite a tight drive) are skipped by the scanner/alerts; prevention checks for new
@@ -227,7 +226,7 @@ runtime settings without editing `.env` or restarting containers:
 
 Settings are stored in `state/settings.json` and take effect on the next automation run (no container restart needed). The voice settings (`voiceHumanNumber`, `voiceSmsLink`) are read live by the phone webhook, so they apply immediately; the human number is normalized to E.164 when dialed. Env variables provide defaults when a setting is empty. Numeric fields (`maxTexts`, `maxCloses`, `maxReplyReads`, `pipelineTextGapHours`, `pipelineCloseoutDelayHours`) sent as an empty string reset that stored override to its default. Web UI changes made while a reply or cold run is in flight (pause/alerts, deferrals, resolved items, reschedule requests, pipeline step moves) are merged back into state rather than overwritten. API: `GET /api/settings` (read) and `POST /api/settings` (write with JSON `{ paused?, alertsOff?, agendaPhones?, voiceHumanNumber?, voiceSmsLink?, conflictExemptOrders?, maxTexts?, maxCloses?, maxReplyReads?, remindersEnabled?, pipelineText1Enabled?, pipelineText2Enabled?, pipelineVoicemailEnabled?, pipelineCallEnabled?, pipelineCloseoutEnabled?, pipelineTextGapHours?, pipelineCloseoutDelayHours? }`). Pipeline card data: `GET /api/pipeline?step=text1|text2|voicemail|call|closeout`. Human review: `GET /api/review`, `POST /api/review/resolve { issueId }`, `POST /api/review/reopen { issueId }`.
 
-Also note: when a human message is detected in a Google Voice thread (after the automation's last template message), the thread is recorded as human-handled and a Telegram alert is sent — the order is **not** auto-flagged into hard manual hold state; you decide via `/resolve`, `/close`, or `/reply`.
+Also note: when a human message is detected in a Google Voice thread (after the automation's last template message), the thread is recorded as human-handled and reported in the run report/dashboard (no Telegram alert) — the order is **not** auto-flagged into hard manual hold state; you decide via `/resolve`, `/close`, or `/reply`.
 
 ## Files
 
@@ -260,8 +259,7 @@ Also note: when a human message is detected in a Google Voice thread (after the 
 
    - `NIIS_USER`, `NIIS_PASS`
    - `GCAL_CLIENT_ID`, `GCAL_CLIENT_SECRET`, `GCAL_REFRESH`, `GCAL_CALENDAR`
-   - `AGENDA_PHONE` (comma-separated morning-agenda recipients; e.g. Matt only;
-     also the destination for the Telegram "Forward to Matt" alert button)
+   - `AGENDA_PHONE` (comma-separated morning-agenda recipients; e.g. Matt only)
    - `TELEGRAM_TOKEN`, `TELEGRAM_CHATS` (optional)
    - `WEB_USER`, `WEB_PASSWORD` (Basic Auth; required unless Google-only mode below)
    - `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` (optional dedicated **Web** OAuth

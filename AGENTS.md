@@ -90,8 +90,9 @@ calls) are appended permanently to `state/sent_activity.jsonl` for the Activity 
   insufficient drive gap; it is used by `openSlots()`, direct reply booking,
   `executeReschedule()`, and `resolveScheduleConflicts()`. The reply job scans upcoming
   inspection events and auto-reschedules automation-booked conflicting events
-  (`STATS.conflictRescheduled`, owner alert), flagging self-booked conflicts for manual
-  reschedule (`STATS.conflictsManual`). `busyWithoutOwn(..., eventId)` excludes the event
+  (`STATS.conflictRescheduled`), flagging self-booked conflicts for manual
+  reschedule in the run report (`STATS.conflictsManual`); reschedule failures
+  (confirmation text/NIIS update) are alerted. `busyWithoutOwn(..., eventId)` excludes the event
   being moved from its own conflict check. Never weaken this by trusting time gaps alone.
   `CONFLICT_EXEMPT_ORDERS` (host-only env, comma-separated order/event ids) makes the
   scanner skip those existing appointments and their alerts; it does not disable
@@ -143,18 +144,25 @@ calls) are appended permanently to `state/sent_activity.jsonl` for the Activity 
 
 ## Alerts
 
-- Attention alerts go to Telegram only (`@NIIS1738Bot`, chat `5376514131` via
+- Telegram-only automation-health alerts (`@NIIS1738Bot`, chat `5376514131` via
   `TELEGRAM_*`); no SMS copies are sent to `NOTIFY_PHONE`.
-- Message alerts (manual reply / customer asked to wait) include an inline
-  **Forward to Matt** button. Tapping it texts that alert to `AGENDA_PHONE` via
-  Google Voice (state `ST.forwardAlerts` keeps the last 30 messages).
-- Order-related alert texts include order id + property address + phone +
-  the customer's exact message (`orderAlertContext()` in `automation_source.js`).
+- Alerts fire **only for problems that keep the automation from running correctly**:
+  failed runs, errors, expired NIIS sessions, failed automation actions
+  (confirmation text/NIIS update failures, phone-agent SMS failures after 3 tries,
+  failed voicemail callbacks, missing Twilio callback config).
+- Business/workflow events — manual replies, customer deferrals, human-handled
+  threads, schedule/travel conflicts, phone-agent bookings, deferred voicemail
+  callbacks, same-day self-booked manual entries — stay in the run report and
+  dashboard and never ping Telegram. `maybeNotify()` filters through
+  `isHealthAlert()`; add new alert lines to `HEALTH_ALERT_PREFIXES` only if they
+  are automation-health problems.
+- Failure alerts that mention an order include order id + property address +
+  phone + the customer's exact message when relevant (`orderAlertContext()` in
+  `automation_source.js`).
 - **Morning agenda:** the reply job texts `AGENDA_PHONE` once per weekday morning
   (first run at/after 7 AM ET; retries until 10 AM) with today's inspection times,
   addresses/locations, phones, and order ids. Silent when there are no inspections;
-  `ST.agendaSent` prevents duplicates. `AGENDA_PHONE` is also where the Telegram
-  "Forward to Matt" button sends message alerts.
+  `ST.agendaSent` prevents duplicates.
 
 ## Developing & testing
 
