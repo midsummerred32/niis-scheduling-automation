@@ -5,6 +5,7 @@
  * Runs as its own service (see docker-compose.yml); no npm dependencies. */
 
 const http = require('http');
+const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
@@ -32,6 +33,17 @@ const TWILIO_CALLER_ID = String(process.env.TWILIO_CALLER_ID || '');
 /* Google Voice number (Slybroadcast uses it as caller ID); never dial it. */
 const GOOGLE_VOICE_NUMBER = String(process.env.SLYBROADCAST_CALLER_ID || process.env.GOOGLE_VOICE_NUMBER || '');
 const VOICE_PUBLIC_URL = String(process.env.VOICE_PUBLIC_URL || '').replace(/\/+$/, '');
+/* Internal noVNC websocket/static server in the niis-automation container. */
+const BROWSER_VIEW_UPSTREAM = String(process.env.BROWSER_VIEW_UPSTREAM || 'http://niis-automation:6080').replace(/\/+$/, '');
+let BROWSER_VIEW_HOST = 'niis-automation';
+let BROWSER_VIEW_PORT = 6080;
+try {
+  const bu = new URL(BROWSER_VIEW_UPSTREAM);
+  if (bu.hostname) BROWSER_VIEW_HOST = bu.hostname;
+  if (bu.port) BROWSER_VIEW_PORT = Number(bu.port);
+  else if (bu.protocol === 'https:') BROWSER_VIEW_PORT = 443;
+  else if (bu.protocol === 'http:') BROWSER_VIEW_PORT = 80;
+} catch (e) {}
 
 const GCAL = {
   clientId: process.env.GCAL_CLIENT_ID || '',
@@ -1550,16 +1562,58 @@ function verifySession(token) {
   if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
   let payload = null;
   try { payload = JSON.parse(b64urlDecode(parts[0]).toString('utf8')); } catch (e) { return null; }
-  if (!payload || !payload.email || !payload.exp || Number(payload.exp) < Date.now()) return null;
+  if (!payload || !payload.exp || Number(payload.exp) < Date.now()) return null;
+  if (payload.type === 'basic') {
+    if (!payload.username) return null;
+    return { type: 'basic', username: String(payload.username) };
+  }
+  if (!payload.email) return null;
   return { type: 'google', email: String(payload.email), name: String(payload.name || payload.email) };
 }
 function getSessionUser(req) {
-  if (!GOOGLE_ALLOWED) return null;
   const cookies = parseCookies(req);
-  return verifySession(cookies.niis_session || '');
+  const sess = verifySession(cookies.niis_session || '');
+  if (!sess) return null;
+  if (sess.type === 'basic') return BASIC_ALLOWED ? sess : null;
+  return GOOGLE_ALLOWED ? sess : null;
 }
 function getAuthUser(req) {
   return getSessionUser(req) || checkBasic(req);
+}
+function basicSessionCookieIfNeeded(req, res, user) {
+  /* Browser WebSocket handshakes reliably carry cookies even when Basic auth
+   * headers are not cached; mirror a Basic-authenticated dashboard session
+   * into the signed cookie so the embedded browser view can connect. */
+  if (!user || user.type !== 'basic') return;
+  const current = verifySession(parseCookies(req).niis_session || '');
+  if (current && current.type === 'basic') return;
+  const payload = { type: 'basic', username: user.username, exp: Date.now() + SESSION_MAX_AGE_SEC * 1000 };
+  res.setHeader('Set-Cookie', sessionCookie(req, signSession(payload), SESSION_MAX_AGE_SEC));
+}
+function proxyBrowserHttp(req, res, url) {
+  const upstreamPath = url.pathname.slice('/browser'.length) + (url.search || '');
+  const headers = Object.assign({}, req.headers);
+  delete headers.authorization;
+  delete headers.cookie;
+  headers.host = BROWSER_VIEW_HOST + ':' + BROWSER_VIEW_PORT;
+  const up = http.request({
+    host: BROWSER_VIEW_HOST,
+    port: BROWSER_VIEW_PORT,
+    method: req.method,
+    path: upstreamPath || '/',
+    headers: headers
+  }, function (ur) {
+    const h = Object.assign({}, ur.headers);
+    delete h['x-frame-options'];
+    res.writeHead(ur.statusCode || 502, h);
+    ur.pipe(res);
+  });
+  up.on('error', function () {
+    if (!res.headersSent) return send(res, 502, 'text/plain; charset=utf-8', 'Browser view unavailable');
+    try { res.end(); } catch (e) {}
+  });
+  req.on('error', function () { try { up.destroy(); } catch (e) {} });
+  req.pipe(up);
 }
 function reqProto(req) {
   const xf = String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase();
@@ -1778,6 +1832,20 @@ const server = http.createServer(async function (req, res) {
       // Google-only mode with a non-browser/non-API request: still offer Google.
       if (GOOGLE_ALLOWED && wantsHtml) return redirect(res, '/auth/google/login');
       return send(res, 401, 'application/json; charset=utf-8', JSON.stringify({ ok: false, error: 'unauthenticated', loginUrl: '/auth/google/login' }));
+    }
+    basicSessionCookieIfNeeded(req, res, user);
+    if (req.method === 'GET' && (url.pathname === '/browser' || url.pathname === '/browser/')) {
+      res.writeHead(302, {
+        Location: '/browser/vnc.html?autoconnect=true&resize=scale&path=browser/websockify',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer'
+      });
+      return res.end();
+    }
+    if (url.pathname.indexOf('/browser/') === 0) {
+      if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'text/plain', 'Method not allowed');
+      return proxyBrowserHttp(req, res, url);
     }
     if (req.method === 'GET' && (url.pathname === '/' || url.pathname === '/index.html')) {
       const html = fs.readFileSync(UI_FILE, 'utf8');
@@ -2219,6 +2287,44 @@ const server = http.createServer(async function (req, res) {
   } catch (e) {
     console.error('[web] error:', e);
     return send(res, 500, 'application/json', JSON.stringify({ error: String(e && e.message ? e.message : e) }));
+  }
+});
+
+server.on('upgrade', function (req, socket, head) {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname.indexOf('/browser/websockify') !== 0) { socket.destroy(); return; }
+    if (!getAuthUser(req)) {
+      try {
+        socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\nContent-Type: text/plain\r\n\r\nAuthentication required');
+      } catch (e) {}
+      socket.destroy();
+      return;
+    }
+    const upstreamPath = url.pathname.slice('/browser'.length) + (url.search || '');
+    const up = net.connect(BROWSER_VIEW_PORT, BROWSER_VIEW_HOST, function () {
+      const headers = Object.assign({}, req.headers);
+      delete headers.authorization;
+      delete headers.cookie;
+      headers.host = BROWSER_VIEW_HOST + ':' + BROWSER_VIEW_PORT;
+      let raw = (req.method || 'GET') + ' ' + upstreamPath + ' HTTP/' + (req.httpVersion || '1.1') + '\r\n';
+      Object.keys(headers).forEach(function (k) {
+        const v = headers[k];
+        if (Array.isArray(v)) v.forEach(function (x) { raw += k + ': ' + x + '\r\n'; });
+        else if (v !== undefined) raw += k + ': ' + v + '\r\n';
+      });
+      raw += '\r\n';
+      up.write(raw);
+      if (head && head.length) up.write(head);
+      up.pipe(socket);
+      socket.pipe(up);
+    });
+    up.on('error', function () { try { socket.destroy(); } catch (e) {} });
+    up.on('close', function () { try { socket.destroy(); } catch (e) {} });
+    socket.on('error', function () { try { up.destroy(); } catch (e) {} });
+    socket.on('close', function () { try { up.destroy(); } catch (e) {} });
+  } catch (e) {
+    try { socket.destroy(); } catch (er) {}
   }
 });
 

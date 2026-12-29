@@ -142,7 +142,11 @@ reminder texts.
   type filters. Its nav button shows a red **notification counter** of pending items (also
   shown as `(N)` in the browser tab title); each row has **Set step** (opens a modal to
   manually set the order's contact pipeline step), **View** (opens the order in
-  Orders search), **Mark resolved**, and **Reopen**. The Dashboard **Needs attention** KPI
+  Orders search), **Mark resolved**, and **Reopen**. The **Browser** tab embeds a live
+  interactive noVNC view of the automation's Chromium window (served through the
+  authenticated dashboard at `/browser/`; no VNC port is exposed publicly). Use it to
+  watch scheduled runs or take over for a Google Voice re-verification prompt; pause the
+  automation first if you need to interact without runs changing tabs. The Dashboard **Needs attention** KPI
   shows the pending count and links to the page. Reaction-only tapback messages are skipped
   rather than escalated. Order search rows carry a defer badge with **Defer** / **Undo**
   controls. The **Activity** tab has a **Messages, calls & voicemails sent** table
@@ -304,8 +308,10 @@ Also note: when a human message is detected in a Google Voice thread (after the 
 
    Or build locally instead: `docker compose up -d --build`.
 
-4. **First-time Google Voice login** (persistent Chromium profile in `./data/browser`;
-   normally one-time, repeat if the session expires):
+4. **Google Voice login / re-verification** (persistent Chromium profile in `./data/browser`;
+   repeat if Google's session expires, typically every ~14 days): the easiest path is the
+   dashboard's **Browser** tab — pause the automation, sign in interactively, then resume.
+   The one-off VNC flow below is also still supported:
 
    ```bash
    docker compose stop niis-automation
