@@ -101,7 +101,9 @@ reminder texts.
   Business/workflow events — manual replies, customer deferrals, human-handled
   threads, schedule conflicts, phone-agent bookings, deferred voicemail callbacks,
   same-day self-booked entries — stay in the run report and dashboard and do not
-  ping. `AGENDA_PHONE` still gets the morning agenda text. `/status`,
+  ping. Fatal run failures and `Errors:` lines are deduped for 1 hour per error
+  signature so repeated failing ticks keep updating the dashboard without
+  spamming Telegram. `AGENDA_PHONE` still gets the morning agenda text. `/status`,
   `/text <id>`, `/reply <id> <message>`, `/defer <id> YYYY-MM-DD`,
   `/undefer <id>`, `/reschedule <id> <date time>`, `/close <id> [comment]`,
   `/resolve <id>`, `/pause`, `/resume`, `/alerts on|off` are handled by the reply

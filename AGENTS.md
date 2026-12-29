@@ -159,6 +159,10 @@ calls) are appended permanently to `state/sent_activity.jsonl` for the Activity 
 - Failure alerts that mention an order include order id + property address +
   phone + the customer's exact message when relevant (`orderAlertContext()` in
   `automation_source.js`).
+- Alert dedupe: fatal run failures alert at most once per hour per role/error
+  signature (`ST.lastFatalNotify`); ordinary `Errors:` alerts have a 1 h cooldown
+  per signature (`ST.lastErrNotify`). The repeated failing run still updates the
+  dashboard report, but Telegram is not spammed every tick.
 - **Morning agenda:** the reply job texts `AGENDA_PHONE` once per weekday morning
   (first run at/after 7 AM ET; retries until 10 AM) with today's inspection times,
   addresses/locations, phones, and order ids. Silent when there are no inspections;

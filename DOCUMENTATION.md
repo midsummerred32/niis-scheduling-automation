@@ -197,6 +197,10 @@ Caller ID is the GV number (host `.env` only).
 - Business/workflow events (manual replies, customer deferrals, human-handled
   threads, schedule conflicts, phone-agent bookings, deferred voicemail callbacks,
   same-day self-booked entries) stay in the run report/dashboard and do not alert.
+- Fatal run failures use a 1 h cooldown per role and error signature
+  (`ST.lastFatalNotify`); ordinary `Errors:` alerts use a 1 h cooldown per
+  signature (`ST.lastErrNotify`), so a sustained outage keeps updating the
+  dashboard report without sending an alert every tick.
 - Telegram commands: `/status`, `/text <id>`, `/reply <id> <message>`,
   `/defer <id> YYYY-MM-DD`, `/undefer <id>`, `/reschedule <id> <date time>`,
   `/close <id> [comment]`, `/resolve <id>`, `/pause`, `/resume`,

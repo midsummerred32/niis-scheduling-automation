@@ -5372,7 +5372,11 @@ try {
   return { state: ST };
 } catch (err) {
   var emsg = (err && err.message) ? err.message : String(err);
-  try { if (gvTab) await maybeNotify(["Automation run FAILED: " + emsg.slice(0, 300)]); } catch (e) {}
+  var failSig = String(emsg || "").slice(0, 300);
+  var failCd = !!(ST.lastFatalNotify && ST.lastFatalNotify.sig === failSig && (NOW - (ST.lastFatalNotify.ts || 0)) < 3600000);
+  var failSent = false;
+  try { if (gvTab && !failCd) failSent = await maybeNotify(["Automation run FAILED: " + failSig]); } catch (e) {}
+  if (failSent) ST.lastFatalNotify = { sig: failSig, ts: NOW };
   try { if (gvTab) await tools.browser.tabs.close({ tabID: gvTab }); } catch (e) {}
   try { if (niisTab) await tools.browser.tabs.close({ tabID: niisTab }); } catch (e) {}
   return {
