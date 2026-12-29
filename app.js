@@ -243,14 +243,26 @@ async function runRole(role, options) {
     } else {
       log('run done role=' + role + ' (' + secs + 's)');
     }
+    const failedReport = /^NIIS automation FAILED/i.test(report);
     const rtPatch = {
       lastRunAt: startedIso,
       endedAt: new Date().toISOString(),
       durationSec: Number(secs),
-      ok: true,
+      ok: !failedReport,
       error: ''
     };
-    if (report) { rtPatch.report = report; rtPatch.reportAt = new Date().toISOString(); }
+    if (report) {
+      rtPatch.report = report;
+      rtPatch.reportAt = new Date().toISOString();
+    } else {
+      /* A successful run with nothing to report should not leave an old
+       * failure report on the dashboard as if it were current. */
+      const prev = (readRuntime().roles || {})[role] || {};
+      if (/^NIIS automation FAILED/i.test(String(prev.report || ''))) {
+        rtPatch.report = '';
+        rtPatch.reportAt = '';
+      }
+    }
     writeRuntime(role, rtPatch);
   } catch (e) {
     log('run ERROR role=' + role + ': ' + (e && e.stack ? e.stack : e));

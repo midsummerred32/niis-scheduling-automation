@@ -969,7 +969,8 @@ async function buildSummary(user) {
   function roleInfo(role) {
     const r = (runtime.roles && runtime.roles[role]) || {};
     const fallback = logReports[role] || {};
-    const report = r.report || fallback.report || '';
+    const hasRuntime = !!r.lastRunAt;
+    const report = hasRuntime ? (r.report || '') : (fallback.report || '');
     const parsed = parseReports(report);
     return {
       lastRunAt: r.lastRunAt || null,
