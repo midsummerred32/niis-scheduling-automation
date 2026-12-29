@@ -118,6 +118,23 @@ function loadAutomationSource() {
 }
 
 let browserContext = null;
+let shuttingDown = false;
+async function shutdown(sig) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  log('shutdown signal ' + sig + ' - closing browser');
+  try {
+    if (browserContext) {
+      await Promise.race([
+        browserContext.close().catch(function () {}),
+        new Promise(function (resolve) { setTimeout(resolve, 5000); })
+      ]);
+    }
+  } catch (e) {}
+  process.exit(0);
+}
+process.on('SIGTERM', function () { shutdown('SIGTERM'); });
+process.on('SIGINT', function () { shutdown('SIGINT'); });
 
 async function getContext() {
   if (browserContext) return browserContext;

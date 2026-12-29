@@ -1,6 +1,14 @@
 #!/bin/bash
 set -e
 
+# Clear Chromium profile singleton files left behind by a previous container.
+# The profile lives on a host volume, so an abrupt container stop/recreate leaves
+# a lock referencing the old container hostname/PID and Chromium refuses to start.
+PROFILE_DIR="${DATA_DIR:-/app/data}/browser"
+mkdir -p "$PROFILE_DIR"
+rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonCookie" "$PROFILE_DIR/SingletonSocket" \
+      "$PROFILE_DIR/Default/SingletonLock" "$PROFILE_DIR/Default/SingletonCookie" "$PROFILE_DIR/Default/SingletonSocket" 2>/dev/null || true
+
 # Live browser view (noVNC) runs by default so the dashboard can show the
 # automation's Chromium window and an operator can take over for Google login.
 # The VNC/noVNC ports stay internal to the container; niis-web proxies /browser/
