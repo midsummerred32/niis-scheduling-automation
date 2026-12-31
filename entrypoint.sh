@@ -16,6 +16,9 @@ rm -f "$PROFILE_DIR/SingletonLock" "$PROFILE_DIR/SingletonCookie" "$PROFILE_DIR/
 if [ "${BROWSER_VIEW:-1}" = "1" ]; then
   export DISPLAY=:99
   mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix 2>/dev/null || true
+  # A stopped/started container keeps /tmp, so clear a stale Xvfb lock/socket
+  # from the previous run or Xvfb refuses to start on display :99.
+  rm -f /tmp/.X99-lock /tmp/.X11-unix/X99 2>/dev/null || true
   Xvfb :99 -screen 0 1280x900x24 >/tmp/xvfb.log 2>&1 &
   sleep 0.5
   x11vnc -display :99 -forever -shared -nopw -localhost -rfbport 5900 >/tmp/x11vnc.log 2>&1 &
