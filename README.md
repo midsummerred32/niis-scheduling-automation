@@ -39,7 +39,26 @@ reminder texts.
   automation events are synced after booking. Same-day self-booked events are skipped
   and flagged for manual NIIS entry (same-day appointments are not auto-scheduled).
   Tracks each calendar event once in `selfBookedSync`, with a 20-minute retry cooldown
-  for failures.
+  for failures. Events beyond the 14-day booking horizon are NOT mirrored into NIIS;
+  they are recorded as `selfBookedSync[eventId].status = "out-of-horizon"` (start,
+  orderId, checkedDate) and reported in the run report/Telegram hint. Once inside the
+  14-day window they are re-evaluated normally. If a synced booking is cancelled
+  out-of-horizon, the event key is marked `cancelled-out-of-horizon` and the customer
+  is offered valid slots within the window.
+- **Customer-text quiet hours (08:00–20:00 ET)** — customer-facing texts (reply
+  proposals, confirmations, reschedule offers, post-call follow-ups) only go out during
+  daytime ET. Messages that arrive overnight stay unhandled for the first in-hours reply
+  run instead of waking the customer. Enforced in `replyScan` (returns 0 reads overnight,
+  state/signatures untouched), `processVoiceOutbox` (queued post-call GV SMS wait for
+  morning), `resolveScheduleConflicts` (auto-reschedule texts skipped overnight), and
+  `web.js` `/api/reschedule` batch (operator-triggered customer texts wait for morning).
+  Day-of reminders keep their existing 7 AM–6 PM ET window; the cold job, calendar sync,
+  NIIS logging, and runtime housekeeping are not gated by quiet hours.
+- **Tapback handling** — reaction-only tapback/emoji messages (`👍`, `❤️`, `😊`, …)
+  are customer responses, not human handovers — skipped instead of handed off for human
+  review. The handled signature is persisted so the reply job does not re-open the same
+  reaction every run, but an existing appointment action or pending manual-review action
+  is never clobbered (`tapbackAt` / `tapbackText` recorded on the reply record).
 - **Human-in-the-loop guard** — the automation recognizes its own outbound
   templates (cold text, proposals, confirmations, reminders). If a human sends a
   different message in the Google Voice thread after the automation’s last text, the
@@ -71,9 +90,15 @@ reminder texts.
   event, updates NIIS via `setAppt.cfm` (with a log-note fallback + Trevor/Matt alert
   if that fails), and texts the customer “You're rescheduled for …”. Vague requests
   (“can we move it?”) get numbered alternative times first — nothing moves until the
-  customer picks a concrete valid slot. Operators can also move a booking with the
-  Telegram command `/reschedule <orderId> <date time>` (e.g. `/reschedule 7480446
-  2026-12-17 11:00`), or a one-off `MODE=once` run with
+  customer picks a concrete valid slot.
+- **Reschedule special cases** — a request that repeats the current booking ("I have an
+  appt Jan 12 at 9; can we move it?") drops the echoed old time and falls through to
+  offering fresh slots within the 14-day horizon (excluding the current appointment).
+  `"a week or more later"` / `"a week later"` is anchored to `bookedStartMs + 7 days`;
+  if that lands beyond the 14-day horizon it falls back to the next open in-window slots.
+  Operators can also move a booking with the Telegram command
+  `/reschedule <orderId> <date time>` (e.g. `/reschedule 7480446 2026-12-17 11:00`),
+  or a one-off `MODE=once` run with
   `MANUAL_RESCHEDULE="<orderId>|<ISO ET start>"`.
 - **Alternate contact numbers** — if a customer provides a different number in the
   thread (e.g. “contact my property manager at 216-555-1234”), that number is saved on

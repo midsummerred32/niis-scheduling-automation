@@ -119,8 +119,15 @@ calls) are appended permanently to `state/sent_activity.jsonl` for the Activity 
   (`gcalReschedule`), NIIS `setAppt` update (`submitApptToNiis`, log-note fallback +
   alert on failure), customer text ("You're rescheduled for …"), and state fixes
   (`booked`, `selfBookedSync.status`, reminder cleared). Vague requests get numbered
-  reschedule offers (`rescheduleProposalText`) — nothing moves without a concrete
-  valid slot. Operator paths: Telegram `/reschedule <id> <date time>`, one-off
+  reschedule offers — nothing moves without a concrete valid slot.
+- Special reschedule cases:
+  - A reschedule request that repeats the current booking ("I have an appt Jan 12 at
+    9; can we move it?") drops the echoed old time and falls through to offering fresh
+    slots within the 14-day horizon (excluding the current appointment).
+  - `"a week or more later"` / `"a week later"` is anchored to
+    `bookedStartMs + 7 days`; beyond the 14-day horizon it falls back to the next open
+    in-window slots.
+- Operator paths: Telegram `/reschedule <id> <date time>`, one-off
   `MANUAL_RESCHEDULE="<id>|<ISO ET>"` on a `MODE=once` reply run (never in `.env`), and
   the dashboard (per-appointment button + batch by source date/from–to window), which
   queues kind=`ask` requests in reply state `webRescheduleRequests`: the reply job
@@ -129,6 +136,35 @@ calls) are appended permanently to `state/sent_activity.jsonl` for the Activity 
   self-booked events without an order id use event-keyed reply records
   (`event:<id>`, watched by Phase 0) and calendar-only moves
   (`executeCalendarEventReschedule`).
+
+### Customer-text quiet hours (08:00–20:00 ET)
+Customer-facing texts (reply proposals, confirmations, reschedule offers,
+post-call follow-ups, manual replies from `pending_send.js`) only go out during
+daytime ET (`isCustomerTextHoursET()`: hour >= 8 and hour < 20). Messages that
+arrive overnight stay unhandled for the first in-hours reply run instead of
+waking the customer. Enforced in `replyScan` (returns 0 reads overnight, state
+untouched), `processVoiceOutbox` (queued post-call GV SMS wait for morning),
+`resolveScheduleConflicts` (auto-reschedule texts skipped overnight), and
+`web.js` `/api/reschedule` batch (operator-triggered customer texts wait for
+morning). Day-of reminders keep their existing 7 AM–6 PM ET window. The cold job,
+calendar sync, NIIS logging, and runtime housekeeping are not gated by quiet
+hours.
+
+### Tapback handling
+Reaction-only tapback/emoji messages (`👍`, `❤️`, `😊`, …) are customer
+responses, not human handovers — skipped instead of handed off for human review.
+The handled signature is persisted so the reply job does not re-open the same
+reaction every run, but an existing appointment action or pending manual-review
+action is never clobbered (`tapbackAt` / `tapbackText` recorded on the reply
+record).
+
+### Self-booked sync out-of-horizon handling
+Calendar inspection events beyond `bookingHorizonEndMs()` are NOT mirrored into
+NIIS. Recorded as `selfBookedSync[eventId].status = "out-of-horizon"` (start,
+orderId, checkedDate) and reported in the run report / Telegram hint; once inside
+the 14-day window they are re-evaluated normally. If a synced booking is later
+cancelled out-of-horizon, the event key is marked `cancelled-out-of-horizon` and
+the customer is offered valid slots within the window.
 - **Human-in-the-loop guard:** automation recognizes its own outbound templates
   (cold text, proposals, confirmations, reminders). A different outbound GV message
   after the automation's last template message = a human handled the thread → manual

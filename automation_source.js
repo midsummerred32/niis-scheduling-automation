@@ -406,6 +406,13 @@ function isBusinessHoursET(etNowMs) {
   const mins = (p.hh * 60) + (p.mi || 0);
   return mins >= (9 * 60) && mins < (17 * 60);
 }
+/* Customer-facing texts (reply proposals, confirmations, reschedules, post-call
+ * follow-ups) only go out during daytime ET. Messages that arrive overnight stay
+ * unhandled for the first morning run instead of waking the customer. */
+function isCustomerTextHoursET(etNowMs) {
+  const p = etParts(etNowMs);
+  return p.hh >= 8 && p.hh < 20;
+}
 const ET = etParts(NOW);
 
 function fatal(msg) { var e = new Error(msg); e.fatal = true; throw e; }
@@ -1969,7 +1976,10 @@ async function syncCalendarAppointmentsToNiis(queue) {
   for (var i = 0; i < evs.length; i++) {
     var cev = evs[i];
     var prev = ST.selfBookedSync[cev.eventId];
-    if (prev && prev.status !== "error") continue;
+    if (prev && prev.status !== "error") {
+      /* Re-check an out-of-horizon event once it falls inside the 14-day window. */
+      if (!(prev.status === "out-of-horizon" && cev.start <= bookingHorizonEndMs())) continue;
+    }
     if (prev && prev.status === "error") {
       var pat = prev.at ? Date.parse(prev.at) : 0;
       if (pat && (NOW - pat) < 20 * 60000) continue;
@@ -1980,6 +1990,19 @@ async function syncCalendarAppointmentsToNiis(queue) {
         status: "not-in-queue", at: new Date(NOW).toISOString(), orderId: cev.orderId || "",
         start: isoEt(cev.start), checkedDate: ET.today
       };
+      continue;
+    }
+    /* Never book/mirror an appointment more than 14 days ahead. Link bookings
+     * beyond the horizon (e.g. an old Google appointment-schedule window) are
+     * left out of NIIS and flagged for remediation. Once the event comes
+     * inside the 14-day window it is re-evaluated normally. */
+    if (cev.start > bookingHorizonEndMs()) {
+      var wasOut = prev && prev.status === "out-of-horizon" && prev.start === isoEt(cev.start);
+      ST.selfBookedSync[cev.eventId] = {
+        status: "out-of-horizon", at: new Date(NOW).toISOString(), orderId: order.id,
+        start: isoEt(cev.start), checkedDate: ET.today
+      };
+      if (!wasOut) STATS.selfBookedOutOfHorizon.push(order.id + " -> " + fmtDay(cev.start) + " " + fmtTime(cev.start));
       continue;
     }
     var c = etClock(cev.start);
@@ -2144,6 +2167,7 @@ function conflictEventLabel(ev) {
  * rescans the fresh calendar to catch remaining conflicts). */
 async function resolveScheduleConflicts() {
   if (ST.paused) return;
+  if (!DRY && !isCustomerTextHoursET(NOW)) return; /* auto-reschedules text customers */
   if (!DRY && ST.conflictScanAt && (NOW - ST.conflictScanAt) < 15 * 60000) return;
   if (!canStart(25000)) return;
   var evs = await gcalInspectionEvents();
@@ -3182,8 +3206,21 @@ async function handleReply(o, th, stt) {
   }
   // Tapbacks/reactions (emoji like 👍, ❤️, 😊…) are customer responses, not human handovers —
   // a message that is only a reaction is skipped instead of being handed off for human review.
+  // Persist the handled signature so the reply job does not re-open the same reaction every run,
+  // but never clobber an existing appointment or a pending manual-review action.
   if (isTapbackText(raw)) {
-    return { action: "skip" };
+    var tapAt = new Date(NOW).toISOString();
+    if (rec.action && rec.action !== "tapback") {
+      rec.tapbackAt = tapAt;
+      rec.tapbackText = raw.slice(0, 200);
+      ST.replies[o.id] = rec;
+    } else {
+      remember("tapback");
+      rec.tapbackAt = tapAt;
+      rec.tapbackText = raw.slice(0, 200);
+      ST.replies[o.id] = rec;
+    }
+    return { action: "skip", raw: raw };
   }
 
   /* Dead-end replies (policy cancelled, won't schedule, not interested, sold,
@@ -3237,9 +3274,26 @@ async function handleReply(o, th, stt) {
       remember("booked-manual");
       return { action: "manual", raw: raw };
     }
+    /* A reschedule request often repeats the current booking ("I have an appt
+     * Jan 12 at 9; can we move it?"). That is not a dead end: drop the echoed
+     * old time and fall through to offering fresh reschedule slots. */
     if (targetR != null && bookedStartMs && targetR === bookedStartMs) {
-      remember("booked-manual", { rescheduleSameTime: true });
-      return { action: "manual", raw: raw };
+      if (wantsReschedR) targetR = null;
+      else {
+        remember("booked-manual", { rescheduleSameTime: true });
+        return { action: "manual", raw: raw };
+      }
+    }
+    /* "a week or more later" / "a week later" is relative to the current
+     * booking when one is known. It may land beyond the 14-day horizon; the
+     * fallback below still offers the next open slots inside the window. */
+    if (bookedStartMs && /\b(?:a|one|1)\s+week(?:\s+or\s+more)?\s+(?:later|out)\b|\bweek\s+or\s+more\s+later\b/.test(norm)) {
+      var weekLater = bookedStartMs + 7 * 86400000;
+      if (parsedR0.earliest && parsedR0.earliest < weekLater) parsedR0.earliest = weekLater;
+      if (!parsedR0.earliest) parsedR0.earliest = weekLater;
+      parsedR0.latest = Math.max(parsedR0.latest || 0, weekLater + 86400000);
+      parsedR0.date = null;
+      parsedR0.time = null;
     }
 
     /* Concrete new time: move it if the slot is valid and free. */
@@ -3279,6 +3333,7 @@ async function handleReply(o, th, stt) {
     var wantR = /\bmorning\b/.test(norm) ? "am" : (/\bafternoon\b/.test(norm) ? "pm" : "");
     var perDayR = (parsedR0.date && !parsedR0.time) ? 2 : 1;
     var rawSlotsR = await openSlots(busyR, fromR, toR, wantR ? 8 : 3, perDayR, orderAddr);
+    if (bookedStartMs) rawSlotsR = rawSlotsR.filter(function (ms) { return ms !== bookedStartMs; });
     var slotsR = rawSlotsR;
     if (wantR) {
       slotsR = rawSlotsR.filter(function (ms) {
@@ -3292,7 +3347,11 @@ async function handleReply(o, th, stt) {
       var tR = bookingHorizonEndMs();
       if (fR > tR) fR = NOW + LEAD_MIN * 60000; /* asked beyond 14 days: offer the next 14 days */
       var busyR3 = await gcalBusy(fR, tR + 86400000);
-      if (busyR3 != null) slotsR = await openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id), fR, tR, 3, 1, orderAddr);
+      if (busyR3 != null) {
+        slotsR = await openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id), fR, tR, 6, 1, orderAddr);
+        if (bookedStartMs) slotsR = slotsR.filter(function (ms) { return ms !== bookedStartMs; });
+        slotsR = slotsR.slice(0, 3);
+      }
     }
     if (!slotsR.length) { remember("error", { err: "no-open-slots" }); return { action: "error", note: "no-open-slots", raw: raw }; }
     if (DRY) { remember("dry-reschedule-propose", { rescheduleSlots: slotsR.map(isoEt) }); return { action: "dry-reschedule-propose", slots: slotsR, oldStart: bookedStartMs, raw: raw }; }
@@ -3381,6 +3440,9 @@ async function handleReply(o, th, stt) {
 /* The GV conversation list is cheap to read and puts new replies on top, so it
  * catches fresh replies without opening all 47 threads. */
 async function replyScan(byPhone, maxReads) {
+  /* No customer texts overnight: leave new replies unhandled so the first
+   * in-hours reply run answers them (state/signatures are not touched). */
+  if (!DRY && !isCustomerTextHoursET(NOW)) return 0;
   var items = [];
   for (var i = 0; i < 8; i++) {
     try { items = await ev(gvTab, "(" + p_threadList.toString() + ")()") || []; } catch (e) { items = []; }
@@ -4063,6 +4125,7 @@ async function processVoiceBridge(queue) {
 
 async function processVoiceOutbox(gvTab, queue) {
   if (typeof __fs === "undefined" || !__fs || !__path || DRY || ST.paused) return;
+  if (!isCustomerTextHoursET(NOW)) return; /* queued post-call texts wait for morning */
   var dir = voiceDirPath("voice_outbox");
   var names = [];
   try {
@@ -4377,6 +4440,7 @@ const STATS = {
   replyLogged: [],
   selfBookedSynced: [],
   selfBookedManual: [],
+  selfBookedOutOfHorizon: [],
   voicemails: [],
   awaitingReply: [],
   peerWarn: "",
@@ -4655,6 +4719,7 @@ try {
       for (var wri = 0; wri < ST.webRescheduleRequests.length && wrDone < 8 && canStart(12000); wri++) {
         var wr = ST.webRescheduleRequests[wri];
         if (!wr || wr.status !== "pending") continue;
+        if (!isCustomerTextHoursET(NOW)) break; /* operator-triggered customer texts wait for morning */
         wrDone++;
         try {
           var wrId = String(wr.orderId || "").trim();
@@ -5320,6 +5385,7 @@ try {
   if (!IS_COLD) {
     if (STATS.selfBookedSynced.length) P.push("Calendar appts synced to NIIS: " + STATS.selfBookedSynced.slice(0, 10).join(", "));
     if (STATS.selfBookedManual.length) P.push("Self-booked today needing manual NIIS entry: " + STATS.selfBookedManual.slice(0, 10).join(", "));
+    if (STATS.selfBookedOutOfHorizon.length) P.push("Self-booked beyond 14-day limit (not synced - reschedule/cancel): " + STATS.selfBookedOutOfHorizon.slice(0, 10).join(", "));
     if (STATS.reminders.length) P.push("Appointment reminders sent: " + STATS.reminders.slice(0, 10).join(", "));
     if (STATS.reminderErrors.length) P.push("Reminder issues: " + STATS.reminderErrors.slice(0, 5).join(" | "));
     if (STATS.voicemailCallbacks.length) P.push("Voicemail callbacks placed: " + STATS.voicemailCallbacks.slice(0, 10).join(", "));

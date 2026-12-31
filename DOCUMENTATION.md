@@ -182,6 +182,58 @@ Operator paths: Telegram `/reschedule <orderId> <date time>`, one-off
   those events from the scanner/alerts only; prevention checks for new bookings
   still apply.
 
+### Customer-text quiet hours (08:00–20:00 ET)
+Customer-facing texts (reply proposals, confirmations, reschedule offers,
+post-call follow-ups, manual replies from `pending_send.js`) only go out during
+daytime ET (`isCustomerTextHoursET()`: hour >= 8 and hour < 20). Messages that
+arrive overnight stay unhandled for the first in-hours reply run instead of
+waking the customer. Enforced in:
+- `replyScan` — returns 0 reads overnight (state/signatures untouched).
+- `processVoiceOutbox` — queued post-call GV SMS wait for morning.
+- `resolveScheduleConflicts` — auto-reschedule texts skipped overnight.
+- `web.js` `/api/reschedule` batch — operator-triggered customer texts wait for
+  morning (`break` when out of hours).
+Day-of reminders keep their existing 7 AM–6 PM ET window. The cold job,
+calendar sync, NIIS logging, and runtime housekeeping are not gated by quiet
+hours.
+
+### Tapback handling
+Reaction-only tapback/emoji messages (`👍`, `❤️`, `😊`, …) are customer
+responses, not human handovers — they are skipped instead of being handed off for
+human review. The handled signature is persisted so the reply job does not
+re-open the same reaction every run, but an existing appointment action or a
+pending manual-review action is never clobbered (`tapbackAt` / `tapbackText`
+recorded on the reply record).
+
+### Rescheduling a booking
+A booked reply with reschedule intent validates the slot (`validSlot()` + busy
+check excluding the order's own event), moves the Google Calendar event
+(`gcalReschedule`), updates NIIS (`submitApptToNiis` with log-note fallback +
+alert on failure), texts the customer ("You're rescheduled for …"), and fixes
+state (`booked`, `selfBookedSync.status`, reminder cleared). Vague requests get
+numbered reschedule offers — nothing moves without a concrete valid slot.
+
+Special cases:
+- A reschedule request that repeats the current booking ("I have an appt Jan 12
+  at 9; can we move it?") is not a dead end: the echoed old time is dropped and
+  the flow falls through to offering fresh slots within the 14-day horizon
+  (excluding the current appointment).
+- `"a week or more later"` / `"a week later"` is anchored to
+  `bookedStartMs + 7 days`; if that lands beyond the 14-day horizon it falls
+  back to the next open slots inside the window.
+- Operator paths: Telegram `/reschedule <orderId> <date time>`, one-off
+  `MODE=once` run with `MANUAL_RESCHEDULE="<id>|<ISO ET>"`, and the dashboard
+  (per-appointment button + batch ask by date/window).
+
+### Self-booked sync out-of-horizon handling
+Calendar inspection events beyond `bookingHorizonEndMs()` are NOT mirrored into
+NIIS. They are recorded as `selfBookedSync[eventId].status = "out-of-horizon"`
+(start, orderId, checkedDate) and reported in the run report / Telegram hint.
+Once the event comes inside the 14-day window it is re-evaluated normally. If a
+synced booking is later cancelled out-of-horizon, the event key is marked
+`cancelled-out-of-horizon` and the customer is offered valid slots within the
+window.
+
 ### Slybroadcast ringless voicemail (optional)
 When `SLYBROADCAST_*` is configured, orders at the final attempt before close-out
 get a ringless voicemail drop instead of the final SMS, logged with note
