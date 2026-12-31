@@ -160,7 +160,7 @@ badge.
 ### Rescheduling booked appointments
 Booked customers stay watched after their order leaves the queue. Concrete new time
 requests ("move it to Thursday 11am") are validated (Tue/Thu 9–5, travel buffer,
-2-hour lead, no same-day) and the Google Calendar event is moved; NIIS is updated
+2-hour lead, no same-day, within 14 days) and the Google Calendar event is moved; NIIS is updated
 (`setAppt.cfm`); the customer is texted "You're rescheduled for …". Vague requests
 get numbered alternative slots first — nothing moves until the customer picks.
 
@@ -310,6 +310,9 @@ Twilio console config required for phone agent:
 - Minimum gap between appointments: 30 minutes (or drive time + 10 min cushion, whichever is greater; 45 min conservative fallback).
 - Lead time: 2 hours minimum before a slot.
 - No same-day appointments.
+- At most 14 days in advance (ET calendar days): offers, bookings, reschedules, Telegram
+  `/reschedule`, phone-agent bookings, and dashboard reschedules all reject slots past
+  the 14-day horizon (`SLOT_HORIZON_DAYS = 14`, `bookingHorizonEndMs()`).
 - Calendar event includes address as location; order id and phone in description.
 - Outbound calls (voicemail callback + manual dashboard calls) only 9 AM–5 PM ET.
 

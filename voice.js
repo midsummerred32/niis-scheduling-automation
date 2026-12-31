@@ -521,7 +521,7 @@ function parseWhen(said, nowMs) {
     toMs = etToMs(rangeEnd.y, rangeEnd.m, rangeEnd.d, 23, 59);
   } else {
     fromMs = nowMs;
-    toMs = nowMs + 30 * 86400000;
+    toMs = nowMs + 14 * 86400000; /* appointments at most 14 days ahead */
   }
   const exactTime = (clock && clock.hours && clock.hours.length === 1)
     ? { hh: clock.hours[0], mi: clock.mi || 0 } : null;

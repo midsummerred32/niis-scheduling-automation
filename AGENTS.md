@@ -81,7 +81,9 @@ calls) are appended permanently to `state/sent_activity.jsonl` for the Activity 
 ## Appointment & scheduling rules
 
 - **Tue/Thu 9–5**, 30-min visit, **30-minute minimum travel gap**, **2-hour lead**,
-  **no same-day appointments** (enforced in `validSlot()` + `openSlots()` skipping today ET).
+  **no same-day appointments**, **at most 14 days in advance** (ET calendar days:
+  `SLOT_HORIZON_DAYS = 14` + `bookingHorizonEndMs()`, enforced in `validSlot()` +
+  `openSlots()`, with mirrored validation in `web.js` `validateSlotEt()`).
 - **Travel-time conflict avoidance:** `gcalBusy()` returns busy intervals with event
   locations; `driveNeedMin()` geocodes addresses (US Census → Nominatim, Ohio-only) and
   routes (OSRM → haversine fallback), cached in `ST.travelGeo` / `ST.travelCache`.

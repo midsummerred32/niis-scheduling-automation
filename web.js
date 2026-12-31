@@ -1306,6 +1306,12 @@ function etIsoOf(ms) {
     'T' + p2(wall.getUTCHours()) + ':' + p2(wall.getUTCMinutes()) + ':00' +
     (offH < 0 ? '-' : '+') + p2(Math.abs(Math.round(offH))) + ':00';
 }
+function etDatePlusDays(ms, days) {
+  const s = etDateStrOf(ms).split('-').map(Number);
+  const d = new Date(Date.UTC(s[0], s[1] - 1, s[2] + days));
+  const p2 = function (n) { return String(n).padStart(2, '0'); };
+  return d.getUTCFullYear() + '-' + p2(d.getUTCMonth() + 1) + '-' + p2(d.getUTCDate());
+}
 /* Mirror of automation validSlot(): returns '' when bookable, else a
  * user-facing reason. The automation re-validates (incl. calendar busy +
  * travel-drive conflicts) at execution time. */
@@ -1314,6 +1320,7 @@ function validateSlotEt(ms) {
   if (!ms || isNaN(ms)) return 'Invalid date/time.';
   if (ms < now + 2 * 3600000) return 'Pick a time at least 2 hours ahead.';
   if (etDateStrOf(ms) === etDateStrOf(now)) return 'Same-day appointments are not allowed - pick a future Tuesday or Thursday.';
+  if (etDateStrOf(ms) > etDatePlusDays(now, 14)) return 'Appointments cannot be made more than 14 days in advance.';
   const wall = new Date(ms + etOffsetMs(ms));
   const dow = wall.getUTCDay();
   const mins = wall.getUTCHours() * 60 + wall.getUTCMinutes();

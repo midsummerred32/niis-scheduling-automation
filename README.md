@@ -67,7 +67,7 @@ reminder texts.
   their order leaves the unscheduled queue (synthetic orders are built from their
   calendar events). If they text “move it to Thursday 11am”, give a concrete new time,
   or pick a number from offered reschedule times, the reply job validates the slot
-  (Tue/Thu 9–5, travel buffer, 2-hour lead, no same-day), moves the Google Calendar
+  (Tue/Thu 9–5, travel buffer, 2-hour lead, no same-day, within 14 days), moves the Google Calendar
   event, updates NIIS via `setAppt.cfm` (with a log-note fallback + Trevor/Matt alert
   if that fails), and texts the customer “You're rescheduled for …”. Vague requests
   (“can we move it?”) get numbered alternative times first — nothing moves until the
@@ -112,7 +112,7 @@ reminder texts.
   (restricted to `GOOGLE_ALLOWED_DOMAIN`, default `@leavittunited.com`; see Setup).
   Each upcoming appointment has a **Reschedule** button that **asks the customer for a
   new time**: the reply job texts them up to 3 open Tue/Thu slots (same
-  no-same-day/drive-time rules) and the appointment only moves when they reply with a
+  no-same-day, 14-day-max, and drive-time rules) and the appointment only moves when they reply with a
   pick — no date-picking for you. A **batch ask** does the same for every appointment
   starting on a chosen date within a from–to window (e.g. all of 12/16, 9–11 AM;
   preview lists each customer, results under “Reschedule requests”). Self-booked
@@ -189,7 +189,9 @@ reminder texts.
 ## Appointment rules
 
 Tuesday/Thursday only, 9:00 AM–5:00 PM ET, 30-minute visit, 30-minute minimum gap,
-2-hour lead time, and **no same-day appointments**. Open slots prefer days that already
+2-hour lead time, **no same-day appointments**, and **at most 14 days in advance**
+(offers, bookings, reschedules, phone-agent bookings, and dashboard reschedules all
+enforce the 14-day horizon). Open slots prefer days that already
 have calendar appointments and, within those days, the slots closest to an existing event
 while still respecting the travel buffer. The booking calendar event includes the order
 address as its location, order id and phone in the description.

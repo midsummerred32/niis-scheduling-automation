@@ -57,7 +57,9 @@ const TRAVEL_SAFETY_MIN = 10;   /* cushion added to estimated drive time */
 const TRAVEL_FALLBACK_MIN = 45; /* when an address cannot be geocoded/routed */
 const TRAVEL_CACHE_DAYS = 45;
 const LEAD_MIN = 120;
-const SLOT_HORIZON_DAYS = 30;
+/* Appointments may not be booked or offered more than 14 days in advance
+ * (ET calendar days, including today + 14). */
+const SLOT_HORIZON_DAYS = 14;
 const SUMMIT = new Set(("AKRON|BARBERTON|BATH|BOSTON HEIGHTS|CLINTON|COPLEY|COVENTRY|COVENTRY TOWNSHIP|CUYAHOGA FALLS|FAIRLAWN|GREEN|HUDSON|LAKEMORE|MACEDONIA|MOGADORE|MONROE FALLS|MUNROE FALLS|NEW FRANKLIN|NORTHFIELD|NORTON|PENINSULA|REMINDERVILLE|RICHFIELD|SAGAMORE HILLS|SILVER LAKE|SPRINGFIELD|STOW|TALLMADGE|TWINSBURG|BOSTON|NORTHAMPTON").split("|"));
 const STARK = new Set(("ALLIANCE|BEACH CITY|BREWSTER|CANAL FULTON|CANTON|EAST CANTON|EAST SPARTA|HARTVILLE|HILLS AND DALES|LOUISVILLE|MAGNOLIA|MASSILLON|MEYERS LAKE|MINERVA|NAVARRE|NORTH CANTON|PERRY HEIGHTS|UNIONTOWN|WAYNESBURG|WILMOT|NORTH LAWRENCE|CANTON TOWNSHIP|JACKSON TOWNSHIP|LAKE TOWNSHIP|NIMISHILLEN TOWNSHIP|OSNABURG TOWNSHIP|PARIS TOWNSHIP|PERRY TOWNSHIP|PIKE TOWNSHIP|PLAIN TOWNSHIP|SANDY TOWNSHIP|SUGAR CREEK TOWNSHIP|TUSCARAWAS TOWNSHIP|WASHINGTON TOWNSHIP|BETHLEHEM TOWNSHIP|LAWRENCE TOWNSHIP|MARLBORO TOWNSHIP|LEXINGTON TOWNSHIP").split("|"));
 const CUYAHOGA = new Set(("CLEVELAND|LAKEWOOD|PARMA|PARMA HEIGHTS|EUCLID|CLEVELAND HEIGHTS|SHAKER HEIGHTS|GARFIELD HEIGHTS|MAPLE HEIGHTS|BEDFORD|BEDFORD HEIGHTS|BEREA|BROOK PARK|BROOKLYN|BROOKLYN HEIGHTS|BROOKPARK|BROOK PARK|BAY VILLAGE|BEACHWOOD|BENTLEYVILLE|BRATENAHL|BRECKSVILLE|BROADVIEW HEIGHTS|CHAGRIN FALLS|CUYAHOGA HEIGHTS|EAST CLEVELAND|FAIRVIEW PARK|GATES MILLS|GLENWILLOW|HIGHLAND HEIGHTS|HIGHLAND HILLS|HUNTING VALLEY|INDEPENDENCE|LINNDALE|LYNDHURST|MAYFIELD|MAYFIELD HEIGHTS|MIDDLEBURG HEIGHTS|MORELAND HILLS|NEWBURGH HEIGHTS|NORTH OLMSTED|NORTH RANDALL|NORTH ROYALTON|OAKWOOD|OLMSTED FALLS|ORANGE|PEPPER PIKE|RICHMOND HEIGHTS|ROCKY RIVER|SEVEN HILLS|SOLON|SOUTH EUCLID|STRONGSVILLE|UNIVERSITY HEIGHTS|VALLEY VIEW|WALTON HILLS|WARRENSVILLE HEIGHTS|WESTLAKE|WOODMERE").split("|"));
@@ -2178,7 +2180,7 @@ async function resolveScheduleConflicts() {
         var dc = dryCands[0];
         var dObj = { id: dc.orderId, phone: dc.phone || "", address: dc.location || dc.summary, city: "", zip: "", attempts: 0, dnt: false };
         var dOther = busyWithoutOwn(busyAll, dc.start, dc.end, dc.eventId);
-        var dSlots = await openSlots(dOther, NOW + LEAD_MIN * 60000, NOW + 21 * 86400000, 6, 1, dObj.address);
+        var dSlots = await openSlots(dOther, NOW + LEAD_MIN * 60000, bookingHorizonEndMs(), 6, 1, dObj.address);
         dryMove = dSlots.length
           ? " [would move order " + dc.orderId + " to " + fmtDay(dSlots[0]) + " " + fmtTime(dSlots[0]) + "]"
           : " [no feasible slot found for order " + dc.orderId + "]";
@@ -2209,7 +2211,7 @@ async function resolveScheduleConflicts() {
       var slots = [];
       try {
         if (fromDay <= dayEnd) slots = await openSlots(otherBusy, fromDay, dayEnd, 3, 1, orderObj.address);
-        if (!slots.length) slots = await openSlots(otherBusy, NOW + LEAD_MIN * 60000, NOW + 21 * 86400000, 6, 1, orderObj.address);
+        if (!slots.length) slots = await openSlots(otherBusy, NOW + LEAD_MIN * 60000, bookingHorizonEndMs(), 6, 1, orderObj.address);
       } catch (e) { STATS.errors.push("conflict:slots:" + String(e && e.message ? e.message : e).slice(0, 40)); }
       var dest = digitsOf(rec.contactPhone) || digitsOf(cand.phone);
       for (var si = 0; si < slots.length && si < 6 && !resolved; si++) {
@@ -2573,9 +2575,18 @@ function slotTravelConflicts(busy, addr, s, e) {
   return out;
 }
 
+/* Latest bookable instant: end of the ET calendar day SLOT_HORIZON_DAYS from
+ * today. Appointments cannot be made more than 14 days in advance. */
+function bookingHorizonEndMs() {
+  var base = Date.UTC(ET.y, ET.m - 1, ET.d);
+  var hd = new Date(base + SLOT_HORIZON_DAYS * 86400000);
+  return etMs(hd.getUTCFullYear(), hd.getUTCMonth() + 1, hd.getUTCDate(), 23, 59) + 59999;
+}
+
 function validSlot(ms) {
   if (!ms || isNaN(ms)) return false;
   if (ms < NOW + LEAD_MIN * 60000) return false;
+  if (ms > bookingHorizonEndMs()) return false; /* at most 14 days ahead */
   if (isTodayEt(ms)) return false; /* never offer or book same-day appointments */
   var c = etClock(ms);
   if (c.dow !== 2 && c.dow !== 4) return false;
@@ -2610,10 +2621,13 @@ function slotGapInfo(busy, s) {
  * to an existing event (while still honoring the travel buffer). */
 async function openSlots(busy, fromMs, toMs, limit, perDay, addr) {
   var maxPerDay = perDay || 1;
+  var horizonEnd = bookingHorizonEndMs();
+  if (!fromMs || fromMs > horizonEnd) return [];
+  if (!toMs || toMs > horizonEnd) toMs = horizonEnd;
+  if (toMs < fromMs) return [];
   await prefetchTravel(addr, busy || []);
   var candidates = [];
-  var start = etClock(fromMs);
-  var base = Date.UTC(start.y, start.m - 1, start.d);
+  var base = Date.UTC(ET.y, ET.m - 1, ET.d);
   for (var i = 0; i <= SLOT_HORIZON_DAYS; i++) {
     var cd = new Date(base + i * 86400000);
     var y = cd.getUTCFullYear(), mo = cd.getUTCMonth() + 1, dd = cd.getUTCDate(), dow = cd.getUTCDay();
@@ -3257,7 +3271,7 @@ async function handleReply(o, th, stt) {
     /* No usable concrete time (or it was taken): offer reschedule times in
      * the requested window. The customer picks with a number or a time. */
     var fromR = Math.max(parsedR0.earliest || 0, NOW + LEAD_MIN * 60000);
-    var toR = parsedR0.latest && parsedR0.latest > fromR ? parsedR0.latest : fromR + 21 * 86400000;
+    var toR = parsedR0.latest && parsedR0.latest > fromR ? parsedR0.latest : bookingHorizonEndMs();
     if (parsedR0.date && !parsedR0.time && toR < fromR + 86400000) toR = fromR + 86400000;
     var busyR = await gcalBusy(fromR, toR + 86400000);
     if (busyR == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
@@ -3275,7 +3289,8 @@ async function handleReply(o, th, stt) {
     }
     if (!slotsR.length) {
       var fR = Math.max(toR, NOW + LEAD_MIN * 60000);
-      var tR = fR + 21 * 86400000;
+      var tR = bookingHorizonEndMs();
+      if (fR > tR) fR = NOW + LEAD_MIN * 60000; /* asked beyond 14 days: offer the next 14 days */
       var busyR3 = await gcalBusy(fR, tR + 86400000);
       if (busyR3 != null) slotsR = await openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id), fR, tR, 3, 1, orderAddr);
     }
@@ -3325,7 +3340,7 @@ async function handleReply(o, th, stt) {
   }
 
   var fromMs = Math.max(parsed.earliest || 0, NOW + LEAD_MIN * 60000);
-  var toMs = parsed.latest && parsed.latest > fromMs ? parsed.latest : fromMs + 21 * 86400000;
+  var toMs = parsed.latest && parsed.latest > fromMs ? parsed.latest : bookingHorizonEndMs();
   var perDay = 1;
   if (parsed.date && !parsed.time) { perDay = 2; if (toMs < fromMs + 86400000) toMs = fromMs + 86400000; }
 
@@ -3344,7 +3359,8 @@ async function handleReply(o, th, stt) {
 
   if (!slots.length) {
     var f2 = Math.max(toMs, NOW + LEAD_MIN * 60000);
-    var t2 = f2 + 21 * 86400000;
+    var t2 = bookingHorizonEndMs();
+    if (f2 > t2) f2 = NOW + LEAD_MIN * 60000; /* asked beyond 14 days: offer the next 14 days */
     var busy3 = await gcalBusy(f2, t2 + 86400000);
     if (busy3 != null) slots = await openSlots(busy3, f2, t2, 3, 1, orderAddr);
   }
@@ -3637,7 +3653,7 @@ async function tgReschedule(arg) {
       (bookedMs ? fmtDay(bookedMs) + " at " + fmtTime(bookedMs) : "?") + ". Try /reschedule " + id + " 2026-12-17 11:00.";
   }
   if (!validSlot(targetMs)) {
-    return "That time (" + fmtDay(targetMs) + " " + fmtTime(targetMs) + ") is not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today). Nothing changed.";
+    return "That time (" + fmtDay(targetMs) + " " + fmtTime(targetMs) + ") is not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, within 14 days, not today). Nothing changed.";
   }
   var ord = null;
   var evs = await gcalSyncableEvents();
@@ -3922,17 +3938,21 @@ async function handleVoiceSlots(req, queue) {
   var orderObj = matched || { id: "", phone: req.phone || "", address: String(req.address || "").trim(), city: "", zip: "" };
   var addr = matched ? voiceFullAddr(matched) : (addrShort(orderObj) + (orderObj.zip ? " " + orderObj.zip : ""));
   var minFrom = NOW + LEAD_MIN * 60000;
+  var horizonEnd = bookingHorizonEndMs();
   var fromMs = Number(req.fromMs) || minFrom;
   if (isNaN(fromMs) || fromMs < minFrom) fromMs = minFrom;
-  var toMs = Number(req.toMs) || (fromMs + 21 * 86400000);
-  if (isNaN(toMs) || toMs <= fromMs) toMs = fromMs + 21 * 86400000;
-  if (toMs > fromMs + (SLOT_HORIZON_DAYS + 1) * 86400000) toMs = fromMs + (SLOT_HORIZON_DAYS + 1) * 86400000;
+  var toMs = Number(req.toMs) || horizonEnd;
+  if (isNaN(toMs) || toMs <= fromMs) toMs = horizonEnd;
+  if (toMs > horizonEnd) toMs = horizonEnd;
   var prefer = req.prefer || null;
   var result = { ok: true, matched: !!matched, orderId: matched ? matched.id : "", slots: [], fallback: false };
 
-  var busy = await gcalBusy(fromMs, toMs + 86400000);
-  if (busy == null) return { ok: false, reason: "calendar-unavailable", matched: !!matched };
-  var raw = await openSlots(busy, fromMs, toMs, prefer ? 80 : 12, prefer ? 20 : 1, addr);
+  var raw = [];
+  if (fromMs <= horizonEnd) {
+    var busy = await gcalBusy(fromMs, toMs + 86400000);
+    if (busy == null) return { ok: false, reason: "calendar-unavailable", matched: !!matched };
+    raw = await openSlots(busy, fromMs, toMs, prefer ? 80 : 12, prefer ? 20 : 1, addr);
+  }
   var slots = prefer ? raw.filter(function (ms) { return slotMatchesPrefer(ms, prefer); }) : raw;
   if (slots.length) {
     result.slots = spreadVoiceSlots(slots, 3);
@@ -3942,7 +3962,7 @@ async function handleVoiceSlots(req, queue) {
   /* Requested day/time didn't work: widen to the full booking horizon. If a
    * time preference was given, try matching that first, then any open slot. */
   var ff = minFrom;
-  var tt = minFrom + SLOT_HORIZON_DAYS * 86400000;
+  var tt = horizonEnd;
   var busyW = await gcalBusy(ff, tt + 86400000);
   if (busyW == null) return { ok: false, reason: "calendar-unavailable", matched: !!matched };
   var rawW = await openSlots(busyW, ff, tt, 80, 20, addr);
@@ -4065,7 +4085,7 @@ async function processVoiceOutbox(gvTab, queue) {
       var o = findOrderForVoice(queue, item.phone || item.to, addr);
       var travel = o ? voiceFullAddr(o) : addr;
       var fromMs = NOW + LEAD_MIN * 60000;
-      var toMs = fromMs + 21 * 86400000;
+      var toMs = bookingHorizonEndMs();
       var busy = await gcalBusy(fromMs, toMs + 86400000);
       var slots = [];
       if (busy != null) slots = await openSlots(busy, fromMs, toMs, 3, 1, travel);
@@ -4716,7 +4736,7 @@ try {
                   liveOffers.map(function (s) { return fmtDay(s) + " " + fmtTime(s); }).join("; ") + "). Not texted again.";
               } else {
                 var fromAsk = NOW + LEAD_MIN * 60000;
-                var toAsk = fromAsk + 21 * 86400000;
+                var toAsk = bookingHorizonEndMs();
                 var busyAsk = await gcalBusy(fromAsk, toAsk + 86400000);
                 if (busyAsk == null) {
                   wr.status = "error";
@@ -4727,7 +4747,7 @@ try {
                   slotsAsk = slotsAsk.filter(function (s) { return s !== bookedStartMs; });
                   if (!slotsAsk.length) {
                     wr.status = "error";
-                    wr.message = "No open Tue/Thu slots to offer in the next 3 weeks. Nothing was texted.";
+                    wr.message = "No open Tue/Thu slots to offer within the next 14 days. Nothing was texted.";
                   } else {
                     var srAsk = await sendToContact(gvTab, askDest, askRescheduleText(askTextOrder, bookedStartMs, slotsAsk), false, { kind: "reschedule-ask", orderId: askRecKey || askTextOrder.id || "", detail: "Asked customer for a new time" });
                     if (!srAsk || !srAsk.ok) {
@@ -4764,7 +4784,7 @@ try {
               wr.message = "No destination time queued. Nothing changed.";
             } else if (!validSlot(wrMs)) {
               wr.status = "error";
-              wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today): " +
+              wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, within 14 days, not today): " +
                 fmtDay(wrMs) + " " + fmtTime(wrMs) + ". Nothing changed.";
             } else {
               var mvRes = await executeCalendarEventReschedule(wrEv, wrMatched, wrMs, mvDest);
@@ -4805,7 +4825,7 @@ try {
               wr.message = "Order not found or not booked (queue/state/calendar lookup failed). Nothing changed.";
             } else if (!validSlot(wrMs)) {
               wr.status = "error";
-              wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, not today): " +
+              wr.message = "Not a bookable slot (Tue/Thu 9-5, on the hour/half hour, at least 2h ahead, within 14 days, not today): " +
                 fmtDay(wrMs) + " " + fmtTime(wrMs) + ". Nothing changed.";
             } else {
               var wrDest = digitsOf(wrRec.contactPhone) || digitsOf(wrOrder.phone);
