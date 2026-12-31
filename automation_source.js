@@ -1571,6 +1571,15 @@ function fmtTime(ms) {
   return h + ":" + pad2(c.mi) + " " + (c.hh < 12 ? "AM" : "PM");
 }
 function addrShort(o) { return String(o.address || "").trim() + (o.city ? ", " + String(o.city).trim() : ""); }
+/* Normalize an address for same-address clustering (case-insensitive, punctuation
+ * stripped, whitespace collapsed). Used to group orders at the same property so
+ * they can be scheduled at similar times. */
+function normAddrForCluster(addr) {
+  return String(addr || "").toUpperCase()
+    .replace(/[^A-Z0-9 ]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
 function fmtPhone(p) {
   var d = digitsOf(p);
   return d ? "(" + d.slice(0, 3) + ") " + d.slice(3, 6) + "-" + d.slice(6) : String(p || "").trim();
@@ -2640,10 +2649,30 @@ function slotGapInfo(busy, s) {
   return { count: count, gap: minGap };
 }
 
+/* Epoch ms of already-booked appointments at the same address, used to cluster
+ * same-property orders at similar times. Excludes the order being handled. */
+function getSameAddressAnchors(orderAddr, excludeId) {
+  var norm = normAddrForCluster(orderAddr);
+  if (!norm) return [];
+  var anchors = [];
+  for (var id in ST.replies) {
+    if (id === excludeId) continue;
+    var rec = ST.replies[id];
+    if (!rec || !rec.booked || !rec.booked.start || !rec.contactAddr) continue;
+    if (normAddrForCluster(rec.contactAddr) === norm) {
+      var ms = Date.parse(rec.booked.start);
+      if (!isNaN(ms)) anchors.push(ms);
+    }
+  }
+  return anchors;
+}
+
 /* Up to `limit` open Tue/Thu slots inside [fromMs, toMs]. Prefer slots on days
  * that already have appointments and, within those days, the open slots closest
- * to an existing event (while still honoring the travel buffer). */
-async function openSlots(busy, fromMs, toMs, limit, perDay, addr) {
+ * to an existing event (while still honoring the travel buffer). When `anchorMs`
+ * (epoch ms of already-booked same-address appointments) is given, also prefer
+ * slots near those anchors so orders at the same property schedule close together. */
+async function openSlots(busy, fromMs, toMs, limit, perDay, addr, anchorMs) {
   var maxPerDay = perDay || 1;
   var horizonEnd = bookingHorizonEndMs();
   if (!fromMs || fromMs > horizonEnd) return [];
@@ -2673,6 +2702,12 @@ async function openSlots(busy, fromMs, toMs, limit, perDay, addr) {
     if (ac !== bc) return bc - ac;
     if (ac && a.info.gap !== b.info.gap) return a.info.gap - b.info.gap;
     if (ac && a.info.count !== b.info.count) return b.info.count - a.info.count;
+    /* Prefer slots near same-address anchor times (cluster orders at same property) */
+    if (anchorMs && anchorMs.length) {
+      var aDist = Math.min.apply(null, anchorMs.map(function (am) { return Math.abs(a.s - am); }));
+      var bDist = Math.min.apply(null, anchorMs.map(function (am) { return Math.abs(b.s - am); }));
+      if (aDist !== bDist) return aDist - bDist;
+    }
     return a.s - b.s;
   });
   var out = [];
@@ -3313,7 +3348,7 @@ async function handleReply(o, th, stt) {
         remember("rescheduled", {
           booked: { id: xr.eventId, start: isoEt(xr.start) }, slots: [isoEt(xr.start)],
           prevBookedStart: xr.oldStart ? isoEt(xr.oldStart) : "", textOk: xr.textOk,
-          niisOk: xr.niisOk, niisErr: xr.niisErr || ""
+          niisOk: xr.niisOk, niisErr: xr.niisErr || "", contactAddr: orderAddr
         });
         return {
           action: "rescheduled", start: xr.start, oldStart: xr.oldStart, eventId: xr.eventId,
@@ -3332,7 +3367,8 @@ async function handleReply(o, th, stt) {
     busyR = busyWithoutOwn(busyR, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id);
     var wantR = /\bmorning\b/.test(norm) ? "am" : (/\bafternoon\b/.test(norm) ? "pm" : "");
     var perDayR = (parsedR0.date && !parsedR0.time) ? 2 : 1;
-    var rawSlotsR = await openSlots(busyR, fromR, toR, wantR ? 8 : 3, perDayR, orderAddr);
+    var anchorsR = getSameAddressAnchors(orderAddr, o.id);
+    var rawSlotsR = await openSlots(busyR, fromR, toR, wantR ? 8 : 3, perDayR, orderAddr, anchorsR);
     if (bookedStartMs) rawSlotsR = rawSlotsR.filter(function (ms) { return ms !== bookedStartMs; });
     var slotsR = rawSlotsR;
     if (wantR) {
@@ -3348,7 +3384,7 @@ async function handleReply(o, th, stt) {
       if (fR > tR) fR = NOW + LEAD_MIN * 60000; /* asked beyond 14 days: offer the next 14 days */
       var busyR3 = await gcalBusy(fR, tR + 86400000);
       if (busyR3 != null) {
-        slotsR = await openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id), fR, tR, 6, 1, orderAddr);
+        slotsR = await openSlots(busyWithoutOwn(busyR3, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, rec.booked.id), fR, tR, 6, 1, orderAddr, anchorsR);
         if (bookedStartMs) slotsR = slotsR.filter(function (ms) { return ms !== bookedStartMs; });
         slotsR = slotsR.slice(0, 3);
       }
@@ -3392,7 +3428,7 @@ async function handleReply(o, th, stt) {
       if (!bk.ok) { remember("error", { err: "book:" + bk.err }); return { action: "error", note: "book:" + bk.err, raw: raw }; }
       busyCache = null;
       var sr = await sendToContact(gvTab, contactDigits, confirmText(o, startMs), contactDigits === ownDigits, { kind: "booking-confirm", orderId: o.id, detail: "Booking confirmation" });
-      remember("booked", { booked: { id: bk.id, start: isoEt(startMs) }, slots: [isoEt(startMs)], textOk: !!(sr && sr.ok) });
+      remember("booked", { booked: { id: bk.id, start: isoEt(startMs) }, slots: [isoEt(startMs)], textOk: !!(sr && sr.ok), contactAddr: orderAddr });
       return { action: "booked", start: startMs, textOk: !!(sr && sr.ok), eventId: bk.id, raw: raw };
     }
     /* named time is taken - offer fresh options instead */
@@ -3406,7 +3442,8 @@ async function handleReply(o, th, stt) {
   var busy2 = await gcalBusy(fromMs, toMs + 86400000);
   if (busy2 == null) { remember("error", { err: "calendar-unavailable" }); return { action: "error", note: "calendar-unavailable", raw: raw }; }
   var want = /\bmorning\b/.test(norm) ? "am" : (/\bafternoon\b/.test(norm) ? "pm" : "");
-  var rawSlots = await openSlots(busy2, fromMs, toMs, want ? 8 : 3, perDay, orderAddr);
+  var anchors = getSameAddressAnchors(orderAddr, o.id);
+  var rawSlots = await openSlots(busy2, fromMs, toMs, want ? 8 : 3, perDay, orderAddr, anchors);
   var slots = rawSlots;
   if (want) {
     slots = rawSlots.filter(function (ms) {
@@ -3421,7 +3458,7 @@ async function handleReply(o, th, stt) {
     var t2 = bookingHorizonEndMs();
     if (f2 > t2) f2 = NOW + LEAD_MIN * 60000; /* asked beyond 14 days: offer the next 14 days */
     var busy3 = await gcalBusy(f2, t2 + 86400000);
-    if (busy3 != null) slots = await openSlots(busy3, f2, t2, 3, 1, orderAddr);
+    if (busy3 != null) slots = await openSlots(busy3, f2, t2, 3, 1, orderAddr, anchors);
   }
   if (!slots.length) { remember("error", { err: "no-open-slots" }); return { action: "error", note: "no-open-slots", raw: raw }; }
 
@@ -4013,7 +4050,8 @@ async function handleVoiceSlots(req, queue) {
   if (fromMs <= horizonEnd) {
     var busy = await gcalBusy(fromMs, toMs + 86400000);
     if (busy == null) return { ok: false, reason: "calendar-unavailable", matched: !!matched };
-    raw = await openSlots(busy, fromMs, toMs, prefer ? 80 : 12, prefer ? 20 : 1, addr);
+    var voiceAnchors = matched ? getSameAddressAnchors(addr, matched.id) : [];
+    raw = await openSlots(busy, fromMs, toMs, prefer ? 80 : 12, prefer ? 20 : 1, addr, voiceAnchors);
   }
   var slots = prefer ? raw.filter(function (ms) { return slotMatchesPrefer(ms, prefer); }) : raw;
   if (slots.length) {
@@ -4027,7 +4065,8 @@ async function handleVoiceSlots(req, queue) {
   var tt = horizonEnd;
   var busyW = await gcalBusy(ff, tt + 86400000);
   if (busyW == null) return { ok: false, reason: "calendar-unavailable", matched: !!matched };
-  var rawW = await openSlots(busyW, ff, tt, 80, 20, addr);
+  var voiceAnchorsW = matched ? getSameAddressAnchors(addr, matched.id) : [];
+  var rawW = await openSlots(busyW, ff, tt, 80, 20, addr, voiceAnchorsW);
   var filtW = prefer ? rawW.filter(function (ms) { return slotMatchesPrefer(ms, prefer); }) : [];
   if (filtW.length) result.slots = spreadVoiceSlots(filtW, 3);
   else if (rawW.length) result.slots = rawW.slice(0, 3);
@@ -4808,7 +4847,8 @@ try {
                   wr.message = "Calendar unavailable right now. Nothing was texted.";
                 } else {
                   var busyAsk2 = busyWithoutOwn(busyAsk, bookedStartMs, bookedStartMs + VISIT_MIN * 60000, bookedEventId);
-                  var slotsAsk = await openSlots(busyAsk2, fromAsk, toAsk, 3, 1, askAddr);
+                  var webAnchors = askRecKey ? getSameAddressAnchors(askAddr, askRecKey) : [];
+                  var slotsAsk = await openSlots(busyAsk2, fromAsk, toAsk, 3, 1, askAddr, webAnchors);
                   slotsAsk = slotsAsk.filter(function (s) { return s !== bookedStartMs; });
                   if (!slotsAsk.length) {
                     wr.status = "error";
@@ -5303,6 +5343,19 @@ try {
     }
   }
   for (var yi = 0; yi < queueAfter.length; yi++) delete ST.closed[queueAfter[yi].id];
+
+  /* Remove tracking state for orders no longer in the NIIS unscheduled queue
+   * (booked elsewhere, cancelled, or removed). Preserves ST.closed history and
+   * reply state for booked orders the reply job still needs to handle. */
+  var queueAfterIds = {};
+  for (var qai = 0; qai < queueAfter.length; qai++) queueAfterIds[queueAfter[qai].id] = true;
+  ["contactStep", "deferredUntil", "pendingClose", "contactInfo", "texted"].forEach(function (mapName) {
+    var map = ST[mapName];
+    if (!map || typeof map !== "object") return;
+    Object.keys(map).forEach(function (k) {
+      if (!queueAfterIds[k] && !ST.closed[k] && !(ST.replies[k] && ST.replies[k].booked)) delete map[k];
+    });
+  });
 
   /* prune state */
   var cutoff = NOW - 90 * 24 * 3600 * 1000;

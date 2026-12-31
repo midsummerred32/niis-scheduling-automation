@@ -234,6 +234,25 @@ synced booking is later cancelled out-of-horizon, the event key is marked
 `cancelled-out-of-horizon` and the customer is offered valid slots within the
 window.
 
+### Order removal from NIIS queue
+When an order disappears from the NIIS unscheduled queue (`schedAppts.cfm`) —
+because it was booked elsewhere, cancelled, or removed — its tracking state is
+cleaned up at the end of each run. `contactStep`, `deferredUntil`, `pendingClose`,
+`contactInfo`, and `texted` entries for that order ID are deleted. `ST.closed`
+history and `ST.replies` state for booked orders (needed by the reply job to
+handle customer responses) are preserved.
+
+### Same-address slot clustering
+Orders at the same property address are scheduled at similar times. When offering
+or booking slots, the automation collects already-booked appointment times for
+other orders at the same normalized address (`normAddrForCluster`) and prefers
+open slots near those anchor times (`getSameAddressAnchors`, used as the
+`anchorMs` parameter of `openSlots`). This clusters inspections at the same
+property so the inspector can visit multiple orders in one trip. Addresses are
+normalized (uppercase, punctuation stripped, whitespace collapsed) for matching.
+`contactAddr` is stored on reply records when an appointment is booked or
+rescheduled so the anchor lookup can find same-address bookings.
+
 ### Slybroadcast ringless voicemail (optional)
 When `SLYBROADCAST_*` is configured, orders at the final attempt before close-out
 get a ringless voicemail drop instead of the final SMS, logged with note

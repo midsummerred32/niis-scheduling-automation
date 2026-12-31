@@ -45,6 +45,8 @@ reminder texts.
   14-day window they are re-evaluated normally. If a synced booking is cancelled
   out-of-horizon, the event key is marked `cancelled-out-of-horizon` and the customer
   is offered valid slots within the window.
+- **Order removal from NIIS queue** — when an order disappears from the NIIS unscheduled queue (`schedAppts.cfm`) — booked elsewhere, cancelled, or removed — its tracking state is cleaned up at the end of each run. `contactStep`, `deferredUntil`, `pendingClose`, `contactInfo`, and `texted` entries for that order ID are deleted. `ST.closed` history and `ST.replies` state for booked orders are preserved.
+- **Same-address slot clustering** — orders at the same property address are scheduled at similar times. When offering or booking slots, the automation collects already-booked appointment times for other orders at the same normalized address (`normAddrForCluster`) and prefers open slots near those anchor times (`getSameAddressAnchors`, passed as the `anchorMs` parameter of `openSlots`). `contactAddr` is stored on reply records when an appointment is booked or rescheduled so same-address bookings can be found.
 - **Customer-text quiet hours (08:00–20:00 ET)** — customer-facing texts (reply
   proposals, confirmations, reschedule offers, post-call follow-ups) only go out during
   daytime ET. Messages that arrive overnight stay unhandled for the first in-hours reply
